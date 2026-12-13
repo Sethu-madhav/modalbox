@@ -45,6 +45,7 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 		"pair":      nil,
 		"mcp":       nil,
 		"doctor":    nil,
+		"bench":     {"profile", "gpu", "runtime", "image", "runs", "size", "idle", "warmup", "json"},
 	}
 
 	found := make(map[string]bool)

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/timing"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -45,6 +46,9 @@ type ProxyOptions struct {
 	HubURL string
 	// HubToken is the optional Bearer token for authenticating against HubURL.
 	HubToken string
+	// OnFirstByte, when set, is called exactly once, right after the first bytes
+	// from the remote sshd arrive (and after proxy.first_byte is recorded).
+	OnFirstByte func()
 }
 
 // ParseHost normalizes an SSH host alias or box name (e.g. "modalbox-api" or "api")
@@ -146,7 +150,9 @@ func RunProxyWithOptions(
 		})
 	}
 
+	stop := timing.Start(ctx, "proxy.wake")
 	box, err := resolveAndWakeBox(ctx, boxName, store, lifecycle, hub, safeStderr)
+	stop()
 	if err != nil {
 		return err
 	}
@@ -175,7 +181,9 @@ func RunProxyWithOptions(
 	}
 	cmd := []string{sshdBin, "-i", "-e"}
 
+	stop = timing.Start(ctx, "proxy.exec_start")
 	pipes, err := lifecycle.ExecStream(ctx, box, cmd, nil)
+	stop()
 	if err != nil {
 		if opts.FallbackWS {
 			if hub != nil && hubURL != "" {
@@ -198,8 +206,22 @@ func RunProxyWithOptions(
 		return fmt.Errorf("start sshd stream on %q: %w", box.Name, err)
 	}
 
+	// The first-byte hook is only installed when someone is listening, so the
+	// normal stdout copy loop stays untouched.
+	var onFirstByte func()
+	if timing.FromContext(ctx) != nil || opts.OnFirstByte != nil {
+		stopFirstByte := timing.Start(ctx, "proxy.first_byte")
+		callback := opts.OnFirstByte
+		onFirstByte = func() {
+			stopFirstByte()
+			if callback != nil {
+				callback()
+			}
+		}
+	}
+
 	logConnected(safeStderr, box, "")
-	return streamExecPipes(ctx, pipes, stdin, stdout, safeStderr, opts.Verbose)
+	return streamExecPipes(ctx, pipes, stdin, stdout, safeStderr, opts.Verbose, onFirstByte)
 }
 
 func resolveAndWakeBox(
@@ -310,6 +332,7 @@ func streamExecPipes(
 	stdout io.Writer,
 	stderr io.Writer,
 	verbose bool,
+	onFirstByte func(),
 ) error {
 	if pipes == nil || pipes.Stdin == nil || pipes.Stdout == nil {
 		return fmt.Errorf("invalid exec stream pipes")
@@ -375,10 +398,14 @@ func streamExecPipes(
 	}()
 
 	// Copy remote pipes.Stdout -> local stdout using a 32KiB binary buffer.
+	var remoteStdout io.Reader = pipes.Stdout
+	if onFirstByte != nil {
+		remoteStdout = &firstReadNotifier{r: pipes.Stdout, fn: onFirstByte}
+	}
 	stdoutErrCh := make(chan error, 1)
 	go func() {
 		buf := make([]byte, copyBufSize)
-		err := copyBinary(stdout, pipes.Stdout, buf)
+		err := copyBinary(stdout, remoteStdout, buf)
 		closeRemoteStdout()
 		stdoutErrCh <- err
 	}()
@@ -513,6 +540,23 @@ func copyBinary(dst io.Writer, src io.Reader, buf []byte) error {
 			return er
 		}
 	}
+}
+
+// firstReadNotifier calls fn once, synchronously, the first time a Read
+// returns data. It never alters the bytes read.
+type firstReadNotifier struct {
+	r     io.Reader
+	fn    func()
+	fired bool
+}
+
+func (f *firstReadNotifier) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if n > 0 && !f.fired {
+		f.fired = true
+		f.fn()
+	}
+	return n, err
 }
 
 type lockedWriter struct {

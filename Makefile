@@ -12,7 +12,7 @@ PLATFORMS := \
 	windows/amd64 \
 	windows/arm64
 
-.PHONY: all build install build-all test vet fmt-check check smoke clean
+.PHONY: all build install build-all test vet fmt-check check smoke bench clean
 
 all: build
 
@@ -60,6 +60,9 @@ check: fmt-check vet test
 
 smoke: build
 	./scripts/smoke-test.sh
+
+bench: build
+	./bin/$(BINARY) bench
 
 clean:
 	rm -rf bin dist

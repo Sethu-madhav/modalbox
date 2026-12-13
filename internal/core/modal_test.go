@@ -19,6 +19,7 @@ import (
 	modal "github.com/modal-labs/modal-client/go"
 
 	"github.com/Sethu-madhav/modalbox/internal/store"
+	"github.com/Sethu-madhav/modalbox/internal/timing"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -2208,5 +2209,220 @@ func TestCloneBoxDeepCopiesSlicesAndMaps(t *testing.T) {
 	if orig.Services[0] != "t3" || orig.Secrets[0] != "sec1" || orig.ExtraPorts[0] != 3000 ||
 		orig.Volumes[0].Name != "v1" || orig.TunnelURLs[3000] != "https://b" {
 		t.Fatalf("cloneBox shared mutable state with original: %+v", orig)
+	}
+}
+
+func phaseNames(phases []timing.Phase) []string {
+	names := make([]string, 0, len(phases))
+	for _, p := range phases {
+		names = append(names, p.Name)
+	}
+	return names
+}
+
+func TestModalClientRecordsPhaseTimings(t *testing.T) {
+	ctx := context.Background()
+
+	mustCreate := func(t *testing.T, client *ModalClient, opts types.CreateOpts) *types.Box {
+		t.Helper()
+		box, err := client.Create(ctx, opts)
+		if err != nil {
+			t.Fatalf("Create(%s) setup error = %v", opts.Profile, err)
+		}
+		return box
+	}
+
+	tests := []struct {
+		name string
+		// setup runs without a recorder and returns the input for run.
+		setup func(t *testing.T, client *ModalClient, fb *fakeBackend) *types.Box
+		run   func(ctx context.Context, client *ModalClient, box *types.Box) error
+		want  []string
+	}{
+		{
+			name: "CheckAuth",
+			run: func(ctx context.Context, client *ModalClient, _ *types.Box) error {
+				return client.CheckAuth(ctx)
+			},
+			want: []string{"auth.init", "auth.check_app"},
+		},
+		{
+			name: "persistent Create",
+			run: func(ctx context.Context, client *ModalClient, _ *types.Box) error {
+				_, err := client.Create(ctx, types.CreateOpts{Name: "p", Profile: types.ProfileDev})
+				return err
+			},
+			want: []string{"create.sandbox", "create.bootstrap", "create.tunnels"},
+		},
+		{
+			name: "persistent Create with repo clone",
+			run: func(ctx context.Context, client *ModalClient, _ *types.Box) error {
+				_, err := client.Create(ctx, types.CreateOpts{Name: "p", Profile: types.ProfileDev, RepoURL: "https://github.com/acme/app.git"})
+				return err
+			},
+			want: []string{"create.sandbox", "create.bootstrap", "create.tunnels", "create.clone"},
+		},
+		{
+			name: "persistent Create falls back to V1",
+			setup: func(_ *testing.T, _ *ModalClient, fb *fakeBackend) *types.Box {
+				fb.createErrs = []error{
+					errors.New("rpc error: code = PermissionDenied desc = Persistent Sandboxes are not available for this workspace yet."),
+				}
+				return nil
+			},
+			run: func(ctx context.Context, client *ModalClient, _ *types.Box) error {
+				_, err := client.Create(ctx, types.CreateOpts{Name: "p", Profile: types.ProfileLite})
+				return err
+			},
+			want: []string{"create.persistent_rejected", "create.sandbox", "create.tunnels"},
+		},
+		{
+			name: "GPU Create",
+			run: func(ctx context.Context, client *ModalClient, _ *types.Box) error {
+				_, err := client.Create(ctx, types.CreateOpts{Name: "g", Profile: types.ProfileGPU, GPU: "T4"})
+				return err
+			},
+			want: []string{"create.sandbox", "create.tunnels"},
+		},
+		{
+			name: "EnsureRunning on paused persistent box",
+			setup: func(t *testing.T, client *ModalClient, _ *fakeBackend) *types.Box {
+				box := mustCreate(t, client, types.CreateOpts{Name: "p", Profile: types.ProfileDev})
+				paused, err := client.Pause(ctx, box)
+				if err != nil {
+					t.Fatalf("Pause setup error = %v", err)
+				}
+				return paused
+			},
+			run: func(ctx context.Context, client *ModalClient, box *types.Box) error {
+				_, err := client.EnsureRunning(ctx, box)
+				return err
+			},
+			want: []string{"ensure.get_sandbox", "ensure.ready_check", "ensure.resume", "ensure.wait_ready"},
+		},
+		{
+			name: "EnsureRunning on paused GPU box recreates from snapshot",
+			setup: func(t *testing.T, client *ModalClient, _ *fakeBackend) *types.Box {
+				box := mustCreate(t, client, types.CreateOpts{Name: "g", Profile: types.ProfileGPU, GPU: "T4"})
+				paused, err := client.Pause(ctx, box)
+				if err != nil {
+					t.Fatalf("Pause setup error = %v", err)
+				}
+				return paused
+			},
+			run: func(ctx context.Context, client *ModalClient, box *types.Box) error {
+				_, err := client.EnsureRunning(ctx, box)
+				return err
+			},
+			want: []string{"ensure.get_sandbox", "ensure.poll", "ensure.exit_snapshot", "ensure.recreate", "ensure.tunnels"},
+		},
+		{
+			name: "Pause persistent box",
+			setup: func(t *testing.T, client *ModalClient, _ *fakeBackend) *types.Box {
+				return mustCreate(t, client, types.CreateOpts{Name: "p", Profile: types.ProfileDev})
+			},
+			run: func(ctx context.Context, client *ModalClient, box *types.Box) error {
+				_, err := client.Pause(ctx, box)
+				return err
+			},
+			want: []string{"pause.get_sandbox", "pause.rpc"},
+		},
+		{
+			name: "Pause running non-persistent box",
+			setup: func(t *testing.T, client *ModalClient, _ *fakeBackend) *types.Box {
+				return mustCreate(t, client, types.CreateOpts{Name: "g", Profile: types.ProfileGPU, GPU: "T4"})
+			},
+			run: func(ctx context.Context, client *ModalClient, box *types.Box) error {
+				_, err := client.Pause(ctx, box)
+				return err
+			},
+			want: []string{"pause.get_sandbox", "pause.poll", "pause.snapshot", "pause.terminate"},
+		},
+		{
+			name: "Pause exited non-persistent box uses exit snapshot",
+			setup: func(t *testing.T, client *ModalClient, fb *fakeBackend) *types.Box {
+				box := mustCreate(t, client, types.CreateOpts{Name: "g", Profile: types.ProfileGPU, GPU: "T4"})
+				sb := fb.sandboxes[box.SandboxID]
+				sb.mu.Lock()
+				sb.terminated = true
+				sb.exitSnapshotID = "im-exit"
+				sb.mu.Unlock()
+				return box
+			},
+			run: func(ctx context.Context, client *ModalClient, box *types.Box) error {
+				_, err := client.Pause(ctx, box)
+				return err
+			},
+			want: []string{"pause.get_sandbox", "pause.poll", "pause.exit_snapshot"},
+		},
+		{
+			name: "Terminate",
+			setup: func(t *testing.T, client *ModalClient, _ *fakeBackend) *types.Box {
+				return mustCreate(t, client, types.CreateOpts{Name: "p", Profile: types.ProfileDev})
+			},
+			run: func(ctx context.Context, client *ModalClient, box *types.Box) error {
+				return client.Terminate(ctx, box)
+			},
+			want: []string{"terminate.get_sandbox", "terminate.rpc"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fb := newFakeBackend()
+			client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(fb))
+			if err != nil {
+				t.Fatalf("NewModalClient error = %v", err)
+			}
+			defer client.Close()
+
+			var box *types.Box
+			if tt.setup != nil {
+				box = tt.setup(t, client, fb)
+			}
+
+			rec := timing.NewRecorder()
+			if err := tt.run(timing.WithRecorder(ctx, rec), client, box); err != nil {
+				t.Fatalf("run error = %v", err)
+			}
+			phases := rec.Phases()
+			if got := phaseNames(phases); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("phases = %v, want %v", got, tt.want)
+			}
+			for _, p := range phases {
+				if p.MS < 0 {
+					t.Errorf("phase %s has negative duration %v", p.Name, p.MS)
+				}
+			}
+		})
+	}
+}
+
+func TestModalClientWithoutRecorderStillWorks(t *testing.T) {
+	ctx := context.Background()
+	if timing.FromContext(ctx) != nil {
+		t.Fatal("background context unexpectedly carries a recorder")
+	}
+	fb := newFakeBackend()
+	client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(fb))
+	if err != nil {
+		t.Fatalf("NewModalClient error = %v", err)
+	}
+	defer client.Close()
+
+	box, err := client.Create(ctx, types.CreateOpts{Name: "plain", Profile: types.ProfileDev})
+	if err != nil {
+		t.Fatalf("Create error = %v", err)
+	}
+	paused, err := client.Pause(ctx, box)
+	if err != nil {
+		t.Fatalf("Pause error = %v", err)
+	}
+	woken, err := client.EnsureRunning(ctx, paused)
+	if err != nil || woken.Status != types.StatusRunning {
+		t.Fatalf("EnsureRunning = (%+v, %v), want running", woken, err)
+	}
+	if err := client.Terminate(ctx, woken); err != nil {
+		t.Fatalf("Terminate error = %v", err)
 	}
 }
