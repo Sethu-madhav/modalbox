@@ -210,7 +210,9 @@ CREATE TABLE IF NOT EXISTS boxes (
 	status TEXT NOT NULL,
 	snapshot_image_id TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
-	last_active_at TEXT NOT NULL
+	last_active_at TEXT NOT NULL,
+	gpu_granted TEXT NOT NULL DEFAULT '',
+	tags_json TEXT NOT NULL DEFAULT '{}'
 );`
 
 	if _, err := s.db.Exec(createBoxesSQL); err != nil {
@@ -227,6 +229,8 @@ CREATE TABLE IF NOT EXISTS boxes (
 		{"tunnel_urls_json", `ALTER TABLE boxes ADD COLUMN tunnel_urls_json TEXT NOT NULL DEFAULT '{}';`},
 		{"volumes_json", `ALTER TABLE boxes ADD COLUMN volumes_json TEXT NOT NULL DEFAULT '[]';`},
 		{"repo_url", `ALTER TABLE boxes ADD COLUMN repo_url TEXT NOT NULL DEFAULT '';`},
+		{"gpu_granted", `ALTER TABLE boxes ADD COLUMN gpu_granted TEXT NOT NULL DEFAULT '';`},
+		{"tags_json", `ALTER TABLE boxes ADD COLUMN tags_json TEXT NOT NULL DEFAULT '{}';`},
 	}
 	for _, col := range boxColumns {
 		hasCol, err := s.tableHasColumn("boxes", col.name)
@@ -353,6 +357,10 @@ func (s *SQLiteStore) CreateBox(ctx context.Context, box *types.Box) error {
 	if err != nil {
 		return err
 	}
+	tagsJSON, err := marshalTags(box.Tags)
+	if err != nil {
+		return err
+	}
 
 	const query = `
 INSERT INTO boxes (
@@ -360,8 +368,9 @@ INSERT INTO boxes (
 	idle_secs, session_secs, encrypted_port, extra_ports_json,
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
-	status, snapshot_image_id, created_at, last_active_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+	status, snapshot_image_id, created_at, last_active_at,
+	gpu_granted, tags_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
 
 	_, err = s.db.ExecContext(
 		ctx,
@@ -386,6 +395,8 @@ INSERT INTO boxes (
 		box.SnapshotImageID,
 		formatTime(createdAt),
 		formatTime(lastActiveAt),
+		box.GPUGranted,
+		tagsJSON,
 	)
 	if err != nil {
 		if isUniqueConstraintError(err) {
@@ -404,7 +415,8 @@ SELECT
 	idle_secs, session_secs, encrypted_port, extra_ports_json,
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
-	status, snapshot_image_id, created_at, last_active_at
+	status, snapshot_image_id, created_at, last_active_at,
+	gpu_granted, tags_json
 FROM boxes
 WHERE name = ?;`
 
@@ -427,7 +439,8 @@ SELECT
 	idle_secs, session_secs, encrypted_port, extra_ports_json,
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
-	status, snapshot_image_id, created_at, last_active_at
+	status, snapshot_image_id, created_at, last_active_at,
+	gpu_granted, tags_json
 FROM boxes
 ORDER BY name ASC;`
 
@@ -477,6 +490,10 @@ func (s *SQLiteStore) UpdateBox(ctx context.Context, box *types.Box) error {
 	if err != nil {
 		return err
 	}
+	tagsJSON, err := marshalTags(box.Tags)
+	if err != nil {
+		return err
+	}
 
 	createdAt := box.CreatedAt.UTC()
 	if box.CreatedAt.IsZero() {
@@ -507,7 +524,9 @@ UPDATE boxes SET
 	status = ?,
 	snapshot_image_id = ?,
 	created_at = ?,
-	last_active_at = ?
+	last_active_at = ?,
+	gpu_granted = ?,
+	tags_json = ?
 WHERE name = ?;`
 
 	res, err := s.db.ExecContext(
@@ -532,6 +551,8 @@ WHERE name = ?;`
 		box.SnapshotImageID,
 		formatTime(createdAt),
 		formatTime(lastActiveAt),
+		box.GPUGranted,
+		tagsJSON,
 		box.Name,
 	)
 	if err != nil {
@@ -815,6 +836,7 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		statusStr      string
 		createdAtStr   string
 		lastActStr     string
+		tagsJSON       string
 	)
 
 	err := r.Scan(
@@ -838,6 +860,8 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		&box.SnapshotImageID,
 		&createdAtStr,
 		&lastActStr,
+		&box.GPUGranted,
+		&tagsJSON,
 	)
 	if err != nil {
 		return nil, err
@@ -876,6 +900,12 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		return nil, fmt.Errorf("decode volumes_json for %q: %w", box.Name, err)
 	}
 	box.Volumes = volumes
+
+	tags, err := unmarshalTags(tagsJSON)
+	if err != nil {
+		return nil, fmt.Errorf("decode tags_json for %q: %w", box.Name, err)
+	}
+	box.Tags = tags
 
 	createdAt, err := parseTime(createdAtStr)
 	if err != nil {
@@ -965,6 +995,34 @@ func unmarshalVolumes(raw string) ([]types.VolumeMount, error) {
 		return []types.VolumeMount{}, nil
 	}
 	return vols, nil
+}
+
+// marshalTags stores tags as a JSON object ("{}" when empty).
+func marshalTags(tags map[string]string) (string, error) {
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	data, err := json.Marshal(tags)
+	if err != nil {
+		return "", fmt.Errorf("marshal tags: %w", err)
+	}
+	return string(data), nil
+}
+
+// unmarshalTags returns nil for an empty object so untagged boxes keep
+// omitting "tags" in JSON output.
+func unmarshalTags(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var tags map[string]string
+	if err := json.Unmarshal([]byte(raw), &tags); err != nil {
+		return nil, err
+	}
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	return tags, nil
 }
 
 func marshalStringSlice(field string, items []string) (string, error) {

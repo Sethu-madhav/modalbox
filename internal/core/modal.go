@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,8 +71,9 @@ type sandboxBackend interface {
 }
 
 type modalSDKBackend struct {
-	client      *modal.Client
-	environment string
+	client       *modal.Client
+	environment  string
+	clientParams modal.ClientParams
 }
 
 func (b *modalSDKBackend) CheckApp(ctx context.Context, appName string) error {
@@ -395,18 +397,20 @@ func (c *ModalClient) ensureBackend() (sandboxBackend, error) {
 		c.creds = creds
 	}
 
-	sdkClient, err := modal.NewClientWithOptions(&modal.ClientParams{
+	clientParams := modal.ClientParams{
 		TokenID:     creds.TokenID,
 		TokenSecret: creds.TokenSecret,
 		Environment: creds.Environment,
-	})
+	}
+	sdkClient, err := modal.NewClientWithOptions(&clientParams)
 	if err != nil {
 		return nil, fmt.Errorf("initialize modal sdk client: %w", err)
 	}
 
 	c.backend = &modalSDKBackend{
-		client:      sdkClient,
-		environment: creds.Environment,
+		client:       sdkClient,
+		environment:  creds.Environment,
+		clientParams: clientParams,
 	}
 	return c.backend, nil
 }
@@ -530,6 +534,12 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		}
 	}
 
+	var gpuGranted string
+	if !strings.HasPrefix(sb.ID(), "sx-") && isGPUPreferenceList(resolved.GPU) {
+		// Best effort: an unknown granted type only makes estimates an upper bound.
+		gpuGranted, _ = probeGrantedGPU(ctx, sb, "create.gpu_probe")
+	}
+
 	ports := resolved.AllPorts()
 	stopTunnels := timing.Start(ctx, "create.tunnels")
 	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports)
@@ -574,6 +584,8 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		Status:        types.StatusRunning,
 		CreatedAt:     now,
 		LastActiveAt:  now,
+		GPUGranted:    gpuGranted,
+		Tags:          cloneStringMap(resolved.Tags),
 	}
 	return box, nil
 }
@@ -660,6 +672,7 @@ func (c *ModalClient) createV1Sandbox(
 	modalRuntime modal.SandboxRuntime,
 	bootstrapEnv map[string]string,
 ) (sandboxHandle, error) {
+	gpu, gpus := gpuParams(opts.GPU)
 	req := sandboxCreateRequest{
 		AppName: opts.AppName,
 		Image:   imgSpec,
@@ -669,7 +682,9 @@ func (c *ModalClient) createV1Sandbox(
 			CPU:                    profile.CPUFloor,
 			MemoryMiB:              profile.MemoryFloorMB,
 			Runtime:                modalRuntime,
-			GPU:                    opts.GPU,
+			GPU:                    gpu,
+			GPUs:                   gpus,
+			Tags:                   buildSandboxTags(opts.Name, opts.Profile, opts.GPU, opts.Tags, time.Now()),
 			IdleTimeout:            time.Duration(opts.IdleSecs) * time.Second,
 			Timeout:                time.Duration(opts.SessionSecs) * time.Second,
 			EncryptedPorts:         opts.AllPorts(),
@@ -691,16 +706,30 @@ func (c *ModalClient) createV1Sandbox(
 	return sb, nil
 }
 
+// createV1SandboxWithFallback creates a V1/V2 sandbox, retrying without tags
+// if Modal rejects them and without experimental options if Modal rejects
+// those. Losing tags only hides the sandbox from `modalbox reap` and per-box
+// cost; it must never block creating a box.
 func createV1SandboxWithFallback(ctx context.Context, backend sandboxBackend, req sandboxCreateRequest) (sandboxHandle, error) {
-	sb, err := backend.CreateSandbox(ctx, req)
-	if err != nil && isExperimentalOptionsInvalidError(err) {
-		fallbackParams := *req.Params
-		fallbackParams.ExperimentalOptions = nil
-		fallbackReq := req
-		fallbackReq.Params = &fallbackParams
-		sb, err = backend.CreateSandbox(ctx, fallbackReq)
+	params := *req.Params
+	for {
+		attemptReq := req
+		attemptParams := params
+		attemptReq.Params = &attemptParams
+		sb, err := backend.CreateSandbox(ctx, attemptReq)
+		if err == nil {
+			return sb, nil
+		}
+		switch {
+		case len(params.Tags) > 0 && isTagsRejectedError(err):
+			timing.Since(ctx, "create.tags_rejected", time.Now())
+			params.Tags = nil
+		case params.ExperimentalOptions != nil && isExperimentalOptionsInvalidError(err):
+			params.ExperimentalOptions = nil
+		default:
+			return nil, err
+		}
 	}
-	return sb, err
 }
 
 func runBootstrapExec(ctx context.Context, sb sandboxHandle, env map[string]string) error {
@@ -1036,6 +1065,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	ports := cur.AllPorts()
 	port := ports[0]
 	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, port, rt, nil)
+	gpu, gpus := gpuParams(cur.GPU)
 	req := sandboxCreateRequest{
 		AppName: appName,
 		Image:   imageSpec{ImageID: cur.SnapshotImageID},
@@ -1045,7 +1075,9 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 			CPU:                    profile.CPUFloor,
 			MemoryMiB:              profile.MemoryFloorMB,
 			Runtime:                modalRuntimeFromType(rt),
-			GPU:                    cur.GPU,
+			GPU:                    gpu,
+			GPUs:                   gpus,
+			Tags:                   buildSandboxTags(cur.Name, cur.Profile, cur.GPU, cur.Tags, time.Now()),
 			IdleTimeout:            time.Duration(idleSecs) * time.Second,
 			Timeout:                time.Duration(sessionSecs) * time.Second,
 			EncryptedPorts:         ports,
@@ -1073,6 +1105,11 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		_, _ = newSB.Terminate(cleanupCtx, false)
 		cancel()
 		return nil, fmt.Errorf("fetch tunnel url for recreated gpu sandbox %s: %w", newSB.ID(), err)
+	}
+
+	if isGPUPreferenceList(cur.GPU) {
+		// The recreated sandbox may land on a different preference entry.
+		cur.GPUGranted, _ = probeGrantedGPU(ctx, newSB, "ensure.gpu_probe")
 	}
 
 	cur.SandboxID = newSB.ID()
@@ -1727,6 +1764,7 @@ func cloneBox(b *types.Box) *types.Box {
 			cp.TunnelURLs[k] = v
 		}
 	}
+	cp.Tags = cloneStringMap(b.Tags)
 	return &cp
 }
 
@@ -1810,6 +1848,17 @@ func isPersistentSandboxUnsupportedError(err error) bool {
 		return true
 	}
 	return false
+}
+
+var tagsWordRegexp = regexp.MustCompile(`\btags?\b`)
+
+// isTagsRejectedError reports whether Modal refused a create because of its
+// tags (for example a tag name or value it does not accept).
+func isTagsRejectedError(err error) bool {
+	if err == nil || !isInvalidError(err) {
+		return false
+	}
+	return tagsWordRegexp.MatchString(strings.ToLower(err.Error()))
 }
 
 func isExperimentalOptionsInvalidError(err error) bool {

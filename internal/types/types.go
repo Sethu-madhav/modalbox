@@ -72,6 +72,7 @@ var SupportedGPUs = []string{
 	"T4",
 	"L4",
 	"A10G",
+	"L40S",
 	"A100",
 	"H100",
 	"H200",
@@ -151,6 +152,36 @@ type Box struct {
 	SnapshotImageID string         `json:"snapshot_image_id,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`
 	LastActiveAt    time.Time      `json:"last_active_at"`
+	// GPUGranted is the GPU type the current sandbox actually received, as
+	// read from nvidia-smi inside it (e.g. "A10G" or "A100-80GB:2"). It is
+	// only probed when GPU holds a preference list, and is empty when the
+	// type is unknown; estimates then use the most expensive preference.
+	GPUGranted string `json:"gpu_granted,omitempty"`
+	// Tags are the caller-supplied Modal sandbox tags. modalbox adds its own
+	// marker tags (see core.SystemTagKeys) on top of these at create time and
+	// again whenever a snapshot-backed box is recreated on wake.
+	Tags map[string]string `json:"tags,omitempty"`
+}
+
+// GPUPreferences returns the box's GPU request as an ordered preference list
+// (a single-element list for a single type, nil when the box has no GPU).
+func (b *Box) GPUPreferences() []string {
+	if b == nil {
+		return nil
+	}
+	return SplitGPUList(b.GPU)
+}
+
+// SplitGPUList splits a comma-separated GPU preference list ("L4,A10G") into
+// its trimmed, non-empty entries without validating them.
+func SplitGPUList(spec string) []string {
+	var out []string
+	for _, part := range strings.Split(spec, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // AllPorts returns the box's primary encrypted port followed by any deduplicated,
@@ -229,6 +260,15 @@ type Event struct {
 }
 
 // CreateOpts configures creation of a new modalbox sandbox.
+//
+// GPU accepts a single Modal GPU type ("L4", "A100-80GB:2") or an ordered,
+// comma-separated preference list ("L4,A10G,A100") that Modal falls back
+// through when the preferred type has no capacity.
+//
+// Tags are extra Modal sandbox tags (for example a run id). They are persisted
+// on the Box and re-applied when a snapshot-backed box is recreated on wake.
+// Persistent (sx-) sandboxes cannot carry tags in Modal Go SDK v0.12.0, so for
+// those they are stored locally but not sent.
 type CreateOpts struct {
 	Name             string            `json:"name"`
 	Profile          ProfileName       `json:"profile"`
@@ -241,6 +281,7 @@ type CreateOpts struct {
 	Services         []string          `json:"services,omitempty"`
 	Secrets          []string          `json:"secrets,omitempty"`
 	Volumes          []VolumeMount     `json:"volumes,omitempty"`
+	Tags             map[string]string `json:"tags,omitempty"`
 	RepoURL          string            `json:"repo_url,omitempty"`
 	EnvVars          map[string]string `json:"-"`
 	SSHPubKey        string            `json:"ssh_pub_key,omitempty"`

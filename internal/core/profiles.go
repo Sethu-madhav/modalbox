@@ -66,11 +66,47 @@ func ListProfiles() []types.Profile {
 	}
 }
 
+// MaxGPUPreferences caps how many GPU types a preference list may name.
+const MaxGPUPreferences = 8
+
 // ValidateGPU validates a Modal GPU specification such as "T4", "A100",
-// "A100-80GB", or "A100-80GB:2" (case-insensitive).
+// "A100-80GB", or "A100-80GB:2" (case-insensitive), or an ordered,
+// comma-separated preference list of them ("L4,A10G,A100").
 func ValidateGPU(gpu string) error {
-	_, err := normalizeGPU(gpu)
+	_, err := NormalizeGPUList(gpu)
 	return err
+}
+
+// NormalizeGPUList validates and upper-cases a single GPU specification or an
+// ordered, comma-separated preference list, returning the entries in order
+// with exact duplicates removed. Each entry uses Modal's GPU string format:
+// TYPE[-MEM][:COUNT], e.g. "L4", "A100-80GB", "H100:2".
+func NormalizeGPUList(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		_, err := normalizeGPU(raw)
+		return nil, err
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return nil, fmt.Errorf("%w: empty entry in GPU list %q (use e.g. L4,A10G,A100)", types.ErrInvalidProfile, raw)
+		}
+		spec, err := normalizeGPU(part)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[spec]; dup {
+			continue
+		}
+		seen[spec] = struct{}{}
+		out = append(out, spec)
+	}
+	if len(out) > MaxGPUPreferences {
+		return nil, fmt.Errorf("%w: GPU list %q names %d types (at most %d)", types.ErrInvalidProfile, raw, len(out), MaxGPUPreferences)
+	}
+	return out, nil
 }
 
 func normalizeGPU(raw string) (string, error) {
@@ -157,11 +193,11 @@ func ResolveCreateOpts(opts types.CreateOpts) (types.CreateOpts, types.Profile, 
 		if rawGPU == "" {
 			return types.CreateOpts{}, types.Profile{}, fmt.Errorf("%w: --gpu is required for profile %q (supported: %s)", types.ErrInvalidProfile, profile.Name, strings.Join(types.SupportedGPUs, ", "))
 		}
-		normGPU, err := normalizeGPU(rawGPU)
+		gpus, err := NormalizeGPUList(rawGPU)
 		if err != nil {
 			return types.CreateOpts{}, types.Profile{}, err
 		}
-		resolved.GPU = normGPU
+		resolved.GPU = strings.Join(gpus, ",")
 	} else if rawGPU != "" {
 		return types.CreateOpts{}, types.Profile{}, fmt.Errorf("%w: --gpu is only allowed with --profile gpu (got profile %q)", types.ErrInvalidProfile, profile.Name)
 	}
@@ -230,6 +266,12 @@ func ResolveCreateOpts(opts types.CreateOpts) (types.CreateOpts, types.Profile, 
 		}
 		resolved.AuthToken = token
 	}
+
+	tags, err := NormalizeUserTags(resolved.Tags)
+	if err != nil {
+		return types.CreateOpts{}, types.Profile{}, err
+	}
+	resolved.Tags = tags
 
 	resolved.Services = normalizeStringList(resolved.Services, true)
 	resolved.Secrets = normalizeStringList(resolved.Secrets, false)
