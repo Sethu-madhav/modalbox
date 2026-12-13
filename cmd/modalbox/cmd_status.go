@@ -10,9 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/internal/core"
-	"modalbox/internal/proxy"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/proxy"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 type boxStatusOutput struct {

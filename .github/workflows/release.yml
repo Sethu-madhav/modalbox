@@ -1,0 +1,35 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds all six binaries and publishes them,
+# with checksums.txt, as a GitHub release. scripts/install.sh and
+# scripts/install.ps1 download from these releases.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make check
+      - run: make build-all VERSION="${GITHUB_REF_NAME}"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--title "${GITHUB_REF_NAME}" --generate-notes --verify-tag)
+          # Tags like v0.2.0-rc1 are published as pre-releases, so the
+          # installers (which fetch "latest") skip them.
+          case "${GITHUB_REF_NAME}" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "${GITHUB_REF_NAME}" dist/* "${flags[@]}"

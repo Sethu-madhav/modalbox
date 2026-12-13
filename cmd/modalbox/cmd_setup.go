@@ -10,9 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/internal/setup"
-	"modalbox/internal/ssh"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/setup"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newSetupCmd() *cobra.Command {

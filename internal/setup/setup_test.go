@@ -15,8 +15,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
-	"modalbox/internal/ssh"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func TestSupportedClientsAndParseClientName(t *testing.T) {

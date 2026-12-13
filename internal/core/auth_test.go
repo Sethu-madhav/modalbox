@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func TestCredentialResolverPrecedence(t *testing.T) {

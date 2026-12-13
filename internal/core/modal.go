@@ -16,7 +16,7 @@ import (
 
 	modal "github.com/modal-labs/modal-client/go"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 const (

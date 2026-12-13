@@ -13,10 +13,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/internal/core"
-	"modalbox/internal/ssh"
-	"modalbox/internal/store"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/store"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 type checkSeverity string

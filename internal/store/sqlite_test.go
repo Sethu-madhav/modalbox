@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func sampleBox(name string) *types.Box {

@@ -6,13 +6,27 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-// version can be overridden at link time via -ldflags "-X main.version=...".
+// version is set at link time via -ldflags "-X main.version=...". Binaries built
+// without it (for example with `go install`) fall back to the module version the
+// Go toolchain records in the build info.
 var version = "dev"
+
+func init() {
+	if version != "dev" {
+		return
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := info.Main.Version; v != "" && v != "(devel)" {
+			version = v
+		}
+	}
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

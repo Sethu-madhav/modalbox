@@ -18,8 +18,8 @@ import (
 
 	modal "github.com/modal-labs/modal-client/go"
 
-	"modalbox/internal/store"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/store"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 type fakeExecCall struct {

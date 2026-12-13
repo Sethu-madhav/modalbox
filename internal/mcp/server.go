@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"modalbox/internal/proxy"
-	"modalbox/internal/ssh"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/proxy"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 const (

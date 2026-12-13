@@ -11,7 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newSnapshotCmd() *cobra.Command {

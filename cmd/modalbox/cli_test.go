@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"modalbox/internal/core"
-	"modalbox/internal/proxy"
-	"modalbox/internal/setup"
-	"modalbox/internal/ssh"
-	"modalbox/internal/store"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/proxy"
+	"github.com/Sethu-madhav/modalbox/internal/setup"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/store"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func TestRootCommandStructureAndFlags(t *testing.T) {

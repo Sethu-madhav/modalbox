@@ -18,7 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 const (

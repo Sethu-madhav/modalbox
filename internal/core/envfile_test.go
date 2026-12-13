@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func TestParseEnvReaderValidSyntax(t *testing.T) {

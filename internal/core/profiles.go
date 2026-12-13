@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 var profileRegistry = map[types.ProfileName]types.Profile{
