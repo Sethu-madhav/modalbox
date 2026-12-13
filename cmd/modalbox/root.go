@@ -50,6 +50,7 @@ func newRootCmd() *cobra.Command {
 		newBenchCmd(),
 		newCostCmd(),
 		newReapCmd(),
+		newRecipeCmd(),
 	)
 
 	return root

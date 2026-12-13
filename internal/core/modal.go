@@ -53,6 +53,9 @@ type imageSpec struct {
 	ImageID            string
 	RegistryTag        string
 	DockerfileCommands []string
+	// Layers are further DockerfileCommands calls applied in order after
+	// DockerfileCommands; Modal builds and caches each call as its own layer.
+	Layers [][]string
 }
 
 type sandboxCreateRequest struct {
@@ -100,12 +103,20 @@ func (b *modalSDKBackend) CreateSandbox(ctx context.Context, req sandboxCreateRe
 		if err != nil {
 			return nil, fmt.Errorf("load modal image %q: %w", req.Image.ImageID, err)
 		}
-	case len(req.Image.DockerfileCommands) > 0:
+	case len(req.Image.DockerfileCommands) > 0 || len(req.Image.Layers) > 0:
 		baseTag := req.Image.RegistryTag
 		if baseTag == "" {
 			baseTag = defaultBaseRegistryImage
 		}
-		img = b.client.Images.FromRegistry(baseTag, nil).DockerfileCommands(req.Image.DockerfileCommands, nil)
+		img = b.client.Images.FromRegistry(baseTag, nil)
+		if len(req.Image.DockerfileCommands) > 0 {
+			img = img.DockerfileCommands(req.Image.DockerfileCommands, nil)
+		}
+		for _, layer := range req.Image.Layers {
+			if len(layer) > 0 {
+				img = img.DockerfileCommands(layer, nil)
+			}
+		}
 	default:
 		baseTag := req.Image.RegistryTag
 		if baseTag == "" {
@@ -514,7 +525,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		return nil, err
 	}
 
-	imgSpec := buildImageSpec(resolved.Image, resolved.InitScript, resolved.DockerLazyScript)
+	imgSpec := buildImageSpec(resolved)
 	modalRuntime := modalRuntimeFromType(resolved.Runtime)
 	bootstrapEnv := buildBootstrapEnv(resolved.SSHPubKey, resolved.AuthToken, resolved.Services, resolved.EncryptedPort, resolved.Runtime, resolved.EnvVars)
 
@@ -1703,8 +1714,22 @@ func needsTunnelRefresh(box *types.Box) bool {
 	return false
 }
 
-func buildImageSpec(image, initScript, dockerLazyScript string) imageSpec {
-	trimmed := strings.TrimSpace(image)
+// buildImageSpec picks the sandbox image for opts: a recipe build
+// (opts.ImageBuild) when set, else opts.Image as a Modal image ID or registry
+// tag, else the default modalbox image built on ubuntu:24.04.
+func buildImageSpec(opts types.CreateOpts) imageSpec {
+	if opts.ImageBuild.IsSet() {
+		base, cmds := strings.TrimSpace(opts.ImageBuild.Base), opts.ImageBuild.Commands
+		if base == "" {
+			base = defaultBaseRegistryImage
+		}
+		return imageSpec{
+			RegistryTag: base,
+			Layers:      RecipeImageLayers(opts.InitScript, opts.DockerLazyScript, cmds),
+		}
+	}
+	initScript, dockerLazyScript := opts.InitScript, opts.DockerLazyScript
+	trimmed := strings.TrimSpace(opts.Image)
 	switch {
 	case strings.HasPrefix(trimmed, "im-"):
 		return imageSpec{ImageID: trimmed}

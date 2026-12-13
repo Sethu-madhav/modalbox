@@ -287,6 +287,7 @@ type CreateOpts struct {
 	SSHPubKey        string            `json:"ssh_pub_key,omitempty"`
 	AuthToken        string            `json:"auth_token,omitempty"`
 	Image            string            `json:"image,omitempty"`
+	ImageBuild       ImageBuild        `json:"image_build,omitempty"` // recipe image layers; overrides Image when set
 	AppName          string            `json:"app_name,omitempty"`
 	InitScript       string            `json:"-"`
 	DockerLazyScript string            `json:"-"`

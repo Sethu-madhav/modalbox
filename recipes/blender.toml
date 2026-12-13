@@ -1,0 +1,71 @@
+# Blender: headless Cycles rendering on the GPU (CUDA), from the official
+# Linux build. Scenes and renders live on a Modal Volume at /work, so you can
+# upload with `modal volume put blender-work scene.blend /in/` and fetch
+# results with `modal volume get blender-work /out` without the box running.
+#
+# Sources (read 2026-12-13): the Blender 5.2 release listing (5.2.5 LTS, via
+# the mirrors.ocf.berkeley.edu copy of download.blender.org, which refused
+# automated fetches), the Blender manual's command-line arguments page
+# ("Cycles add-on options must be specified following a double dash") and GPU
+# rendering page, Cycles intern/cycles/blender/device.cpp (--cycles-device
+# overrides preferences), and Modal's blender_video example (CUDA, not OptiX).
+# The apt list comes from the ELF dependencies of the 5.2.5 build.
+#
+# Licence: Blender is GPL (sources GPL-2.0-or-later; the distributed build as a
+# whole GPL-3.0-or-later). The GPL does not apply to what you render.
+#
+# CUDA, not OptiX: Cycles' OptiX backend needs libnvoptix, which NVIDIA ships
+# with the driver's graphics libraries; it is not known whether Modal's GPU
+# containers include it.
+
+name = "blender"
+description = "Blender 5.2.5 LTS for headless Cycles rendering on a GPU (CUDA); scenes and output on the blender-work Volume at /work"
+status = "untested"
+status_note = "Not yet brought up on Modal. Written 2026-12-13 for Blender 5.2.5 LTS; the setup smoke render is the first real check."
+
+[box]
+profile = "gpu"
+gpu = ["L4", "T4"]
+idle = "10m"
+volumes = ["blender-work:/work"]
+
+[image]
+base = "ubuntu:24.04"
+commands = [
+  "RUN apt-get update && apt-get install -y --no-install-recommends libx11-6 libxext6 libxfixes3 libxi6 libxrender1 libxkbcommon0 libsm6 libice6 libgl1 libegl1 xz-utils && rm -rf /var/lib/apt/lists/*",
+  # Official build, checked against the published SHA-256; the mirror is a
+  # fallback for when download.blender.org refuses the request.
+  '''RUN set -eu; f=blender-5.2.5-linux-x64.tar.xz; for u in https://download.blender.org/release/Blender5.2/$f https://mirrors.ocf.berkeley.edu/blender/release/Blender5.2/$f; do curl -fL --retry 3 -o /tmp/$f "$u" && break; done; echo "6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204  /tmp/$f" | sha256sum -c - && mkdir -p /opt/blender && tar -xJf /tmp/$f -C /opt/blender --strip-components=1 && rm -f /tmp/$f && ln -sf /opt/blender/blender /usr/local/bin/blender''',
+]
+
+[setup]
+timeout = "20m"
+commands = [
+  '''sudo mkdir -p /work/in /work/out && (sudo chown dev:dev /work /work/in /work/out || sudo chmod a+rwx /work /work/in /work/out)''',
+  "blender --version",
+  # Fails unless Cycles can see a CUDA device.
+  '''blender -b --factory-startup --python-exit-code 1 --python-expr "import bpy; p = bpy.context.preferences.addons['cycles'].preferences; p.compute_device_type = 'CUDA'; p.get_devices(); ds = [d.name for d in p.devices if d.type == 'CUDA']; print('Cycles CUDA devices:', ds); assert ds, 'Cycles found no CUDA device'"''',
+  # One small frame of the default scene on the GPU.
+  '''rm -rf /tmp/blender-smoke && blender -b --factory-startup -E CYCLES -o /tmp/blender-smoke/frame_# -F PNG -f 1 -- --cycles-device CUDA && ls -l /tmp/blender-smoke''',
+]
+
+[batch]
+# Renders every /work/in/*.blend with its own frame range, resolution and
+# samples into /work/out/<scene>/frame_####.png.
+workdir = "/work"
+output_dir = "/work/out"
+command = '''
+set -euo pipefail
+shopt -s nullglob
+scenes=(/work/in/*.blend)
+if [ "${#scenes[@]}" -eq 0 ]; then
+  echo "no .blend files in /work/in (modal volume put blender-work scene.blend /in/)" >&2
+  exit 1
+fi
+for f in "${scenes[@]}"; do
+  name="$(basename "$f" .blend)"
+  mkdir -p "/work/out/$name"
+  blender -b "$f" -E CYCLES -o "/work/out/$name/frame_####" -F PNG -x 1 -a -- --cycles-device CUDA --cycles-print-stats
+done
+sync /work || true
+'''
