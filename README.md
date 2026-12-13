@@ -255,6 +255,12 @@ curl -H "X-Modalbox-Auth: $HUB_TOKEN"      https://<hub>.<tailnet>.ts.net/m/web:
 
 The hub credential never reaches a box: `X-Modalbox-Auth` and the session cookie are removed (your app's other cookies are kept), `Authorization` is replaced by the box's own token on the main port, and on other ports an `Authorization` header is passed through unless it carries the hub token.
 
+### Failed attempts
+
+Each remote client gets 10 failed hub-token attempts per minute, counted together across the login page, the `Authorization: Bearer` / `X-Modalbox-Auth` headers, and the `modalbox_session` cookie. After that, every request from that client that presents a credential gets `429 Too Many Requests` with a `Retry-After` header until the minute is up. The credential is not checked during that time, so a correct token is refused too.
+
+Clients are told apart by IP address: the address that Tailscale Serve (or another reverse proxy on the hub machine) reports in `X-Forwarded-For`, or the connecting address when serve listens on a non-loopback `--addr`. IPv6 clients are grouped by /64. Local requests are never limited, and requests that present no credential are not counted. A browser whose session cookie is no longer valid (for example after you rotate the token) has the cookie cleared and is sent back to the login page.
+
 > **Do not forward the serve port at the TCP level.** `ssh -L`, `socat`, and `tailscale serve --tcp` deliver connections from loopback with no forwarding headers, so they look local and skip the token check. Use `--tailscale` or `--addr` instead.
 
 ---
