@@ -17,6 +17,11 @@ set -euo pipefail
 CONFIG_DIR="/etc/modalbox"
 CONFIG_ENV="${CONFIG_DIR}/config.env"
 RUN_DIR="/run/modalbox"
+# Recipe services: MODALBOX_SERVICES names a service, and
+# ${SERVICE_DIR}/<name>.sh (written by `modalbox up --recipe` once setup has
+# succeeded) is the script that runs it as the dev user in a login shell.
+SERVICE_DIR="/usr/local/lib/modalbox/services"
+SERVICE_LOG_DIR="/var/log"
 DEV_USER="dev"
 DEV_HOME="/home/dev"
 BOOTSTRAP_MODE=0
@@ -725,10 +730,44 @@ start_t3_service() {
     fi
 }
 
+start_recipe_service() {
+    local name="$1"
+    case "$name" in
+        "" | *[!a-z0-9-]*) return 0 ;;
+    esac
+    local script="${SERVICE_DIR}/${name}.sh"
+    [ -f "$script" ] || return 0
+    mkdir -p "$RUN_DIR"
+    local pid_file="${RUN_DIR}/svc-${name}.pid"
+    if pid_alive "$pid_file"; then
+        return 0
+    fi
+    if ! id -u "$DEV_USER" >/dev/null 2>&1 || ! command -v su >/dev/null 2>&1; then
+        echo "modalbox-init: cannot start service ${name}: no ${DEV_USER} user or su" >&2
+        return 0
+    fi
+    # A login shell, so the service sees the same environment as an SSH login
+    # (/etc/profile.d, including the image ENV and ~/.modalbox_env).
+    nohup su -l -s /bin/bash -c "exec /bin/bash $(shell_quote "$script")" "$DEV_USER" \
+        </dev/null >>"${SERVICE_LOG_DIR}/modalbox-svc-${name}.log" 2>&1 &
+    echo $! >"$pid_file"
+}
+
 start_enabled_services() {
     if service_enabled "t3"; then
         start_t3_service
     fi
+    local raw="${MODALBOX_SERVICES}" item
+    [ -z "$raw" ] && return 0
+    local -a names
+    IFS=',' read -ra names <<<"$raw"
+    for item in "${names[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')"
+        [ "$item" = "t3" ] && continue
+        start_recipe_service "$item"
+    done
 }
 
 setup_ssh
@@ -749,6 +788,11 @@ if [ "$BOOTSTRAP_MODE" -eq 1 ]; then
 fi
 
 mkdir -p "$RUN_DIR"
+# PID 1 has just started, so no service from this boot is running yet. Pid
+# files here are left over from the filesystem this sandbox was created from
+# (a GPU wake recreates the box from a snapshot); their pids could now belong
+# to unrelated processes and make pid_alive skip a service.
+rm -f "${RUN_DIR}"/*.pid
 
 SLEEP_PID=""
 SHOULD_EXIT=0
