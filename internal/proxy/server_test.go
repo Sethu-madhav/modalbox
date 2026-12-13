@@ -29,6 +29,15 @@ type memStore struct {
 	nextID    int64
 }
 
+// newLocalRequest builds a request that the proxy classifies as local: it
+// comes from a loopback RemoteAddr (httptest.NewRequest defaults to
+// 192.0.2.1). Tests that exercise remote access override RemoteAddr/Host.
+func newLocalRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.RemoteAddr = "127.0.0.1:54321"
+	return req
+}
+
 func newMemStore(initial ...*types.Box) *memStore {
 	s := &memStore{
 		boxes:     make(map[string]*types.Box),
@@ -463,7 +472,7 @@ func TestResolveBoxFromRequest(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, tc.rawURL, nil)
+			req := newLocalRequest(http.MethodGet, tc.rawURL, nil)
 			if tc.host != "" {
 				req.Host = tc.host
 			}
@@ -512,6 +521,7 @@ func TestProxyAuthHeaderInjectionAndPathFallback(t *testing.T) {
 	})
 
 	srv, err := NewServer(ServerConfig{
+		HubToken:   "hub-secret",
 		Store:      store,
 		Lifecycle:  &mockLifecycle{},
 		HTTPClient: upstream.Client(),
@@ -520,10 +530,12 @@ func TestProxyAuthHeaderInjectionAndPathFallback(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/m/api/foo/bar?bar=1&x=2", nil)
+	// A remote client authenticated via X-Modalbox-Auth: the hub credential is
+	// stripped and the client Authorization is replaced by the box token.
+	req := newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/m/api/foo/bar?bar=1&x=2", nil)
 	req.RemoteAddr = "10.0.0.5:54321"
 	req.Header.Set("Authorization", "Bearer client-token-must-not-leak")
-	req.Header.Set("X-Modalbox-Auth", "must-strip")
+	req.Header.Set("X-Modalbox-Auth", "hub-secret")
 	req.Header.Set("X-Client-Trace", "trace-42")
 
 	rr := httptest.NewRecorder()
@@ -611,7 +623,7 @@ func TestProxyWakeOnRequest_RetryAfter503(t *testing.T) {
 	}
 
 	payload := `{"hello":"after-wake"}`
-	req := httptest.NewRequest(http.MethodPost, "http://api.localhost:4321/echo", strings.NewReader(payload))
+	req := newLocalRequest(http.MethodPost, "http://api.localhost:4321/echo", strings.NewReader(payload))
 	req.Host = "api.localhost:4321"
 	req.Header.Set("Content-Type", "application/json")
 
@@ -674,7 +686,7 @@ func TestProxyWakeOnRequest_InitiallyPaused(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "http://gpu1.localhost:4321/", nil)
+	req := newLocalRequest(http.MethodGet, "http://gpu1.localhost:4321/", nil)
 	req.Host = "gpu1.localhost:4321"
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
@@ -918,7 +930,7 @@ func TestProxyWakeOnRequest_DialErrorUpdatesTunnelURL(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "http://gpu-recreate.localhost:4321/check", nil)
+	req := newLocalRequest(http.MethodGet, "http://gpu-recreate.localhost:4321/check", nil)
 	req.Host = "gpu-recreate.localhost:4321"
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
@@ -948,7 +960,7 @@ func TestHubAPI(t *testing.T) {
 	h := srv.Handler()
 
 	// 1. Health endpoint works without auth
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/health", nil)
+	req := newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/health", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
@@ -963,7 +975,7 @@ func TestHubAPI(t *testing.T) {
 	}
 
 	// 2. Missing bearer token -> 401
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
@@ -975,7 +987,7 @@ func TestHubAPI(t *testing.T) {
 	}
 
 	// 3. Wrong bearer token -> 401
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil)
 	req.Header.Set("Authorization", "Bearer wrong-token")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -984,7 +996,7 @@ func TestHubAPI(t *testing.T) {
 	}
 
 	// 4. Empty list returns [] (not null)
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -1005,7 +1017,7 @@ func TestHubAPI(t *testing.T) {
 	})
 
 	// 5. GET /api/v1/boxes/api -> 200
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -1018,7 +1030,7 @@ func TestHubAPI(t *testing.T) {
 	}
 
 	// 6. GET /api/v1/boxes/missing -> 404
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/missing", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/missing", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -1027,7 +1039,7 @@ func TestHubAPI(t *testing.T) {
 	}
 
 	// 7. POST /api/v1/boxes/api/pause -> 200, updates store + logs EventPaused
-	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4321/api/v1/boxes/api/pause", nil)
+	req = newLocalRequest(http.MethodPost, "http://127.0.0.1:4321/api/v1/boxes/api/pause", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -1042,7 +1054,7 @@ func TestHubAPI(t *testing.T) {
 	}
 
 	// 8. POST /api/v1/boxes/api/wake -> 200, updates store + logs EventWoken
-	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4321/api/v1/boxes/api/wake", nil)
+	req = newLocalRequest(http.MethodPost, "http://127.0.0.1:4321/api/v1/boxes/api/wake", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -1062,7 +1074,7 @@ func TestHubAPI(t *testing.T) {
 	}
 
 	// 9. Method not allowed
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api/wake", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api/wake", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -1147,7 +1159,7 @@ func TestHubBoxSSHEndpoint(t *testing.T) {
 		}
 
 		// Missing bearer token -> 401
-		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api/ssh", nil)
+		req := newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api/ssh", nil)
 		rr := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rr, req)
 		if rr.Code != http.StatusUnauthorized {
@@ -1155,7 +1167,7 @@ func TestHubBoxSSHEndpoint(t *testing.T) {
 		}
 
 		// Valid bearer token + untrusted browser Origin -> 403
-		req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api/ssh", nil)
+		req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes/api/ssh", nil)
 		req.Header.Set("Authorization", "Bearer "+hubToken)
 		req.Header.Set("Origin", "https://evil.example.com")
 		rr = httptest.NewRecorder()
@@ -1540,11 +1552,14 @@ func TestProxyWebSocketCSWSHProtection(t *testing.T) {
 			}
 
 			// 1. /m/<box>/ws with matching DNS-rebound Host + Origin must be rejected with 403.
-			reqProxy := httptest.NewRequest(http.MethodGet, "http://rebind.evil.com:4321/m/wsguard/ws", nil)
+			reqProxy := newLocalRequest(http.MethodGet, "http://rebind.evil.com:4321/m/wsguard/ws", nil)
 			reqProxy.Host = "rebind.evil.com:4321"
 			reqProxy.Header.Set("Connection", "Upgrade")
 			reqProxy.Header.Set("Upgrade", "websocket")
 			reqProxy.Header.Set("Origin", "http://rebind.evil.com:4321")
+			// Authenticate so the request reaches the Origin check: the
+			// WebSocket Origin guard still applies to authenticated remote requests.
+			reqProxy.Header.Set("X-Modalbox-Auth", hubToken)
 			recProxy := httptest.NewRecorder()
 			rebindSrv.Handler().ServeHTTP(recProxy, reqProxy)
 			if recProxy.Code != http.StatusForbidden {
@@ -1552,7 +1567,7 @@ func TestProxyWebSocketCSWSHProtection(t *testing.T) {
 			}
 
 			// 2. /api/v1/boxes/<box>/ssh with valid HubToken + DNS-rebound Host + Origin must be rejected with 403.
-			reqHubSSH := httptest.NewRequest(http.MethodGet, "http://rebind.evil.com:4321/api/v1/boxes/wsguard/ssh", nil)
+			reqHubSSH := newLocalRequest(http.MethodGet, "http://rebind.evil.com:4321/api/v1/boxes/wsguard/ssh", nil)
 			reqHubSSH.Host = "rebind.evil.com:4321"
 			reqHubSSH.Header.Set("Authorization", "Bearer "+hubToken)
 			reqHubSSH.Header.Set("Connection", "Upgrade")
@@ -1580,7 +1595,7 @@ func TestProxyWebSocketCSWSHProtection(t *testing.T) {
 		}
 
 		// Same-host >=3 label *.ts.net origin is allowed when tailscaleDomain is unset.
-		reqOK := httptest.NewRequest(http.MethodGet, "https://api.my-tailnet.ts.net/ws", nil)
+		reqOK := newLocalRequest(http.MethodGet, "https://api.my-tailnet.ts.net/ws", nil)
 		reqOK.Host = "api.my-tailnet.ts.net"
 		reqOK.Header.Set("Origin", "https://api.my-tailnet.ts.net")
 		if !noDomainSrv.isAllowedOrigin(reqOK) {
@@ -1588,7 +1603,7 @@ func TestProxyWebSocketCSWSHProtection(t *testing.T) {
 		}
 
 		// Cross-host *.ts.net origin must be rejected when tailscaleDomain is unset.
-		reqCross := httptest.NewRequest(http.MethodGet, "https://api.my-tailnet.ts.net/ws", nil)
+		reqCross := newLocalRequest(http.MethodGet, "https://api.my-tailnet.ts.net/ws", nil)
 		reqCross.Host = "api.my-tailnet.ts.net"
 		reqCross.Header.Set("Origin", "https://attacker.other-tailnet.ts.net")
 		if noDomainSrv.isAllowedOrigin(reqCross) {
@@ -1596,7 +1611,7 @@ func TestProxyWebSocketCSWSHProtection(t *testing.T) {
 		}
 
 		// Bare 2-label ts.net must be rejected.
-		reqBare := httptest.NewRequest(http.MethodGet, "https://ts.net/ws", nil)
+		reqBare := newLocalRequest(http.MethodGet, "https://ts.net/ws", nil)
 		reqBare.Host = "ts.net"
 		reqBare.Header.Set("Origin", "https://ts.net")
 		if noDomainSrv.isAllowedOrigin(reqBare) {
@@ -1757,7 +1772,7 @@ func TestProxySeparatedWakeAndRetryTimeouts(t *testing.T) {
 			t.Fatalf("NewServer: %v", err)
 		}
 
-		req := httptest.NewRequest(http.MethodGet, "http://slowbox.localhost:4321/", nil)
+		req := newLocalRequest(http.MethodGet, "http://slowbox.localhost:4321/", nil)
 		req.Host = "slowbox.localhost:4321"
 		rr := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rr, req)
@@ -1828,7 +1843,7 @@ func TestProxySeparatedWakeAndRetryTimeouts(t *testing.T) {
 			t.Fatalf("NewServer: %v", err)
 		}
 
-		req := httptest.NewRequest(http.MethodGet, "http://stalehttp.localhost:4321/ok", nil)
+		req := newLocalRequest(http.MethodGet, "http://stalehttp.localhost:4321/ok", nil)
 		req.Host = "stalehttp.localhost:4321"
 		rr := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rr, req)
@@ -2086,7 +2101,7 @@ func TestResolveBoxPortFromRequest(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, tc.rawURL, nil)
+			req := newLocalRequest(http.MethodGet, tc.rawURL, nil)
 			if tc.host != "" {
 				req.Host = tc.host
 			}
@@ -2180,7 +2195,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 	h := srv.Handler()
 
 	// 1. Primary port 3773 strips client Authorization and injects box.AuthToken.
-	req := httptest.NewRequest(http.MethodGet, "http://app.localhost:4321/t3", nil)
+	req := newLocalRequest(http.MethodGet, "http://app.localhost:4321/t3", nil)
 	req.Host = "app.localhost:4321"
 	req.Header.Set("Authorization", "Bearer client-token-must-be-replaced")
 	rr := httptest.NewRecorder()
@@ -2196,7 +2211,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 	}
 
 	// 2. Host routing <box>-3000.localhost:4321 preserves client Authorization and never injects box.AuthToken.
-	req = httptest.NewRequest(http.MethodGet, "http://app-3000.localhost:4321/api/items?limit=10", nil)
+	req = newLocalRequest(http.MethodGet, "http://app-3000.localhost:4321/api/items?limit=10", nil)
 	req.Host = "app-3000.localhost:4321"
 	req.Header.Set("Authorization", "Basic dXNlcjpwYXNz")
 	req.Header.Set("X-Modalbox-Auth", "must-strip")
@@ -2219,7 +2234,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 	}
 
 	// 3. Path routing /m/<box>:3000/api without client Authorization sends NO Authorization header (does NOT leak box.AuthToken).
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:3000/api?v=2", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:3000/api?v=2", nil)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK || rr.Body.String() != "preview-3000" {
@@ -2236,7 +2251,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 	}
 
 	// 4. Explicit /m/<box>:3773/api targeting primary port STILL strips client auth & injects box.AuthToken.
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:3773/primary-explicit", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:3773/primary-explicit", nil)
 	req.Header.Set("Authorization", "Bearer user-should-be-stripped")
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -2251,7 +2266,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 	}
 
 	// 5. Hyphenated box name disambiguation: real box "app-2026" still matches first on its default port!
-	req = httptest.NewRequest(http.MethodGet, "http://app-2026.localhost:4321/hello", nil)
+	req = newLocalRequest(http.MethodGet, "http://app-2026.localhost:4321/hello", nil)
 	req.Host = "app-2026.localhost:4321"
 	req.Header.Set("Authorization", "Bearer client-ignored")
 	rr = httptest.NewRecorder()
@@ -2267,7 +2282,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 	}
 
 	// 6. Unexposed port returns 404 (both host suffix and path prefix).
-	req = httptest.NewRequest(http.MethodGet, "http://app-9999.localhost:4321/", nil)
+	req = newLocalRequest(http.MethodGet, "http://app-9999.localhost:4321/", nil)
 	req.Host = "app-9999.localhost:4321"
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -2275,7 +2290,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 		t.Fatalf("unexposed host port app-9999 status = %d, want 404; body=%s", rr.Code, rr.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:9999/api", nil)
+	req = newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:9999/api", nil)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNotFound {
@@ -2325,7 +2340,7 @@ func TestProxyMultiPortWakePausedBox(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "http://ml-8888.localhost:4321/lab", nil)
+	req := newLocalRequest(http.MethodGet, "http://ml-8888.localhost:4321/lab", nil)
 	req.Host = "ml-8888.localhost:4321"
 	req.Header.Set("Authorization", "Bearer jupyter-token")
 	rr := httptest.NewRecorder()
