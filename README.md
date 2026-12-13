@@ -1,5 +1,8 @@
 # `modalbox` — Universal Modal Devbox CLI & Proxy
 
+[![CI](https://github.com/Sethu-madhav/modalbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Sethu-madhav/modalbox/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A single zero-CGO static Go binary that turns auto-pausing (**$0/hr idle**) [Modal](https://modal.com) Sandboxes into permanent cloud devboxes for **Claude Desktop (Code tab SSH + SFTP)**, **Claude Code (SSH & MCP)**, **Codex Desktop**, **T3 Code (HTTPS/WSS)**, and **Cursor / VS Code Remote-SSH**.
 
 ## Highlights
@@ -17,26 +20,40 @@ A single zero-CGO static Go binary that turns auto-pausing (**$0/hr idle**) [Mod
 
 ### macOS & Linux
 
-```bash
-# Install to ~/.local/bin/modalbox (or pass -d /opt/homebrew/bin)
-./scripts/install.sh
+Downloads the binary for your OS and CPU from the latest [release](https://github.com/Sethu-madhav/modalbox/releases) and verifies its SHA-256. No Go toolchain needed.
 
-# Or via Make
-make install                    # installs to ~/.local/bin/modalbox
-PREFIX=/opt/homebrew/bin make install
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.sh | bash
+```
+
+It installs to `~/.local/bin/modalbox`. To choose the directory or pin a version, pass options after `bash -s --`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.sh | bash -s -- --dir /opt/homebrew/bin --version v0.1.0
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-.\scripts\install.ps1
+irm https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.ps1 | iex
 ```
 
-### Cross-Compile Release Binaries (All 6 Targets)
+### With Go
 
 ```bash
-make build-all   # emits darwin/linux/windows arm64+amd64 binaries + checksums.txt in ./dist/
+go install github.com/Sethu-madhav/modalbox/cmd/modalbox@latest
 ```
+
+### From Source
+
+```bash
+git clone https://github.com/Sethu-madhav/modalbox.git && cd modalbox
+./scripts/install.sh   # builds with Go and installs to ~/.local/bin/modalbox (-d DIR to change)
+make install           # the same via Make (PREFIX=/opt/homebrew/bin to change the directory)
+make build-all         # all six darwin/linux/windows arm64+amd64 binaries + checksums.txt in ./dist/
+```
+
+On Windows, run `.\scripts\install.ps1` from the checkout.
 
 ---
 
@@ -193,10 +210,25 @@ modalbox ssh web
 ## Development & Verification
 
 ```bash
-make check       # go vet + go test -race + bash -n on all scripts
+make check       # gofmt + go vet + go test -race + bash -n on all scripts
 make build       # static stripped ./bin/modalbox
 make build-all   # cross-compile all 6 OS/arch targets into ./dist/
 make smoke       # live end-to-end Modal verification (creates, SSH, SFTP, pause, auto-resume, force-rm cleanup)
 ```
 
+[CI](.github/workflows/ci.yml) runs `make check` on Linux and macOS and cross-compiles all six targets on every push and pull request.
+
 See [NOTES.md](NOTES.md) for Modal Go SDK (`v0.12.0`) internals and architecture notes.
+
+### Releasing
+
+Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml), which builds all six binaries and publishes them with `checksums.txt` as a GitHub release. The install scripts download from the latest release.
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+## License
+
+[MIT](LICENSE)

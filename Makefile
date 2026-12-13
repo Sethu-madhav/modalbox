@@ -12,7 +12,7 @@ PLATFORMS := \
 	windows/amd64 \
 	windows/arm64
 
-.PHONY: all build install build-all test vet check smoke clean
+.PHONY: all build install build-all test vet fmt-check check smoke clean
 
 all: build
 
@@ -49,7 +49,13 @@ vet:
 test:
 	go test -race -count=1 ./...
 
-check: vet test
+fmt-check:
+	@unformatted="$$(gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "gofmt needed on:"; echo "$$unformatted"; exit 1; \
+	fi
+
+check: fmt-check vet test
 	bash -n image/init.sh image/docker-lazy.sh scripts/smoke-test.sh scripts/install.sh
 
 smoke: build
