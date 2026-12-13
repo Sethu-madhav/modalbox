@@ -931,6 +931,77 @@ esac`
 	}
 }
 
+// A source box with uncommitted work is the common case for a fork. The patch
+// must hold only what the command did, so it applies on top of the source box
+// as it was, instead of repeating (and conflicting with) that earlier work.
+func TestRunForkCollectExcludesSourceUncommittedChanges(t *testing.T) {
+	requireGit(t)
+	src := forkSourceBox("dev1")
+	src.RepoURL = "git@github.com:acme/webapp.git"
+	h := newForkHarness(t, src)
+	h.lc.template = makeRepoTemplate(t)
+	repo := filepath.Join(h.lc.template, "webapp")
+	// Work in progress already in the source box when it is forked.
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\nwip-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "wip.txt"), []byte("wip-untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	collectDir := filepath.Join(t.TempDir(), "forks")
+
+	// f1 edits a tracked file and adds a file; f2 changes nothing.
+	script := `case "$MODALBOX_FORK_INDEX" in
+1) echo agent-edit >> a.txt; echo agent-new > agent.txt ;;
+esac`
+	err := runFork(context.Background(), h.deps(), forkOptions{
+		Source: "dev1", Count: 2, Parallel: 2, CollectDir: collectDir, Command: []string{"/bin/sh", "-c", script},
+	})
+	if err != nil {
+		t.Fatalf("runFork: %v\nstderr:\n%s", err, h.errOut.String())
+	}
+
+	p1 := filepath.Join(collectDir, "dev1-f1.patch")
+	patch1, err := os.ReadFile(p1)
+	if err != nil {
+		t.Fatalf("patch for dev1-f1 missing: %v\nstderr:\n%s", err, h.errOut.String())
+	}
+	for _, want := range []string{"+agent-edit", "b/agent.txt", "+agent-new"} {
+		if !strings.Contains(string(patch1), want) {
+			t.Errorf("patch1 missing %q:\n%s", want, patch1)
+		}
+	}
+	for _, unwanted := range []string{"+wip-edit", "wip.txt", "wip-untracked"} {
+		if strings.Contains(string(patch1), unwanted) {
+			t.Errorf("patch1 must not repeat the source box's own uncommitted change %q:\n%s", unwanted, patch1)
+		}
+	}
+
+	// A clone whose command changed nothing gets no patch, even though its
+	// work tree differs from HEAD.
+	if _, err := os.Stat(filepath.Join(collectDir, "dev1-f2.patch")); !os.IsNotExist(err) {
+		t.Errorf("dev1-f2 changed nothing and must not get a patch (stat err = %v)", err)
+	}
+
+	// The patch applies on top of the source box exactly as it was forked.
+	fresh := filepath.Join(t.TempDir(), "ws")
+	if err := os.CopyFS(fresh, os.DirFS(h.lc.template)); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, filepath.Join(fresh, "webapp"), "apply", "--check", p1)
+
+	// Recording the starting tree left the clone's index alone: the source's
+	// untracked file is still untracked.
+	status := runGit(t, filepath.Join(h.lc.workspace("dev1-f2"), "webapp"), "status", "--porcelain")
+	if !strings.Contains(status, "?? wip.txt") || !strings.Contains(status, " M a.txt") {
+		t.Errorf("clone index was modified while recording the starting tree; status:\n%s", status)
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "modalbox-fork-index.*"))
+	if len(leftovers) != 0 {
+		t.Errorf("temporary index files left behind: %v", leftovers)
+	}
+}
+
 func TestRunForkCollectSkipsNonGitWorkdir(t *testing.T) {
 	requireGit(t)
 	h := newForkHarness(t, forkSourceBox("dev1"))

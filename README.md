@@ -132,7 +132,7 @@ That snapshots `dev1`, starts `dev1-f1` … `dev1-f5`, and runs Claude Code in e
 | `-n`, `--count N` | `2` | Number of clones (1–16; every clone is a billed sandbox while it runs) |
 | `--name BASE` | source box name | Clone name base: `<BASE>-f<i>` |
 | `--parallel P` | `4` | Maximum concurrent creates |
-| `--collect DIR` | off | Write `DIR/<clone>.patch` with everything that changed since the command started: commits, edits, and new untracked files (ignored files excluded). Requires a command. |
+| `--collect DIR` | off | Write `DIR/<clone>.patch` with everything the command changed: commits, edits, and new untracked files (ignored files excluded). Uncommitted work the source box already had is left out, so the patch applies on top of the source box as it was when forked. Requires a command. |
 | `--after pause\|keep\|rm` | `pause` with a command, `keep` without | What to do with the clones afterwards. `rm` terminates them and deletes them from local state. |
 | `--timeout DUR` | none | Per-clone time limit for the command (e.g. `30m`) |
 | `--json` | off | Print the summary as JSON on stdout; live output and progress go to stderr |

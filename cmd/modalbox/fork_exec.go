@@ -57,7 +57,12 @@ exec "$@"`
 
 // forkPrepareScript picks the working directory ($1 if it is a directory,
 // else $2) and, if it is inside a git work tree, records the base commit (the
-// empty tree for a repository without commits).
+// empty tree for a repository without commits). When $3 is "tree" it also
+// records the work tree exactly as it is right now, uncommitted and untracked
+// files included, as a tree object, so a later collect can diff against the
+// state the command started from rather than against HEAD. That step stages
+// into a throwaway index and is best effort: without a tree line the caller
+// falls back to the base commit.
 const forkPrepareScript = `d="$2"
 if [ -n "$1" ] && [ -d "$1" ]; then d="$1"; fi
 printf 'workdir=%s\n' "$d"
@@ -66,12 +71,22 @@ if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     base="$(git -C "$d" hash-object -t tree /dev/null)"
   fi
   printf 'base=%s\n' "$base"
+  if [ "${3:-}" = "tree" ] && cd -- "$d"; then
+    real_index="$(git rev-parse --git-path index)"
+    if tmp_index="$(mktemp "${TMPDIR:-/tmp}/modalbox-fork-index.XXXXXX")"; then
+      trap 'rm -f "$tmp_index"' EXIT
+      if [ -f "$real_index" ]; then cp "$real_index" "$tmp_index"; else rm -f "$tmp_index"; fi
+      if tree="$(GIT_INDEX_FILE="$tmp_index" git add -A >/dev/null 2>&1 && GIT_INDEX_FILE="$tmp_index" git write-tree 2>/dev/null)" && [ -n "$tree" ]; then
+        printf 'tree=%s\n' "$tree"
+      fi
+    fi
+  fi
 fi`
 
-// forkCollectScript prints everything that changed relative to base $1
-// (committed, staged, unstaged, and untracked-but-not-ignored files) as a
-// binary-safe patch, or a --shortstat line when $2 is "stat". It stages into a
-// throwaway index so the clone's real index is left untouched.
+// forkCollectScript prints everything that changed relative to base $1 (a
+// commit or tree: committed, staged, unstaged, and untracked-but-not-ignored
+// files) as a binary-safe patch, or a --shortstat line when $2 is "stat". It
+// stages into a throwaway index so the clone's real index is left untouched.
 const forkCollectScript = `set -eu
 base="$1"
 mode="$2"
@@ -209,7 +224,7 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 	lc := deps.Lifecycle
 
 	pctx, cancel := context.WithTimeout(ctx, forkPrepareTimeout)
-	workdir, base, err := forkPrepare(pctx, lc, c.box, repoDir)
+	workdir, base, startTree, err := forkPrepare(pctx, lc, c.box, repoDir, opts.CollectDir != "")
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -256,16 +271,23 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 		console.progressf("[%s] %s is not a git repository; skipping --collect for this clone", c.Name, workdir)
 		return
 	}
+	// Diff against the work tree as it was when the command started, so the
+	// patch holds only what the command did. Uncommitted changes the source box
+	// already had are in that starting tree and therefore left out.
+	diffBase := startTree
+	if diffBase == "" {
+		diffBase = c.BaseCommit
+	}
 	cctx, cancel := context.WithTimeout(ctx, forkCollectTimeout)
 	defer cancel()
-	patch, stat, err := forkCollect(cctx, lc, c.box, workdir, c.BaseCommit, opts.CollectDir, c.Name)
+	patch, stat, err := forkCollect(cctx, lc, c.box, workdir, diffBase, opts.CollectDir, c.Name)
 	switch {
 	case err != nil:
 		c.CollectError = err.Error()
 		console.progressf("[%s] collect failed: %v", c.Name, err)
 	case patch == "":
 		c.CollectNote = "no changes"
-		console.progressf("[%s] no changes since %s; no patch written", c.Name, shortSHA(c.BaseCommit))
+		console.progressf("[%s] the command changed nothing; no patch written", c.Name)
 	default:
 		c.Patch = patch
 		c.PatchStat = stat
@@ -274,16 +296,23 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 }
 
 // forkPrepare resolves the clone's working directory and git base commit.
-func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, repoDir string) (workdir, base string, err error) {
+// With snapshotTree it also records the starting work tree (uncommitted and
+// untracked files included) and returns its tree ID; tree is "" when that was
+// not requested or could not be recorded.
+func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, repoDir string, snapshotTree bool) (workdir, base, tree string, err error) {
 	var out limitedBuffer
 	out.limit = 64 * 1024
-	argv := forkDevArgv("/", []string{"/bin/bash", "-c", forkPrepareScript, "modalbox-fork-prepare", repoDir, core.WorkspaceDir})
+	mode := "commit"
+	if snapshotTree {
+		mode = "tree"
+	}
+	argv := forkDevArgv("/", []string{"/bin/bash", "-c", forkPrepareScript, "modalbox-fork-prepare", repoDir, core.WorkspaceDir, mode})
 	code, stderr, err := forkExecCapture(ctx, lc, box, argv, nil, forkPrepareTimeout, &out)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if code != 0 {
-		return "", "", exitErrorWithStderr(code, stderr)
+		return "", "", "", exitErrorWithStderr(code, stderr)
 	}
 	sc := bufio.NewScanner(strings.NewReader(out.String()))
 	for sc.Scan() {
@@ -293,12 +322,14 @@ func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 			workdir = strings.TrimPrefix(line, "workdir=")
 		case strings.HasPrefix(line, "base="):
 			base = strings.TrimSpace(strings.TrimPrefix(line, "base="))
+		case strings.HasPrefix(line, "tree="):
+			tree = strings.TrimSpace(strings.TrimPrefix(line, "tree="))
 		}
 	}
 	if workdir == "" {
-		return "", "", errors.New("could not determine working directory")
+		return "", "", "", errors.New("could not determine working directory")
 	}
-	return workdir, base, nil
+	return workdir, base, tree, nil
 }
 
 // forkCollect streams the clone's changes since base into dir/<name>.patch.
@@ -481,13 +512,6 @@ func exitErrorWithStderr(code int, stderr string) error {
 		return fmt.Errorf("%w: %s", &types.ExitError{Code: code}, s)
 	}
 	return &types.ExitError{Code: code}
-}
-
-func shortSHA(s string) string {
-	if len(s) > 12 {
-		return s[:12]
-	}
-	return s
 }
 
 // limitedBuffer keeps the first limit bytes written and discards the rest.
