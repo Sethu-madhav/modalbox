@@ -330,6 +330,13 @@ func validateRepoURL(raw string) (string, error) {
 	return trimmed, nil
 }
 
+// GenerateAuthToken returns a new random secret (32 bytes from crypto/rand,
+// hex-encoded). It is the same generator used for box auth tokens and is also
+// used for the hub token created by `modalbox serve`.
+func GenerateAuthToken() (string, error) {
+	return generateAuthToken()
+}
+
 func generateAuthToken() (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
