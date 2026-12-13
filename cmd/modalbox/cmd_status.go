@@ -97,10 +97,7 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 		})
 	}
 
-	gpu := box.GPU
-	if gpu == "" {
-		gpu = "-"
-	}
+	gpu := formatGPUDetail(box)
 	services := "-"
 	if len(box.Services) > 0 {
 		services = strings.Join(box.Services, ", ")
@@ -119,6 +116,9 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	fmt.Fprintf(w, "Profile:      %s (runtime: %s)\n", box.Profile, box.Runtime)
 	fmt.Fprintf(w, "Persistence:  %s\n", persistence)
 	fmt.Fprintf(w, "GPU:          %s\n", gpu)
+	if box.Status == types.StatusRunning {
+		fmt.Fprintf(w, "Est. Rate:    %s (list-price estimate, not billed)\n", types.FormatBurnEstimate(box, now))
+	}
 	fmt.Fprintf(w, "Idle Timeout: %s\n", formatDurationShort(box.IdleSecs))
 	fmt.Fprintf(w, "Services:     %s\n", services)
 	if len(box.Volumes) > 0 {
@@ -129,6 +129,9 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	}
 	if box.RepoURL != "" {
 		fmt.Fprintf(w, "Repo:         %s\n", box.RepoURL)
+	}
+	if len(box.Tags) > 0 {
+		fmt.Fprintf(w, "Tags:         %s\n", core.FormatTags(box.Tags))
 	}
 	fmt.Fprintf(w, "SSH Host:     %s\n", box.SSHHost())
 	fmt.Fprintf(w, "Proxy URL:    %s\n", proxyURL)

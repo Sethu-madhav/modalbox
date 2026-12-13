@@ -47,6 +47,8 @@ func newRootCmd() *cobra.Command {
 		newDoctorCmd(),
 		newForkCmd(),
 		newBenchCmd(),
+		newCostCmd(),
+		newReapCmd(),
 	)
 
 	return root

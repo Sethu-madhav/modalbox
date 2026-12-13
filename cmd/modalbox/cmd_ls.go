@@ -138,32 +138,42 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 		return nil
 	}
 
+	showTags := anyBoxHasTags(boxes)
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tPROFILE\tGPU\tSTATUS\tEST. RATE\tSSH HOST\tPROXY URL\tLAST ACTIVE")
+	header := "NAME\tPROFILE\tGPU\tSTATUS\tEST. RATE\tSSH HOST\tPROXY URL\tLAST ACTIVE"
+	if showTags {
+		header += "\tTAGS"
+	}
+	fmt.Fprintln(tw, header)
 	for _, b := range boxes {
-		gpu := b.GPU
-		if gpu == "" {
-			gpu = "-"
-		}
 		fmt.Fprintf(
 			tw,
-			"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
 			b.Name,
 			b.Profile,
-			gpu,
+			formatGPUCell(b),
 			b.Status,
 			types.FormatBurnEstimate(b, now),
 			b.SSHHost(),
 			proxy.BoxProxyURL(b.Name, cfg),
 			formatRelativeTime(b.LastActiveAt, now),
 		)
+		if showTags {
+			fmt.Fprintf(tw, "\t%s", formatTagsCell(b.Tags))
+		}
+		fmt.Fprintln(tw)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 
 	if runningCount, totalRate := types.TotalActiveHourlyRate(boxes); runningCount > 0 {
-		fmt.Fprintf(w, "\nActive spend: %d running box(es), est. ~$%.2f/hr (run 'modalbox pause --all' for $0/hr idle)\n", runningCount, totalRate)
+		if upper := types.CountUpperBoundEstimates(boxes); upper > 0 {
+			fmt.Fprintf(w, "\nActive spend: %d running box(es), est. up to ~$%.2f/hr (%d with a GPU preference list whose granted type is unknown; priced at the most expensive choice). Run 'modalbox pause --all' for $0/hr idle.\n", runningCount, totalRate, upper)
+		} else {
+			fmt.Fprintf(w, "\nActive spend: %d running box(es), est. ~$%.2f/hr (run 'modalbox pause --all' for $0/hr idle)\n", runningCount, totalRate)
+		}
+		fmt.Fprintln(w, "Estimates use list prices, not billing; see 'modalbox cost' for what Modal billed.")
 	}
 	return nil
 }
