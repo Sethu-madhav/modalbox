@@ -89,7 +89,7 @@ func newServeCmd() *cobra.Command {
 				}
 				if domain != "" {
 					cfg.TailscaleDomain = domain
-					if saveErr := types.SaveConfig(cfg); saveErr != nil {
+					if saveErr := persistTailscaleDomain(domain); saveErr != nil {
 						fmt.Fprintf(errOut, "Warning: could not save tailscale_domain to config.toml: %v\n", saveErr)
 					}
 				}
@@ -256,6 +256,30 @@ func ensureServeHubToken(flagToken string, cfg *types.Config, remoteReachable, p
 		cfg.HubToken = res.Token
 	}
 	return res, nil
+}
+
+// persistTailscaleDomain records domain as tailscale_domain in config.toml.
+// Like ensureServeHubToken it edits the on-disk file rather than saving the
+// loaded config, so environment overrides (MODALBOX_HUB_TOKEN,
+// MODALBOX_PROXY_ADDR, MODALBOX_HUB, ...) and defaults are never written to
+// disk. The file is left untouched when it already holds domain.
+func persistTailscaleDomain(domain string) error {
+	path, err := types.ConfigPath()
+	if err != nil {
+		return err
+	}
+	fileCfg, err := readConfigFile(path)
+	if err != nil {
+		return err
+	}
+	if fileCfg.TailscaleDomain == domain {
+		return nil
+	}
+	fileCfg.TailscaleDomain = domain
+	if err := types.SaveConfigToPath(path, fileCfg); err != nil {
+		return fmt.Errorf("save tailscale_domain to %s: %w", path, err)
+	}
+	return nil
 }
 
 // readConfigFile parses config.toml without applying environment overrides or defaults.

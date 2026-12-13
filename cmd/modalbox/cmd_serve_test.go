@@ -300,3 +300,130 @@ func TestServeHubURLHint(t *testing.T) {
 		}
 	}
 }
+
+func TestPersistTailscaleDomainKeepsEnvOverridesOffDisk(t *testing.T) {
+	_, stateDir := isolateServeEnv(t)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	onDisk := "app_name = \"custom-app\"\nssh_key_path = \"/keys/id_ed25519\"\nhub_token = \"disk-token\"\n"
+	if err := os.WriteFile(filepath.Join(stateDir, "config.toml"), []byte(onDisk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "env-only-secret-token"
+	t.Setenv("MODALBOX_HUB_TOKEN", secret)
+	t.Setenv("MODALBOX_PROXY_ADDR", "127.0.0.1:9999")
+	t.Setenv("MODALBOX_HUB", "https://env-hub.example.ts.net")
+
+	// What serve has in memory: env overrides applied on top of the file. The
+	// old code saved this struct, which leaked every env-only value to disk.
+	cfg, err := types.LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.HubToken != secret || cfg.ProxyAddr != "127.0.0.1:9999" || cfg.HubURL != "https://env-hub.example.ts.net" {
+		t.Fatalf("LoadConfig did not apply env overrides: %+v", cfg)
+	}
+
+	if err := persistTailscaleDomain("mac.tail1234.ts.net"); err != nil {
+		t.Fatalf("persistTailscaleDomain: %v", err)
+	}
+
+	path := filepath.Join(stateDir, "config.toml")
+	fileCfg, err := readConfigFile(path)
+	if err != nil {
+		t.Fatalf("readConfigFile: %v", err)
+	}
+	want := types.Config{
+		TailscaleDomain: "mac.tail1234.ts.net",
+		AppName:         "custom-app",
+		SSHKeyPath:      "/keys/id_ed25519",
+		HubToken:        "disk-token",
+	}
+	if *fileCfg != want {
+		t.Fatalf("config.toml = %+v, want %+v", *fileCfg, want)
+	}
+	raw := readConfigTOML(t, stateDir)
+	for _, leaked := range []string{secret, "9999", "proxy_addr", "env-hub", "hub_url"} {
+		if strings.Contains(raw, leaked) {
+			t.Fatalf("config.toml contains env-only value %q:\n%s", leaked, raw)
+		}
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("config.toml stat = %v, %v; want mode 0600", info, err)
+	}
+}
+
+func TestPersistTailscaleDomainCreatesConfig(t *testing.T) {
+	_, stateDir := isolateServeEnv(t)
+	t.Setenv("MODALBOX_HUB_TOKEN", "env-only-secret-token")
+	t.Setenv("MODALBOX_APP", "env-app")
+
+	if err := persistTailscaleDomain("mac.tail1234.ts.net"); err != nil {
+		t.Fatalf("persistTailscaleDomain: %v", err)
+	}
+	fileCfg, err := readConfigFile(filepath.Join(stateDir, "config.toml"))
+	if err != nil {
+		t.Fatalf("readConfigFile: %v", err)
+	}
+	if want := (types.Config{TailscaleDomain: "mac.tail1234.ts.net"}); *fileCfg != want {
+		t.Fatalf("config.toml = %+v, want only tailscale_domain", *fileCfg)
+	}
+	raw := readConfigTOML(t, stateDir)
+	if strings.Contains(raw, "env-only-secret-token") || strings.Contains(raw, "env-app") {
+		t.Fatalf("config.toml contains env-only values:\n%s", raw)
+	}
+}
+
+func TestPersistTailscaleDomainUnchangedDoesNotRewrite(t *testing.T) {
+	_, stateDir := isolateServeEnv(t)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Comments and layout would be lost by a rewrite through toml.Marshal, so
+	// identical bytes afterwards prove the file was not touched.
+	orig := []byte("# hand-edited\ntailscale_domain   =   \"mac.tail1234.ts.net\"\n\n# keep me\napp_name = \"custom-app\"\n")
+	path := filepath.Join(stateDir, "config.toml")
+	if err := os.WriteFile(path, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MODALBOX_HUB_TOKEN", "env-only-secret-token")
+
+	if err := persistTailscaleDomain("mac.tail1234.ts.net"); err != nil {
+		t.Fatalf("persistTailscaleDomain: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("config.toml was rewritten:\n%s", got)
+	}
+
+	// A different domain does update the file.
+	if err := persistTailscaleDomain("other.tail9999.ts.net"); err != nil {
+		t.Fatalf("persistTailscaleDomain: %v", err)
+	}
+	fileCfg, err := readConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileCfg.TailscaleDomain != "other.tail9999.ts.net" || fileCfg.AppName != "custom-app" || fileCfg.HubToken != "" {
+		t.Fatalf("config.toml after change = %+v", *fileCfg)
+	}
+}
+
+func TestPersistTailscaleDomainParseErrorMentionsPath(t *testing.T) {
+	_, stateDir := isolateServeEnv(t)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(stateDir, "config.toml")
+	if err := os.WriteFile(path, []byte("not = [valid toml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := persistTailscaleDomain("mac.tail1234.ts.net")
+	if err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("err = %v, want parse error naming %s", err, path)
+	}
+}
