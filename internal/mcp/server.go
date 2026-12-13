@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -486,7 +487,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "modalbox_exec",
-			Description: "Execute a command inside a modalbox devbox (auto-wakes if paused) and return stdout, stderr, and exit_code.",
+			Description: "Execute a command inside a modalbox devbox (auto-wakes if paused) and return stdout, stderr, and exit_code. Runs like an SSH login: as user dev, with /home/dev/.modalbox_env loaded and the login PATH, in /home/dev/workspace unless workdir is given.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -495,7 +496,7 @@ func toolDefinitions() []toolDefinition {
 						"description": "Name of the target box.",
 					},
 					"command": map[string]any{
-						"description": "Command to execute as an argv string array or a shell command string.",
+						"description": "Command to run as user dev: an argv string array (exec'd as is) or a shell command string (run with sh -c).",
 						"oneOf": []map[string]any{
 							{
 								"type":  "array",
@@ -508,7 +509,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"workdir": map[string]any{
 						"type":        "string",
-						"description": "Optional working directory inside the box.",
+						"description": "Optional absolute working directory inside the box (default /home/dev/workspace). Exit code 127 if it cannot be entered.",
 					},
 					"timeout_secs": map[string]any{
 						"type":        "integer",
@@ -1008,10 +1009,26 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		return toolErrorResult("name is required")
 	}
 
-	cmd, err := parseCommandArg(args.Command)
+	innerCmd, err := parseCommandArg(args.Command)
 	if err != nil {
 		return toolErrorResult(err.Error())
 	}
+	// Run the command the way an SSH login would: as dev, with the box env
+	// and login PATH, in the workspace (or the requested workdir). The wrapper
+	// does the cd, so ExecOpts.Workdir stays empty: a missing directory then
+	// fails with exit 127 and a clear message instead of an opaque Modal error.
+	workdir := args.Workdir
+	if strings.TrimSpace(workdir) == "" {
+		workdir = core.WorkspaceDir
+	}
+	// Boxes are Linux, so check for a leading "/" rather than filepath.IsAbs
+	// (which follows the client's OS). A relative path would depend on the
+	// exec's starting directory, and "-" would make the wrapper's cd go to
+	// $OLDPWD.
+	if !strings.HasPrefix(workdir, "/") {
+		return toolErrorResult("workdir must be an absolute path")
+	}
+	cmd := core.DevArgv(workdir, innerCmd)
 
 	box, err := s.store.GetBox(ctx, name)
 	if err != nil {
@@ -1051,9 +1068,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		woke = true
 	}
 
-	execOpts := &types.ExecOpts{
-		Workdir: args.Workdir,
-	}
+	execOpts := &types.ExecOpts{}
 	if args.TimeoutSecs > 0 {
 		execOpts.Timeout = time.Duration(args.TimeoutSecs) * time.Second
 	}

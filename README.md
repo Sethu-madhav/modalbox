@@ -179,6 +179,8 @@ Add `modalbox mcp` to `~/Library/Application Support/Claude/claude_desktop_confi
 
 Once connected, you can ask Claude to list, create, wake, pause, exec, snapshot, or remove boxes (e.g. *"Create a sandbox named `ml` with an L4 GPU and mount volume `hf-cache:/cache`"*), and attach Claude Desktop's **Code tab** via SSH (`Host: modalbox-ml`, `User: dev`, `Workspace: /home/dev/workspace`).
 
+`modalbox_exec` runs commands the way an SSH login does: as user `dev`, with `/home/dev/.modalbox_env` loaded and the same `PATH`, in `/home/dev/workspace` unless you pass an absolute `workdir`. A string `command` runs with `sh -c`; an array is executed as argv, unchanged.
+
 ### Claude Code CLI
 
 ```bash

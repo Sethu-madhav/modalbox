@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -642,10 +643,10 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 	if ensureAfterExec != 1 {
 		t.Fatalf("expected auto-wake EnsureRunning=1, got %d", ensureAfterExec)
 	}
-	if !reflect.DeepEqual(firstCmd, []string{"sh", "-c", "echo hello && ls"}) {
-		t.Fatalf("string command converted to %v, want [sh -c ...]", firstCmd)
+	if want := core.DevArgv("/workspace", []string{"sh", "-c", "echo hello && ls"}); !reflect.DeepEqual(firstCmd, want) {
+		t.Fatalf("string command converted to %q, want %q", firstCmd, want)
 	}
-	if firstOpts == nil || firstOpts.Workdir != "/workspace" || firstOpts.Timeout != 30*time.Second {
+	if firstOpts == nil || firstOpts.Workdir != "" || firstOpts.Timeout != 30*time.Second {
 		t.Fatalf("unexpected ExecOpts: %+v", firstOpts)
 	}
 
@@ -671,6 +672,12 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 	}
 	if execRes.ExitCode != 7 || execRes.Stderr != "failing command\n" {
 		t.Fatalf("unexpected non-zero execOutput: %+v", execRes)
+	}
+	lc.mu.Lock()
+	secondCmd := append([]string(nil), lc.execCmds[1]...)
+	lc.mu.Unlock()
+	if want := core.DevArgv(core.WorkspaceDir, []string{"pytest", "-q"}); !reflect.DeepEqual(secondCmd, want) {
+		t.Fatalf("array command = %q, want %q", secondCmd, want)
 	}
 
 	// 10. modalbox_wake explicitly
@@ -987,6 +994,7 @@ func TestMCPExecStaleRunningStatusAutoWakeRetry(t *testing.T) {
 
 	var execAttempts int
 	var seenSandboxIDs []string
+	var seenCmds [][]string
 	lc := &mockLifecycle{
 		ensureRunningF: func(_ context.Context, box *types.Box) (*types.Box, error) {
 			cp := cloneBox(box)
@@ -995,9 +1003,10 @@ func TestMCPExecStaleRunningStatusAutoWakeRetry(t *testing.T) {
 			cp.LastActiveAt = time.Now().UTC()
 			return cp, nil
 		},
-		execStreamF: func(_ context.Context, box *types.Box, _ []string, _ *types.ExecOpts) (*types.ExecPipes, error) {
+		execStreamF: func(_ context.Context, box *types.Box, cmd []string, _ *types.ExecOpts) (*types.ExecPipes, error) {
 			execAttempts++
 			seenSandboxIDs = append(seenSandboxIDs, box.SandboxID)
+			seenCmds = append(seenCmds, append([]string(nil), cmd...))
 			if execAttempts == 1 {
 				return nil, fmt.Errorf("remote exec failed: %w", types.ErrSandboxPaused)
 			}
@@ -1037,6 +1046,10 @@ func TestMCPExecStaleRunningStatusAutoWakeRetry(t *testing.T) {
 	}
 	if !reflect.DeepEqual(seenSandboxIDs, []string{"sx-stale-old", "sx-stale-woken"}) {
 		t.Fatalf("ExecStream sandbox IDs = %v, want [sx-stale-old sx-stale-woken]", seenSandboxIDs)
+	}
+	wantCmd := core.DevArgv(core.WorkspaceDir, []string{"echo", "hi"})
+	if !reflect.DeepEqual(seenCmds, [][]string{wantCmd, wantCmd}) {
+		t.Fatalf("ExecStream argv per attempt = %q, want the wrapped argv twice", seenCmds)
 	}
 
 	updatedBox, err := store.GetBox(context.Background(), "stale")
@@ -1435,5 +1448,140 @@ func TestMCPRmTool(t *testing.T) {
 	}
 	if !strings.Contains(string(khBytes), "modalbox-keep") {
 		t.Fatalf("expected modalbox-keep still preserved in known_hosts, got:\n%s", string(khBytes))
+	}
+}
+
+func TestMCPExecWrapsCommandAsDevUser(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	_ = store.CreateBox(ctx, &types.Box{
+		Name:         "devbox",
+		SandboxID:    "sx-devbox",
+		Profile:      types.ProfileDev,
+		Status:       types.StatusRunning,
+		LastActiveAt: time.Now().UTC(),
+	})
+	lc := &mockLifecycle{execStdout: "out\n", execStderr: "err\n", execExitCode: 3}
+	srv := NewServer(store, lc, nil)
+
+	awkward := []string{"printf", "%s\n", "-n", "two words", `it's "quoted"`, "$HOME $(id)", "a\nb", ""}
+	awkwardJSON, err := json.Marshal(awkward)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		args        string
+		wantArgv    []string
+		wantTimeout time.Duration
+	}{
+		{
+			name:     "string command in default workdir",
+			args:     `{"name":"devbox","command":"echo $HOME && ls -la"}`,
+			wantArgv: core.DevArgv(core.WorkspaceDir, []string{"sh", "-c", "echo $HOME && ls -la"}),
+		},
+		{
+			name:     "array command passed through untouched",
+			args:     `{"name":"devbox","command":` + string(awkwardJSON) + `}`,
+			wantArgv: core.DevArgv(core.WorkspaceDir, awkward),
+		},
+		{
+			name:        "explicit workdir and timeout",
+			args:        `{"name":"devbox","command":["make","test"],"workdir":"/home/dev/workspace/my repo","timeout_secs":45}`,
+			wantArgv:    core.DevArgv("/home/dev/workspace/my repo", []string{"make", "test"}),
+			wantTimeout: 45 * time.Second,
+		},
+		{
+			name:     "blank workdir falls back to the workspace",
+			args:     `{"name":"devbox","command":"pwd","workdir":"  "}`,
+			wantArgv: core.DevArgv(core.WorkspaceDir, []string{"sh", "-c", "pwd"}),
+		},
+	}
+	for i, tc := range cases {
+		res := srv.callTool(ctx, "modalbox_exec", json.RawMessage(tc.args))
+		if res.IsError {
+			t.Fatalf("%s: modalbox_exec error: %s", tc.name, res.Content[0].Text)
+		}
+		var out execOutput
+		if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+			t.Fatalf("%s: unmarshal execOutput: %v", tc.name, err)
+		}
+		if out.Box != "devbox" || out.ExitCode != 3 || out.Stdout != "out\n" || out.Stderr != "err\n" {
+			t.Fatalf("%s: execOutput = %+v", tc.name, out)
+		}
+
+		lc.mu.Lock()
+		gotArgv := lc.execCmds[i]
+		gotOpts := lc.execOpts[i]
+		lc.mu.Unlock()
+		if !reflect.DeepEqual(gotArgv, tc.wantArgv) {
+			t.Fatalf("%s: argv = %q, want %q", tc.name, gotArgv, tc.wantArgv)
+		}
+		if gotOpts == nil || gotOpts.Workdir != "" || gotOpts.Timeout != tc.wantTimeout {
+			t.Fatalf("%s: ExecOpts = %+v, want empty Workdir and Timeout %v", tc.name, gotOpts, tc.wantTimeout)
+		}
+	}
+	if len(lc.execCmds) != len(cases) {
+		t.Fatalf("ExecStream calls = %d, want %d", len(lc.execCmds), len(cases))
+	}
+}
+
+func TestMCPExecSchemaDescribesDevEnvironment(t *testing.T) {
+	for _, td := range toolDefinitions() {
+		if td.Name != "modalbox_exec" {
+			continue
+		}
+		props := td.InputSchema["properties"].(map[string]any)
+		for _, want := range []string{"user dev", "/home/dev/.modalbox_env", "/home/dev/workspace"} {
+			if !strings.Contains(td.Description, want) {
+				t.Errorf("description %q missing %q", td.Description, want)
+			}
+		}
+		if d := props["workdir"].(map[string]any)["description"].(string); !strings.Contains(d, "/home/dev/workspace") || !strings.Contains(d, "absolute") {
+			t.Errorf("workdir description %q missing default or absolute-path note", d)
+		}
+		if d := props["command"].(map[string]any)["description"].(string); !strings.Contains(d, "dev") {
+			t.Errorf("command description %q does not mention the dev user", d)
+		}
+		if req := td.InputSchema["required"].([]string); !reflect.DeepEqual(req, []string{"name", "command"}) {
+			t.Errorf("required = %v, want [name command]", req)
+		}
+		if len(props) != 4 {
+			t.Errorf("properties = %v, want name/command/workdir/timeout_secs only", props)
+		}
+		return
+	}
+	t.Fatal("modalbox_exec tool not defined")
+}
+
+func TestMCPExecRejectsNonAbsoluteWorkdir(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	// Paused, so any wake attempt would show up as an EnsureRunning call.
+	_ = store.CreateBox(ctx, &types.Box{
+		Name:      "devbox",
+		SandboxID: "sx-devbox",
+		Profile:   types.ProfileDev,
+		Status:    types.StatusPaused,
+	})
+	lc := &mockLifecycle{}
+	srv := NewServer(store, lc, nil)
+
+	for _, wd := range []string{"relative/dir", "-", "~/x"} {
+		args, err := json.Marshal(map[string]any{"name": "devbox", "command": []string{"ls"}, "workdir": wd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := srv.callTool(ctx, "modalbox_exec", args)
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "absolute") {
+			t.Fatalf("workdir %q: result = %+v, want an error mentioning absolute", wd, res)
+		}
+	}
+
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if len(lc.execCmds) != 0 || lc.ensureCalls != 0 {
+		t.Fatalf("ExecStream calls = %d, EnsureRunning calls = %d; want 0 and 0", len(lc.execCmds), lc.ensureCalls)
 	}
 }
