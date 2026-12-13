@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,15 +79,18 @@ type ServerConfig struct {
 
 // Server is the single-port HTTP + WebSocket reverse proxy and hub control API.
 type Server struct {
-	addr            string
-	hubToken        string
-	tailscaleDomain string
-	version         string
-	wakeTimeout     time.Duration
-	retryTimeout    time.Duration
-	store           types.Store
-	lifecycle       types.LifecycleClient
-	httpClient      *http.Client
+	addr     string
+	hubToken string
+	// sessionCookieValue is the expected modalbox_session cookie value derived
+	// from hubToken; empty when no hub token is configured.
+	sessionCookieValue string
+	tailscaleDomain    string
+	version            string
+	wakeTimeout        time.Duration
+	retryTimeout       time.Duration
+	store              types.Store
+	lifecycle          types.LifecycleClient
+	httpClient         *http.Client
 }
 
 // NewServer constructs a new reverse proxy and hub API server.
@@ -119,16 +121,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	httpClient := buildProxyHTTPClient(cfg.HTTPClient)
 
+	hubToken := strings.TrimSpace(cfg.HubToken)
+
 	return &Server{
-		addr:            addr,
-		hubToken:        cfg.HubToken,
-		tailscaleDomain: normalizeDomain(cfg.TailscaleDomain),
-		version:         version,
-		wakeTimeout:     wakeTimeout,
-		retryTimeout:    retryTimeout,
-		store:           cfg.Store,
-		lifecycle:       cfg.Lifecycle,
-		httpClient:      httpClient,
+		addr:               addr,
+		hubToken:           hubToken,
+		sessionCookieValue: sessionCookieValueFor(hubToken),
+		tailscaleDomain:    normalizeDomain(cfg.TailscaleDomain),
+		version:            version,
+		wakeTimeout:        wakeTimeout,
+		retryTimeout:       retryTimeout,
+		store:              cfg.Store,
+		lifecycle:          cfg.Lifecycle,
+		httpClient:         httpClient,
 	}, nil
 }
 
@@ -160,18 +165,34 @@ func (s *Server) Handler() http.Handler {
 }
 
 // ServeHTTP dispatches incoming requests according to routing priority:
+//  0. /__modalbox/login -> browser login page (reserved, never forwarded to a box)
 //  1. /api/v1/* -> Hub Control REST API
 //  2. /m/<box>[:<port>][/*] -> Path prefix fallback proxy
 //  3. Host-header routing -> <box>[-<port>].<tailscale_domain>, <box>[-<port>].localhost, <box>[-<port>].<tailnet>.ts.net
+//
+// Every request is classified as local or remote (see isLocalRequest). Remote
+// requests must present the hub token (header, or session cookie on box routes)
+// for everything except GET /api/v1/health.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == LoginPath {
+		s.handleLogin(w, r)
+		return
+	}
+
+	local := isLocalRequest(r)
+
 	if r.URL.Path == "/api/v1" || strings.HasPrefix(r.URL.Path, "/api/v1/") {
-		s.handleHubAPI(w, r)
+		s.handleHubAPI(w, r, local)
 		return
 	}
 
 	boxName, port, strippedPath, ok := ResolveBoxPortFromRequest(r, s.tailscaleDomain)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "no box route matched request")
+		return
+	}
+
+	if !s.authorizeBoxRequest(w, r, local) {
 		return
 	}
 
@@ -379,7 +400,7 @@ func isPrimaryPort(box *types.Box, targetPort int) bool {
 
 // --- Hub Control REST API ---
 
-func (s *Server) handleHubAPI(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleHubAPI(w http.ResponseWriter, r *http.Request, local bool) {
 	rel := strings.TrimPrefix(r.URL.Path, "/api/v1")
 	rel = strings.Trim(rel, "/")
 	var segs []string
@@ -400,9 +421,8 @@ func (s *Server) handleHubAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Auth check for all other /api/v1/* endpoints.
-	if !s.authorizeHubRequest(r) {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	// Auth check for all other /api/v1/* endpoints (header credentials only).
+	if !s.authorizeHubRequest(w, r, local) {
 		return
 	}
 
@@ -445,19 +465,6 @@ func (s *Server) handleHubAPI(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSONError(w, http.StatusNotFound, "api endpoint not found")
 	}
-}
-
-func (s *Server) authorizeHubRequest(r *http.Request) bool {
-	if s.hubToken == "" {
-		return true
-	}
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	parts := strings.SplitN(auth, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return false
-	}
-	provided := parts[1]
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.hubToken)) == 1
 }
 
 func (s *Server) handleListBoxes(w http.ResponseWriter, r *http.Request) {
@@ -966,7 +973,7 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, box *types.Bo
 			outReq.ContentLength = r.ContentLength
 		}
 		outReq.Host = targetURL.Host
-		copyProxyHeaders(outReq.Header, r, box.AuthToken, isPrimaryPort(box, targetPort), false)
+		copyProxyHeaders(outReq.Header, r, box.AuthToken, s.hubToken, isPrimaryPort(box, targetPort), false)
 
 		resp, err := s.httpClient.Do(outReq)
 		if err == nil && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusServiceUnavailable {
@@ -1050,7 +1057,7 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, box *typ
 		}
 
 		dialHeaders := make(http.Header)
-		copyProxyHeaders(dialHeaders, r, box.AuthToken, isPrimaryPort(box, targetPort), true)
+		copyProxyHeaders(dialHeaders, r, box.AuthToken, s.hubToken, isPrimaryPort(box, targetPort), true)
 
 		dialCtx, cancel := context.WithDeadline(ctx, retryDeadline)
 		conn, resp, err := websocket.Dial(dialCtx, wsURL.String(), &websocket.DialOptions{
@@ -1304,7 +1311,12 @@ func parseConnectionHeaderTokens(h http.Header) map[string]struct{} {
 	return extra
 }
 
-func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken string, injectBoxAuth bool, forWebSocket bool) {
+// copyProxyHeaders copies client request headers to an upstream request.
+// The hub credential never reaches the box: X-Modalbox-Auth is dropped, the
+// modalbox_session cookie is removed from Cookie (other cookies are kept), and
+// on non-primary ports an Authorization header carrying the hub token is
+// dropped. On the primary port Authorization is replaced by the box token.
+func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken, hubToken string, injectBoxAuth bool, forWebSocket bool) {
 	extraSkip := parseConnectionHeaderTokens(r.Header)
 
 	for k, vals := range r.Header {
@@ -1327,6 +1339,21 @@ func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken string, inj
 			if _, excluded := extraSkip[ck]; excluded {
 				continue
 			}
+		}
+		if ck == "Cookie" {
+			if remaining := stripSessionCookie(vals); remaining != "" {
+				dst.Set("Cookie", remaining)
+			}
+			continue
+		}
+		if ck == "Authorization" {
+			for _, v := range vals {
+				if bv, ok := bearerValue(v); ok && tokensEqual(bv, hubToken) {
+					continue
+				}
+				dst.Add(k, v)
+			}
+			continue
 		}
 		for _, v := range vals {
 			dst.Add(k, v)

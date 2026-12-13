@@ -173,16 +173,57 @@ code   --remote ssh-remote+modalbox-dev1 /home/dev/workspace
 ```bash
 # On your primary Mac / always-on Mac mini:
 modalbox up web --profile dev --t3
-modalbox serve --tailscale --hub-token "<random-secret>"
+modalbox serve --tailscale        # creates, saves, and prints a hub token on first run
 
 # Optional: run automatically at login via macOS LaunchAgent
 modalbox serve --tailscale --install-launchd
 
 # On a secondary Mac/Windows laptop (no Modal credentials needed):
-modalbox init --hub https://<mac-mini>.<tailnet>.ts.net --hub-token "<random-secret>"
+modalbox init --hub https://<mac-mini>.<tailnet>.ts.net --hub-token "<hub-token>"
 modalbox ls
 modalbox ssh web
 ```
+
+---
+
+## Remote Access & Authentication
+
+`modalbox serve` adds each box's own bearer token when it forwards to the box's main port, so anyone who can reach the proxy can use your boxes. It therefore treats requests from this machine differently from everyone else.
+
+A request is **local** only if all of these hold:
+
+- it comes from a loopback address (`127.0.0.1`, `::1`);
+- it carries no forwarding header (`X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`, `X-Real-Ip`, or any `Tailscale-*` header);
+- its `Host` is `localhost`, `*.localhost`, or a loopback IP.
+
+Everything else is **remote**. That covers traffic arriving through Tailscale Serve, which connects from loopback but always adds forwarding headers, and web pages on other domains that resolve to 127.0.0.1 (DNS rebinding).
+
+| Request | Box URLs | `/api/v1/*` |
+| :--- | :--- | :--- |
+| Local | No credentials needed | Hub token only if one is configured |
+| Remote | Hub token required | Hub token required (`GET /api/v1/health` stays open) |
+| Remote, no hub token configured | `403` | `403` |
+
+### The hub token
+
+When serve can be reached from other machines (`--tailscale`, or an `--addr` that is not loopback) and no token is configured, `modalbox serve` creates one, saves it as `hub_token` in `~/.modalbox/config.toml`, and prints it once. `--install-launchd` does the same at install time; the LaunchAgent reads the token from `config.toml` and it is never written into the plist.
+
+To use your own token, pass `--hub-token`, set `hub_token` in `config.toml`, or set `MODALBOX_HUB_TOKEN`. To rotate it, change it and restart `modalbox serve`; that signs out every browser.
+
+### How clients send it
+
+- **Another machine's `modalbox` CLI:** `modalbox init --hub <url> --hub-token <token>`. The CLI and `ssh` through the hub then send `Authorization: Bearer <token>`.
+- **Browsers:** opening a box URL from another machine shows a login page at `/__modalbox/login`. Paste the hub token. modalbox sets a `modalbox_session` cookie (HttpOnly, SameSite=Lax, 30 days, Secure over HTTPS) and returns you to the page you asked for. The cookie is derived from the token and does not contain it. It works for box URLs only, never for `/api/v1/*`, and you log in once per hostname.
+- **Editors, apps, and scripts** (T3 Code, curl, ...): send the token in a header on every request, including WebSocket upgrades. Use `X-Modalbox-Auth` when the app on a preview port needs its own `Authorization` header.
+
+```bash
+curl -H "Authorization: Bearer $HUB_TOKEN" https://<hub>.<tailnet>.ts.net/api/v1/boxes
+curl -H "X-Modalbox-Auth: $HUB_TOKEN"      https://<hub>.<tailnet>.ts.net/m/web:3000/
+```
+
+The hub credential never reaches a box: `X-Modalbox-Auth` and the session cookie are removed (your app's other cookies are kept), `Authorization` is replaced by the box's own token on the main port, and on other ports an `Authorization` header is passed through unless it carries the hub token.
+
+> **Do not forward the serve port at the TCP level.** `ssh -L`, `socat`, and `tailscale serve --tcp` deliver connections from loopback with no forwarding headers, so they look local and skip the token check. Use `--tailscale` or `--addr` instead.
 
 ---
 
@@ -200,7 +241,7 @@ modalbox ssh web
 | `modalbox ssh [-A] <name> [-- cmd...]` | Open interactive SSH (with optional `-A` agent forwarding) or run a remote command |
 | `modalbox ssh-proxy <host>` | Internal OpenSSH `ProxyCommand` transport (raw stdout only) |
 | `modalbox wake <name>` / `pause <name\|--all>` / `rm <name> [--force]` | Lifecycle management (`pause --all` pauses every running box to `$0/hr`) |
-| `modalbox serve [--addr HOST:PORT] [--tailscale] [--install-launchd] [--hub-token TOK]` | Single-port HTTP/WSS reverse proxy (with `<box>-<port>` previews) + Hub API |
+| `modalbox serve [--addr HOST:PORT] [--tailscale] [--install-launchd] [--hub-token TOK]` | Single-port HTTP/WSS reverse proxy (with `<box>-<port>` previews) + Hub API; remote requests need the hub token |
 | `modalbox pair <name>` | Print client connection snippets and preview URLs |
 | `modalbox mcp` | Run stdio JSON-RPC 2.0 MCP server (`list`, `create`, `wake`, `pause`, `exec`, `status`, `snapshot`, `rm`) |
 | `modalbox doctor` | Read-only environment, auth, SSH/SFTP, and hub health check |
