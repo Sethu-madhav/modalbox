@@ -16,6 +16,7 @@ import (
 
 	modal "github.com/modal-labs/modal-client/go"
 
+	"github.com/Sethu-madhav/modalbox/internal/timing"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -462,7 +463,9 @@ func boxLockKey(box *types.Box) string {
 
 // CheckAuth verifies Modal credentials and connectivity against the configured Modal app.
 func (c *ModalClient) CheckAuth(ctx context.Context) error {
+	stop := timing.Start(ctx, "auth.init")
 	backend, err := c.ensureBackend()
+	stop()
 	if err != nil {
 		return err
 	}
@@ -470,7 +473,10 @@ func (c *ModalClient) CheckAuth(ctx context.Context) error {
 	if c.cfg != nil && c.cfg.AppName != "" {
 		appName = c.cfg.AppName
 	}
-	if err := backend.CheckApp(ctx, appName); err != nil {
+	stop = timing.Start(ctx, "auth.check_app")
+	err = backend.CheckApp(ctx, appName)
+	stop()
+	if err != nil {
 		return fmt.Errorf("modal authentication check failed: %w", err)
 	}
 	return nil
@@ -525,7 +531,9 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	}
 
 	ports := resolved.AllPorts()
+	stopTunnels := timing.Start(ctx, "create.tunnels")
 	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports)
+	stopTunnels()
 	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = sb.Terminate(cleanupCtx, false)
@@ -534,7 +542,10 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	}
 
 	if resolved.RepoURL != "" && !resolved.SkipRepoClone {
-		if err := cloneRepoExec(ctx, sb, resolved.RepoURL, resolved.EnvVars); err != nil {
+		stopClone := timing.Start(ctx, "create.clone")
+		err := cloneRepoExec(ctx, sb, resolved.RepoURL, resolved.EnvVars)
+		stopClone()
+		if err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_, _ = sb.Terminate(cleanupCtx, false)
 			cancel()
@@ -610,6 +621,7 @@ func (c *ModalClient) createPersistentSandbox(
 		},
 	}
 
+	createStart := time.Now()
 	sb, err := backend.CreateSandbox(ctx, req)
 	if err != nil && isExperimentalOptionsInvalidError(err) {
 		fallbackParams := *req.Params
@@ -621,10 +633,15 @@ func (c *ModalClient) createPersistentSandbox(
 		sb, err = backend.CreateSandbox(ctx, fallbackReq)
 	}
 	if err != nil {
+		timing.Since(ctx, "create.persistent_rejected", createStart)
 		return nil, fmt.Errorf("create persistent sandbox for %q: %w", opts.Name, err)
 	}
+	timing.Since(ctx, "create.sandbox", createStart)
 
-	if err := runBootstrapExec(ctx, sb, bootstrapEnv); err != nil {
+	stopBootstrap := timing.Start(ctx, "create.bootstrap")
+	err = runBootstrapExec(ctx, sb, bootstrapEnv)
+	stopBootstrap()
+	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = sb.Terminate(cleanupCtx, false)
 		cancel()
@@ -665,7 +682,9 @@ func (c *ModalClient) createV1Sandbox(
 		},
 	}
 
+	stop := timing.Start(ctx, "create.sandbox")
 	sb, err := createV1SandboxWithFallback(ctx, backend, req)
+	stop()
 	if err != nil {
 		return nil, fmt.Errorf("create %s sandbox for %q: %w", opts.Profile, opts.Name, err)
 	}
@@ -852,7 +871,9 @@ func (c *ModalClient) EnsureRunning(ctx context.Context, box *types.Box) (*types
 }
 
 func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandboxBackend, cur *types.Box) (*types.Box, error) {
+	stop := timing.Start(ctx, "ensure.get_sandbox")
 	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	stop()
 	if err != nil {
 		if isNotFoundError(err) {
 			cur.Status = types.StatusStopped
@@ -862,7 +883,9 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 		return nil, fmt.Errorf("load persistent sandbox %s: %w", cur.SandboxID, err)
 	}
 
+	stop = timing.Start(ctx, "ensure.ready_check")
 	readyErr := sb.WaitUntilReady(ctx, readyFastCheckTimeout)
+	stop()
 	if readyErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -879,17 +902,25 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 			return nil, fmt.Errorf("wait for sandbox %s: %w", cur.SandboxID, readyErr)
 		}
 
-		if err := sb.ExperimentalResume(ctx); err != nil {
+		stop = timing.Start(ctx, "ensure.resume")
+		err = sb.ExperimentalResume(ctx)
+		stop()
+		if err != nil {
 			return nil, fmt.Errorf("resume sandbox %s: %w", cur.SandboxID, err)
 		}
-		if err := sb.WaitUntilReady(ctx, readyResumeTimeout); err != nil {
+		stop = timing.Start(ctx, "ensure.wait_ready")
+		err = sb.WaitUntilReady(ctx, readyResumeTimeout)
+		stop()
+		if err != nil {
 			return nil, fmt.Errorf("wait for resumed sandbox %s: %w", cur.SandboxID, err)
 		}
 	}
 
 	if needsTunnelRefresh(cur) {
 		ports := cur.AllPorts()
+		stop = timing.Start(ctx, "ensure.tunnels")
 		urls, err := fetchTunnelURLs(ctx, sb, ports)
+		stop()
 		if err != nil {
 			return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, err)
 		}
@@ -913,13 +944,19 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 
 func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBackend, cur *types.Box) (*types.Box, error) {
 	if cur.SandboxID != "" {
+		stop := timing.Start(ctx, "ensure.get_sandbox")
 		sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+		stop()
 		if err == nil {
+			stop = timing.Start(ctx, "ensure.poll")
 			exitCode, pollErr := sb.Poll(ctx)
+			stop()
 			if pollErr == nil && exitCode == nil {
 				if needsTunnelRefresh(cur) {
 					ports := cur.AllPorts()
+					stop = timing.Start(ctx, "ensure.tunnels")
 					urls, tErr := fetchTunnelURLs(ctx, sb, ports)
+					stop()
 					if tErr != nil {
 						return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, tErr)
 					}
@@ -945,7 +982,10 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 			// The existing GPU sandbox has exited (for example after hitting
 			// its 5-10m auto-idle timeout). Prefer its automatic exit snapshot
 			// when available so work survives idle stops.
-			if exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
+			stop = timing.Start(ctx, "ensure.exit_snapshot")
+			exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout)
+			stop()
+			if snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
 				trimmed := strings.TrimSpace(exitSnapID)
 				if trimmed != cur.SnapshotImageID {
 					cur.SnapshotImageID = trimmed
@@ -1018,12 +1058,16 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		},
 	}
 
+	stop := timing.Start(ctx, "ensure.recreate")
 	newSB, err := createV1SandboxWithFallback(ctx, backend, req)
+	stop()
 	if err != nil {
 		return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w", cur.SnapshotImageID, err)
 	}
 
+	stop = timing.Start(ctx, "ensure.tunnels")
 	tunnelURLs, err := fetchTunnelURLs(ctx, newSB, ports)
+	stop()
 	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = newSB.Terminate(cleanupCtx, false)
@@ -1069,11 +1113,15 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		if err != nil {
 			return nil, err
 		}
+		stop := timing.Start(ctx, "pause.get_sandbox")
 		sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+		stop()
 		if err != nil {
 			return nil, fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
 		}
+		stop = timing.Start(ctx, "pause.rpc")
 		err = sb.ExperimentalPause(ctx, persistentDrainTimeoutSecs*time.Second)
+		stop()
 		if err != nil && !isSandboxPausedError(err) {
 			return nil, fmt.Errorf("pause persistent sandbox %s: %w", cur.SandboxID, err)
 		}
@@ -1127,7 +1175,9 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		return nil, err
 	}
 
+	stop := timing.Start(ctx, "pause.get_sandbox")
 	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	stop()
 	if err != nil {
 		if isNotFoundError(err) && cur.SnapshotImageID != "" {
 			cur.Status = types.StatusPaused
@@ -1146,7 +1196,9 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		return nil, fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
 	}
 
+	stop = timing.Start(ctx, "pause.poll")
 	exitCode, pollErr := sb.Poll(ctx)
+	stop()
 	if pollErr != nil {
 		if isNotFoundError(pollErr) && cur.SnapshotImageID != "" {
 			cur.Status = types.StatusPaused
@@ -1165,7 +1217,10 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		return nil, fmt.Errorf("poll gpu sandbox %s: %w", cur.SandboxID, pollErr)
 	}
 	if exitCode != nil {
-		if exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
+		stop = timing.Start(ctx, "pause.exit_snapshot")
+		exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout)
+		stop()
+		if snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
 			cur.SnapshotImageID = strings.TrimSpace(exitSnapID)
 		} else if snapErr != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -1187,11 +1242,16 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		return nil, fmt.Errorf("%w: gpu sandbox %s already exited with no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
 	}
 
+	stop = timing.Start(ctx, "pause.snapshot")
 	snapshotID, err := sb.SnapshotFilesystem(ctx)
+	stop()
 	if err != nil {
 		return nil, fmt.Errorf("snapshot gpu sandbox %s: %w", cur.SandboxID, err)
 	}
-	if _, err := sb.Terminate(ctx, true); err != nil && !isNotFoundError(err) {
+	stop = timing.Start(ctx, "pause.terminate")
+	_, err = sb.Terminate(ctx, true)
+	stop()
+	if err != nil && !isNotFoundError(err) {
 		return nil, fmt.Errorf("terminate gpu sandbox %s after snapshot %s: %w", cur.SandboxID, snapshotID, err)
 	}
 
@@ -1378,7 +1438,9 @@ func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
 		return err
 	}
 
+	stop := timing.Start(ctx, "terminate.get_sandbox")
 	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	stop()
 	if err != nil {
 		if isNotFoundError(err) {
 			return nil
@@ -1386,7 +1448,10 @@ func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
 		return fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
 	}
 
-	if _, err := sb.Terminate(ctx, true); err != nil && !isNotFoundError(err) {
+	stop = timing.Start(ctx, "terminate.rpc")
+	_, err = sb.Terminate(ctx, true)
+	stop()
+	if err != nil && !isNotFoundError(err) {
 		return fmt.Errorf("terminate sandbox %s: %w", cur.SandboxID, err)
 	}
 	return nil

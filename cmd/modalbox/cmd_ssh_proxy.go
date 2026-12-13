@@ -3,12 +3,14 @@ package main
 import (
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/store"
+	"github.com/Sethu-madhav/modalbox/internal/timing"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -25,9 +27,37 @@ func newSSHProxyCmd() *cobra.Command {
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
 			ctx := cmd.Context()
 			host := args[0]
+
+			// Opt-in phase tracing for `modalbox bench`. OpenSSH SIGHUPs its
+			// ProxyCommand when the client exits, so the trace is flushed at the
+			// first remote byte; the deferred flush only covers paths that never
+			// get there. Trace errors are ignored and nothing touches stdout/stderr.
+			endInit := func() {}
+			var flushTrace func(err error)
+			if traceFile := os.Getenv(timing.EnvTraceFile); traceFile != "" {
+				rec := timing.NewRecorder()
+				ctx = timing.WithRecorder(ctx, rec)
+				endInit = sync.OnceFunc(timing.Start(ctx, "proxy.init"))
+				var once sync.Once
+				flushTrace = func(err error) {
+					once.Do(func() {
+						endInit()
+						trace := timing.Trace{
+							Command: "ssh-proxy",
+							Host:    types.NormalizeBoxName(host),
+							Phases:  rec.Phases(),
+						}
+						if err != nil {
+							trace.Error = err.Error()
+						}
+						_ = timing.AppendTrace(traceFile, trace)
+					})
+				}
+				defer func() { flushTrace(retErr) }()
+			}
 
 			cfg, err := types.LoadConfig()
 			if err != nil {
@@ -72,7 +102,11 @@ func newSSHProxyCmd() *cobra.Command {
 				HubURL:     cfg.HubURL,
 				HubToken:   cfg.HubToken,
 			}
+			if flushTrace != nil {
+				opts.OnFirstByte = func() { flushTrace(nil) }
+			}
 
+			endInit()
 			return ssh.RunProxyWithOptions(
 				ctx,
 				host,

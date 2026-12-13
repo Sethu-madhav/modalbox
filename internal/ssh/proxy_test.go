@@ -12,10 +12,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/Sethu-madhav/modalbox/internal/timing"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -1687,4 +1689,143 @@ func TestRunProxyBoundedShutdownWait(t *testing.T) {
 			t.Fatalf("stdout = %q; want ok", stdout.String())
 		}
 	})
+}
+
+// delayedReader sleeps before its first Read, simulating remote sshd latency.
+type delayedReader struct {
+	r     io.Reader
+	delay time.Duration
+	slept bool
+}
+
+func (d *delayedReader) Read(p []byte) (int, error) {
+	if !d.slept {
+		d.slept = true
+		time.Sleep(d.delay)
+	}
+	return d.r.Read(p)
+}
+
+func TestRunProxyRecordsTimingPhases(t *testing.T) {
+	const firstByteDelay = 20 * time.Millisecond
+	banner := []byte("SSH-2.0-OpenSSH_9.8\r\n\x00\xff")
+
+	tests := []struct {
+		name         string
+		withRecorder bool
+		withCallback bool
+		stdout       []byte
+		execErr      error
+		wantPhases   []string
+		wantCalls    int32
+	}{
+		{
+			name:         "recorder and callback",
+			withRecorder: true,
+			withCallback: true,
+			stdout:       banner,
+			wantPhases:   []string{"proxy.wake", "proxy.exec_start", "proxy.first_byte"},
+			wantCalls:    1,
+		},
+		{
+			name:         "recorder only",
+			withRecorder: true,
+			stdout:       banner,
+			wantPhases:   []string{"proxy.wake", "proxy.exec_start", "proxy.first_byte"},
+		},
+		{
+			name:         "callback only",
+			withCallback: true,
+			stdout:       banner,
+			wantCalls:    1,
+		},
+		{
+			name:   "neither recorder nor callback",
+			stdout: banner,
+		},
+		{
+			name:         "remote stdout closes without bytes",
+			withRecorder: true,
+			withCallback: true,
+			wantPhases:   []string{"proxy.wake", "proxy.exec_start"},
+		},
+		{
+			name:         "exec start fails",
+			withRecorder: true,
+			withCallback: true,
+			execErr:      errors.New("exec refused"),
+			wantPhases:   []string{"proxy.wake", "proxy.exec_start"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newFakeStore(&types.Box{Name: "api", SandboxID: "sx-t1", Status: types.StatusPaused})
+			lc := &fakeLifecycle{
+				execStreamFn: func(ctx context.Context, b *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
+					if tt.execErr != nil {
+						return nil, tt.execErr
+					}
+					// One byte per Read so the hook sees many reads.
+					src := &delayedReader{r: iotest.OneByteReader(bytes.NewReader(tt.stdout)), delay: firstByteDelay}
+					return &types.ExecPipes{
+						Stdin:  &trackingWriteCloser{WriteCloser: nopWriteCloser{}},
+						Stdout: io.NopCloser(src),
+						Stderr: io.NopCloser(bytes.NewReader(nil)),
+						WaitContextFunc: func(ctx context.Context) (int, error) {
+							return 0, nil
+						},
+					}, nil
+				},
+			}
+
+			ctx := context.Background()
+			var rec *timing.Recorder
+			if tt.withRecorder {
+				rec = timing.NewRecorder()
+				ctx = timing.WithRecorder(ctx, rec)
+			}
+			var calls atomic.Int32
+			opts := ProxyOptions{}
+			if tt.withCallback {
+				opts.OnFirstByte = func() {
+					calls.Add(1)
+					if rec != nil {
+						phases := rec.Phases()
+						if len(phases) == 0 || phases[len(phases)-1].Name != "proxy.first_byte" {
+							t.Errorf("OnFirstByte ran before proxy.first_byte was recorded: %+v", phases)
+						}
+					}
+				}
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := RunProxyWithOptions(ctx, "api", store, lc, nil, bytes.NewReader(nil), &stdout, &stderr, opts)
+			if tt.execErr != nil {
+				if !errors.Is(err, tt.execErr) {
+					t.Fatalf("RunProxyWithOptions error = %v, want %v", err, tt.execErr)
+				}
+			} else if err != nil {
+				t.Fatalf("RunProxyWithOptions failed: %v", err)
+			}
+
+			if !bytes.Equal(stdout.Bytes(), tt.stdout) {
+				t.Fatalf("stdout = %q; want exactly the remote bytes %q", stdout.Bytes(), tt.stdout)
+			}
+			if got := calls.Load(); got != tt.wantCalls {
+				t.Fatalf("OnFirstByte calls = %d, want %d", got, tt.wantCalls)
+			}
+
+			var gotPhases []string
+			for _, p := range rec.Phases() {
+				gotPhases = append(gotPhases, p.Name)
+				if p.Name == "proxy.first_byte" && p.Duration() < firstByteDelay {
+					t.Errorf("proxy.first_byte = %v, want >= %v", p.Duration(), firstByteDelay)
+				}
+			}
+			if strings.Join(gotPhases, ",") != strings.Join(tt.wantPhases, ",") {
+				t.Fatalf("phases = %v, want %v", gotPhases, tt.wantPhases)
+			}
+		})
+	}
 }

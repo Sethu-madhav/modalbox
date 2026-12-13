@@ -286,6 +286,78 @@ Clients are told apart by IP address: the address that Tailscale Serve (or anoth
 | `modalbox pair <name>` | Print client connection snippets and preview URLs |
 | `modalbox mcp` | Run stdio JSON-RPC 2.0 MCP server (`list`, `create`, `wake`, `pause`, `exec`, `status`, `snapshot`, `rm`) |
 | `modalbox doctor` | Read-only environment, auth, SSH/SFTP, and hub health check |
+| `modalbox bench [--profile dev\|lite\|gpu] [--gpu TYPE] [--runs N] [--size SIZE] [--idle DUR] [--warmup] [--json]` | Time create, SSH connect, wake-on-connect, round trips, SFTP throughput, pause, and terminate on throwaway boxes |
+
+---
+
+## Benchmarking
+
+`modalbox bench` measures how long the things you wait on actually take, against real Modal sandboxes. Each run creates a fresh `bench-<hex>` box, measures it, and removes it.
+
+```bash
+modalbox bench                                   # 3 runs on a lite box, 8 MiB SFTP payload
+modalbox bench --profile dev --runs 5 --warmup   # VM profile; --warmup keeps a cold image build out of the first create
+modalbox bench --json > bench.json               # machine-readable report (schema_version 1)
+```
+
+| Phase | What it times |
+| :--- | :--- |
+| `auth` | First Modal RPC, including connection setup |
+| `create` | Creating the sandbox, as `modalbox up` does |
+| `ssh.first` | First SSH connection to the new box |
+| `ssh.connect` | A fresh, non-multiplexed SSH connection to a running box |
+| `ssh.exec` | One command over an already-open ControlMaster connection |
+| `ssh.rtt` | One line echoed through an open session (interactive latency) |
+| `sftp.upload` / `sftp.download` | SFTP transfer of a random payload, with MiB/s; the download is SHA-256 verified |
+| `pause` | `modalbox pause` |
+| `wake.ssh` | A fresh SSH connection to the paused box: the wait between `ssh` and a shell after the box went idle |
+| `terminate` | `modalbox rm` |
+
+An excerpt from one default run (lite profile, on a workspace without native persistent sandboxes). It shows the shape of the output; the numbers are from one machine on one day, not a reference:
+
+```text
+  profile:      lite
+  runtime:      gvisor
+  sandbox:      snapshot-backed (pause snapshots, wake recreates)
+  runs:         3/3 completed
+  payload:      8 MiB
+  multiplexing: yes (ssh ControlMaster)
+
+PHASE                         N   MEDIAN  P90    MIN    MAX    MIB/S
+create                        3   678ms   827ms  592ms  865ms
+  create.persistent_rejected  3   328ms   400ms  222ms  418ms
+  create.sandbox              3   369ms   431ms  350ms  447ms
+ssh.first                     3   1.67s   1.76s  1.60s  1.78s
+ssh.connect                   9   1.26s   1.31s  1.11s  1.32s
+ssh.exec                      30  112ms   170ms  62ms   197ms
+ssh.rtt                       60  32ms    36ms   16ms   122ms
+sftp.upload                   3   10.2s   10.4s  6.14s  10.5s  0.79
+sftp.download                 3   1.13s   1.17s  839ms  1.18s  7.06
+pause                         3   2.53s   2.72s  2.45s  2.77s
+wake.ssh                      3   2.00s   2.35s  1.89s  2.43s
+  proxy.init                  3   30ms    30ms   30ms   30ms
+  proxy.wake                  3   662ms   699ms  629ms  708ms
+    ensure.poll               3   112ms   151ms  105ms  161ms
+    ensure.exit_snapshot      3   48ms    52ms   47ms   53ms
+    ensure.recreate           3   280ms   296ms  216ms  300ms
+  proxy.exec_start            3   785ms   824ms  656ms  834ms
+  proxy.first_byte            3   83ms    97ms   53ms   100ms
+  ssh.session                 3   490ms   823ms  330ms  906ms
+terminate                     3   984ms   1.09s  647ms  1.12s
+```
+
+Indented rows break a phase down. `proxy.*` are the steps inside `modalbox ssh-proxy` (`proxy.wake` is the wake itself, with its `ensure.*` Modal calls; `proxy.exec_start` starts `sshd` in the box), and `ssh.session` is the rest of the connection: key exchange, auth, the command, and teardown. `create.persistent_rejected` is time spent on a native persistent sandbox that Modal refused before modalbox fell back to a snapshot-backed one.
+
+- **Cost:** the boxes are real, billed sandboxes. They are terminated and removed when the benchmark ends, fails, or is interrupted with Ctrl-C, and they carry a 5-minute idle timeout (`--idle`) as a backstop. While a run is in progress its box is listed by `modalbox ls`, so `modalbox rm <name> --force` works if anything is ever left behind.
+- **Isolation:** the benchmark uses its own SSH config, key, and `known_hosts` in a temporary directory. `~/.ssh` is not read or written.
+- **Variance:** results depend on Modal's region and load at that moment, so compare medians from several runs rather than single samples.
+- **Where it runs:** on the machine that holds the Modal credentials and `state.db`, not on a secondary hub client.
+
+To trace the same `proxy.*` and `ensure.*` phases for any connection, set `MODALBOX_TIMINGS_FILE`; each `ssh-proxy` invocation appends one JSON line to that file:
+
+```bash
+MODALBOX_TIMINGS_FILE=/tmp/modalbox-trace.jsonl ssh modalbox-dev1 true
+```
 
 ---
 
@@ -296,6 +368,7 @@ make check       # gofmt + go vet + go test -race + bash -n on all scripts
 make build       # static stripped ./bin/modalbox
 make build-all   # cross-compile all 6 OS/arch targets into ./dist/
 make smoke       # live end-to-end Modal verification (creates, SSH, SFTP, pause, auto-resume, force-rm cleanup)
+make bench       # live timing run against Modal (see Benchmarking above)
 ```
 
 [CI](.github/workflows/ci.yml) runs `make check` on Linux and macOS and cross-compiles all six targets on every push and pull request.
