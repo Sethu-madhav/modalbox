@@ -445,9 +445,6 @@ func forkSourceImage(ctx context.Context, st types.Store, lc types.LifecycleClie
 	imageID, err := snapshotSourceBox(ctx, lc, src)
 	if err != nil {
 		_ = st.LogEvent(ctx, src.Name, types.EventError, fmt.Sprintf("fork snapshot failed: %v", err))
-		if errors.Is(err, types.ErrSandboxPaused) {
-			return "", fmt.Errorf("%w (run `modalbox wake %s` first, then fork again)", err, src.Name)
-		}
 		return "", err
 	}
 	_ = st.LogEvent(ctx, src.Name, types.EventSnapshot, fmt.Sprintf("image=%s fork clones=%d", imageID, clones))

@@ -1328,7 +1328,7 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 			if boxHint == "" {
 				boxHint = cur.SandboxID
 			}
-			return "", fmt.Errorf("%w: persistent sandbox %s is paused; wake it first (e.g. `modalbox up %s`) before taking a live snapshot", types.ErrSandboxPaused, cur.SandboxID, boxHint)
+			return "", fmt.Errorf("%w: persistent sandbox %s is paused; wake it first (`modalbox wake %s`) before taking a live snapshot", types.ErrSandboxPaused, cur.SandboxID, boxHint)
 		}
 		if isNotFoundError(err) {
 			return "", fmt.Errorf("%w: persistent sandbox %s", types.ErrSandboxStopped, cur.SandboxID)

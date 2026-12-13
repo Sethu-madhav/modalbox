@@ -840,7 +840,11 @@ func (s *Server) resolveFromImage(ctx context.Context, from string) (string, err
 		return "", fmt.Errorf("lookup source box %q: %v", boxName, err)
 	}
 
-	if srcBox.Status != types.StatusRunning {
+	// A paused or stopped snapshot-backed (GPU/V1) box already has an up-to-date
+	// image from its pause. Persistent (sx-*) boxes do not: native pause never
+	// refreshes SnapshotImageID, so a stored image there may be stale and a live
+	// snapshot is required (same rule as `modalbox up --from` and `modalbox fork`).
+	if srcBox.Status != types.StatusRunning && !srcBox.IsPersistent() {
 		if imgID := strings.TrimSpace(srcBox.SnapshotImageID); imgID != "" {
 			return imgID, nil
 		}
