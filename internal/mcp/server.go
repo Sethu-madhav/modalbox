@@ -1,0 +1,1038 @@
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"modalbox/internal/proxy"
+	"modalbox/internal/ssh"
+	"modalbox/internal/types"
+)
+
+const (
+	protocolVersion    = "2024-11-05"
+	serverName         = "modalbox"
+	serverVersion      = "0.1.0"
+	maxMessageBytes    = 16 << 20 // 16 MiB
+	maxExecOutputBytes = 4 << 20  // 4 MiB per stream
+	defaultEventLimit  = 20
+)
+
+// Standard JSON-RPC 2.0 error codes.
+const (
+	errCodeParseError     = -32700
+	errCodeInvalidRequest = -32600
+	errCodeMethodNotFound = -32601
+	errCodeInvalidParams  = -32602
+	errCodeInternalError  = -32603
+)
+
+// PublicKeyProvider resolves or generates the SSH public key to inject into newly created boxes.
+type PublicKeyProvider func(cfg *types.Config) (string, error)
+
+// ServerOption configures optional behavior on an MCP Server.
+type ServerOption func(*Server)
+
+// WithPublicKeyProvider overrides the SSH public key provider used by modalbox_create.
+func WithPublicKeyProvider(fn PublicKeyProvider) ServerOption {
+	return func(s *Server) {
+		s.pubKeyProvider = fn
+	}
+}
+
+func defaultPublicKeyProvider(cfg *types.Config) (string, error) {
+	_, pubKey, _, err := ssh.EnsureSSHKeypair(cfg)
+	if err != nil {
+		return "", err
+	}
+	return pubKey, nil
+}
+
+// Server implements a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio and HTTP.
+type Server struct {
+	store          types.Store
+	lifecycle      types.LifecycleClient
+	cfg            *types.Config
+	version        string
+	pubKeyProvider PublicKeyProvider
+	writeMu        sync.Mutex
+}
+
+// NewServer constructs an MCP server backed by store, lifecycle, and cfg.
+func NewServer(store types.Store, lifecycle types.LifecycleClient, cfg *types.Config) *Server {
+	return NewServerWithOptions(store, lifecycle, cfg)
+}
+
+// NewServerWithOptions constructs an MCP server backed by store, lifecycle, cfg, and optional overrides.
+func NewServerWithOptions(store types.Store, lifecycle types.LifecycleClient, cfg *types.Config, opts ...ServerOption) *Server {
+	if cfg == nil {
+		cfg = &types.Config{
+			ProxyAddr: types.DefaultProxyAddr,
+			AppName:   types.DefaultAppName,
+		}
+	}
+	s := &Server{
+		store:          store,
+		lifecycle:      lifecycle,
+		cfg:            cfg,
+		version:        serverVersion,
+		pubKeyProvider: defaultPublicKeyProvider,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// --- JSON-RPC 2.0 & MCP wire types ---
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+type initializeResult struct {
+	ProtocolVersion string             `json:"protocolVersion"`
+	Capabilities    serverCapabilities `json:"capabilities"`
+	ServerInfo      serverInfo         `json:"serverInfo"`
+}
+
+type serverCapabilities struct {
+	Tools map[string]any `json:"tools"`
+}
+
+type serverInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+type toolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type toolsListResult struct {
+	Tools []toolDefinition `json:"tools"`
+}
+
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+}
+
+type toolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolCallResult struct {
+	Content []toolContent `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+// ServeStdio serves JSON-RPC 2.0 MCP requests from in and writes newline-delimited JSON responses to out.
+// Accepts both standard newline-delimited JSON messages and Content-Length framed messages.
+func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	br := bufio.NewReaderSize(in, 64*1024)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		payload, err := readMessage(br)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if len(payload) == 0 {
+			continue
+		}
+
+		respBytes, shouldReply := s.HandleRequest(ctx, payload)
+		if !shouldReply {
+			continue
+		}
+
+		s.writeMu.Lock()
+		_, werr := out.Write(append(respBytes, '\n'))
+		s.writeMu.Unlock()
+		if werr != nil {
+			return fmt.Errorf("write mcp response: %w", werr)
+		}
+	}
+}
+
+func readMessage(br *bufio.Reader) ([]byte, error) {
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if errors.Is(err, io.EOF) {
+				return nil, io.EOF
+			}
+			continue
+		}
+
+		// Optional Content-Length framing support.
+		if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
+			lengthStr := strings.TrimSpace(trimmed[len("content-length:"):])
+			contentLen, perr := strconv.Atoi(lengthStr)
+			if perr != nil || contentLen < 0 || contentLen > maxMessageBytes {
+				return nil, fmt.Errorf("invalid Content-Length header: %q", trimmed)
+			}
+			// Consume remaining header lines until blank separator line.
+			for {
+				hdr, herr := br.ReadString('\n')
+				if herr != nil {
+					return nil, herr
+				}
+				if strings.TrimSpace(hdr) == "" {
+					break
+				}
+			}
+			buf := make([]byte, contentLen)
+			if _, rerr := io.ReadFull(br, buf); rerr != nil {
+				return nil, rerr
+			}
+			return buf, nil
+		}
+
+		return []byte(trimmed), nil
+	}
+}
+
+// ServeHTTP handles MCP JSON-RPC 2.0 requests over HTTP POST.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxMessageBytes+1))
+	if err != nil {
+		resp := marshalError(json.RawMessage("null"), errCodeParseError, fmt.Sprintf("read body: %v", err))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(append(resp, '\n'))
+		return
+	}
+	if len(body) > maxMessageBytes {
+		resp := marshalError(json.RawMessage("null"), errCodeInvalidRequest, "request payload too large")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = w.Write(append(resp, '\n'))
+		return
+	}
+
+	respBytes, shouldReply := s.HandleRequest(r.Context(), body)
+	if !shouldReply {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(append(respBytes, '\n'))
+}
+
+// HandleRequest processes a single JSON-RPC 2.0 payload and returns the serialized JSON response
+// along with whether a response should be sent (false for JSON-RPC notifications).
+func (s *Server) HandleRequest(ctx context.Context, reqBytes []byte) ([]byte, bool) {
+	var req rpcRequest
+	if err := json.Unmarshal(reqBytes, &req); err != nil {
+		return marshalError(json.RawMessage("null"), errCodeParseError, fmt.Sprintf("parse error: %v", err)), true
+	}
+
+	id := bytes.TrimSpace(req.ID)
+	isNotification := len(id) == 0
+
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		if isNotification {
+			return nil, false
+		}
+		return marshalError(id, errCodeInvalidRequest, "invalid JSON-RPC 2.0 request"), true
+	}
+
+	switch req.Method {
+	case "notifications/initialized":
+		return nil, false
+
+	case "initialize":
+		if isNotification {
+			return nil, false
+		}
+		return marshalResult(id, initializeResult{
+			ProtocolVersion: protocolVersion,
+			Capabilities: serverCapabilities{
+				Tools: map[string]any{},
+			},
+			ServerInfo: serverInfo{
+				Name:    serverName,
+				Version: s.version,
+			},
+		}), true
+
+	case "ping":
+		if isNotification {
+			return nil, false
+		}
+		return marshalResult(id, map[string]any{}), true
+
+	case "tools/list":
+		if isNotification {
+			return nil, false
+		}
+		return marshalResult(id, toolsListResult{
+			Tools: toolDefinitions(),
+		}), true
+
+	case "tools/call":
+		if isNotification {
+			return nil, false
+		}
+		var params toolCallParams
+		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
+			return marshalError(id, errCodeInvalidParams, "invalid tools/call params: tool name is required"), true
+		}
+		res := s.callTool(ctx, params.Name, params.Arguments)
+		return marshalResult(id, res), true
+
+	default:
+		if isNotification || strings.HasPrefix(req.Method, "notifications/") {
+			return nil, false
+		}
+		return marshalError(id, errCodeMethodNotFound, fmt.Sprintf("method %q not found", req.Method)), true
+	}
+}
+
+func marshalResult(id json.RawMessage, result any) []byte {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	b, err := json.Marshal(rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  result,
+	})
+	if err != nil {
+		return marshalError(id, errCodeInternalError, fmt.Sprintf("marshal result: %v", err))
+	}
+	return b
+}
+
+func marshalError(id json.RawMessage, code int, message string) []byte {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	b, _ := json.Marshal(rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &rpcError{
+			Code:    code,
+			Message: message,
+		},
+	})
+	return b
+}
+
+func toolJSONResult(v any) toolCallResult {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("marshal tool result: %v", err))
+	}
+	return toolCallResult{
+		Content: []toolContent{{Type: "text", Text: string(b)}},
+	}
+}
+
+func toolErrorResult(msg string) toolCallResult {
+	return toolCallResult{
+		Content: []toolContent{{Type: "text", Text: msg}},
+		IsError: true,
+	}
+}
+
+// --- Tool Definitions ---
+
+func toolDefinitions() []toolDefinition {
+	return []toolDefinition{
+		{
+			Name:        "modalbox_list",
+			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, proxy URL, and last active timestamp.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			Name:        "modalbox_create",
+			Description: "Create a new modalbox devbox sandbox on Modal.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Unique box name (lowercase letters, digits, hyphens).",
+					},
+					"profile": map[string]any{
+						"type":        "string",
+						"enum":        []string{"dev", "lite", "gpu"},
+						"default":     "dev",
+						"description": "Machine profile: dev (VM persistent), lite (gVisor persistent), or gpu (gVisor + GPU).",
+					},
+					"gpu": map[string]any{
+						"type":        "string",
+						"description": "GPU type for the gpu profile (e.g. T4, L4, A10G, A100, H100).",
+					},
+					"idle_secs": map[string]any{
+						"type":        "integer",
+						"description": "Idle timeout in seconds before auto-pausing.",
+					},
+					"services": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional services to enable inside the box (e.g. [\"t3\"]).",
+					},
+					"secrets": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Named Modal secrets to attach to the sandbox.",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "modalbox_wake",
+			Description: "Wake a paused or stopped modalbox devbox so it is running and ready for SSH/HTTP.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Name of the box to wake.",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "modalbox_pause",
+			Description: "Pause a running modalbox devbox to stop compute billing while preserving filesystem state.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Name of the box to pause.",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "modalbox_exec",
+			Description: "Execute a command inside a modalbox devbox (auto-wakes if paused) and return stdout, stderr, and exit_code.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Name of the target box.",
+					},
+					"command": map[string]any{
+						"description": "Command to execute as an argv string array or a shell command string.",
+						"oneOf": []map[string]any{
+							{
+								"type":  "array",
+								"items": map[string]any{"type": "string"},
+							},
+							{
+								"type": "string",
+							},
+						},
+					},
+					"workdir": map[string]any{
+						"type":        "string",
+						"description": "Optional working directory inside the box.",
+					},
+					"timeout_secs": map[string]any{
+						"type":        "integer",
+						"description": "Optional command timeout in seconds.",
+					},
+				},
+				"required": []string{"name", "command"},
+			},
+		},
+		{
+			Name:        "modalbox_status",
+			Description: "Refresh live status from Modal for a box and return box details along with recent lifecycle events.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Name of the box to inspect.",
+					},
+					"event_limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum number of recent lifecycle events to return (default 20).",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+	}
+}
+
+// --- Tool Dispatch & Implementations ---
+
+func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) toolCallResult {
+	switch name {
+	case "modalbox_list":
+		return s.toolList(ctx)
+	case "modalbox_create":
+		return s.toolCreate(ctx, rawArgs)
+	case "modalbox_wake":
+		return s.toolWake(ctx, rawArgs)
+	case "modalbox_pause":
+		return s.toolPause(ctx, rawArgs)
+	case "modalbox_exec":
+		return s.toolExec(ctx, rawArgs)
+	case "modalbox_status":
+		return s.toolStatus(ctx, rawArgs)
+	default:
+		return toolErrorResult(fmt.Sprintf("unknown tool %q", name))
+	}
+}
+
+type boxSummary struct {
+	Name         string            `json:"name"`
+	SandboxID    string            `json:"sandbox_id,omitempty"`
+	Profile      types.ProfileName `json:"profile"`
+	Runtime      types.Runtime     `json:"runtime,omitempty"`
+	GPU          string            `json:"gpu"`
+	Status       types.BoxStatus   `json:"status"`
+	SSHHost      string            `json:"ssh_host"`
+	ProxyURL     string            `json:"proxy_url"`
+	Services     []string          `json:"services,omitempty"`
+	LastActiveAt time.Time         `json:"last_active_at"`
+}
+
+func (s *Server) summarizeBox(b *types.Box) boxSummary {
+	return boxSummary{
+		Name:         b.Name,
+		SandboxID:    b.SandboxID,
+		Profile:      b.Profile,
+		Runtime:      b.Runtime,
+		GPU:          b.GPU,
+		Status:       b.Status,
+		SSHHost:      b.SSHHost(),
+		ProxyURL:     proxy.BoxProxyURL(b.Name, s.cfg),
+		Services:     b.Services,
+		LastActiveAt: b.LastActiveAt,
+	}
+}
+
+func (s *Server) toolList(ctx context.Context) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	boxes, err := s.store.ListBoxes(ctx)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("list boxes: %v", err))
+	}
+	summaries := make([]boxSummary, 0, len(boxes))
+	for _, b := range boxes {
+		summaries = append(summaries, s.summarizeBox(b))
+	}
+	return toolJSONResult(summaries)
+}
+
+type createArgs struct {
+	Name     string   `json:"name"`
+	Profile  string   `json:"profile,omitempty"`
+	GPU      string   `json:"gpu,omitempty"`
+	IdleSecs int      `json:"idle_secs,omitempty"`
+	Services []string `json:"services,omitempty"`
+	Secrets  []string `json:"secrets,omitempty"`
+}
+
+func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	if s.lifecycle == nil {
+		return toolErrorResult("lifecycle client is not configured")
+	}
+
+	var args createArgs
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	name := types.NormalizeBoxName(args.Name)
+	if err := types.ValidateBoxName(name); err != nil {
+		return toolErrorResult(err.Error())
+	}
+
+	profile := types.ProfileName(strings.ToLower(strings.TrimSpace(args.Profile)))
+	if profile == "" {
+		profile = types.ProfileDev
+	}
+	switch profile {
+	case types.ProfileDev, types.ProfileLite, types.ProfileGPU:
+	default:
+		return toolErrorResult(fmt.Sprintf("%v: %q (must be dev, lite, or gpu)", types.ErrInvalidProfile, profile))
+	}
+
+	if profile == types.ProfileGPU && strings.TrimSpace(args.GPU) == "" {
+		return toolErrorResult("gpu profile requires a non-empty gpu parameter (e.g. T4, L4, A100)")
+	}
+
+	if existing, err := s.store.GetBox(ctx, name); err == nil && existing != nil {
+		return toolErrorResult(fmt.Sprintf("%v: %q", types.ErrBoxExists, name))
+	} else if err != nil && !errors.Is(err, types.ErrBoxNotFound) {
+		return toolErrorResult(fmt.Sprintf("check existing box: %v", err))
+	}
+
+	opts := types.CreateOpts{
+		Name:     name,
+		Profile:  profile,
+		GPU:      strings.TrimSpace(args.GPU),
+		IdleSecs: args.IdleSecs,
+		Services: args.Services,
+		Secrets:  args.Secrets,
+		AppName:  s.cfg.AppName,
+		Image:    s.cfg.DefaultImage,
+	}
+	if opts.SSHPubKey == "" && s.pubKeyProvider != nil {
+		pubKey, err := s.pubKeyProvider(s.cfg)
+		if err != nil {
+			return toolErrorResult(fmt.Sprintf("resolve ssh public key: %v", err))
+		}
+		opts.SSHPubKey = strings.TrimSpace(pubKey)
+	}
+
+	box, err := s.lifecycle.Create(ctx, opts)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("create box %q: %v", name, err))
+	}
+	if box == nil {
+		return toolErrorResult(fmt.Sprintf("create box %q returned nil box", name))
+	}
+	if err := s.store.CreateBox(ctx, box); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		termErr := s.lifecycle.Terminate(cleanupCtx, box)
+		cancel()
+		if termErr != nil {
+			return toolErrorResult(fmt.Sprintf("persist box %q: %v (cleanup terminate failed: %v)", box.Name, err, termErr))
+		}
+		return toolErrorResult(fmt.Sprintf("persist box %q: %v", box.Name, err))
+	}
+	_ = s.store.LogEvent(ctx, box.Name, types.EventCreated, fmt.Sprintf("created via mcp (profile=%s)", box.Profile))
+
+	return toolJSONResult(s.summarizeBox(box))
+}
+
+type nameArgs struct {
+	Name string `json:"name"`
+}
+
+func (s *Server) toolWake(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	if s.lifecycle == nil {
+		return toolErrorResult("lifecycle client is not configured")
+	}
+
+	var args nameArgs
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	name := types.NormalizeBoxName(args.Name)
+	if name == "" {
+		return toolErrorResult("name is required")
+	}
+
+	box, err := s.store.GetBox(ctx, name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
+	}
+
+	updated, err := s.lifecycle.EnsureRunning(ctx, box)
+	if err != nil {
+		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp wake failed: %v", err))
+		return toolErrorResult(fmt.Sprintf("wake box %q: %v", name, err))
+	}
+	if updated == nil {
+		updated = box
+	}
+	if updated.Status == "" {
+		updated.Status = types.StatusRunning
+	}
+	updated.LastActiveAt = time.Now().UTC()
+	if err := s.store.UpdateBox(ctx, updated); err != nil {
+		return toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err))
+	}
+	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, "woken via mcp")
+
+	return toolJSONResult(s.summarizeBox(updated))
+}
+
+func (s *Server) toolPause(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	if s.lifecycle == nil {
+		return toolErrorResult("lifecycle client is not configured")
+	}
+
+	var args nameArgs
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	name := types.NormalizeBoxName(args.Name)
+	if name == "" {
+		return toolErrorResult("name is required")
+	}
+
+	box, err := s.store.GetBox(ctx, name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
+	}
+
+	updated, err := s.lifecycle.Pause(ctx, box)
+	if err != nil {
+		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp pause failed: %v", err))
+		return toolErrorResult(fmt.Sprintf("pause box %q: %v", name, err))
+	}
+	if updated == nil {
+		updated = box
+	}
+	if updated.Status == "" {
+		updated.Status = types.StatusPaused
+	}
+	if err := s.store.UpdateBox(ctx, updated); err != nil {
+		return toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err))
+	}
+	_ = s.store.LogEvent(ctx, updated.Name, types.EventPaused, "paused via mcp")
+
+	return toolJSONResult(s.summarizeBox(updated))
+}
+
+type execArgs struct {
+	Name        string          `json:"name"`
+	Command     json.RawMessage `json:"command"`
+	Workdir     string          `json:"workdir,omitempty"`
+	TimeoutSecs int             `json:"timeout_secs,omitempty"`
+}
+
+type execOutput struct {
+	Box      string `json:"box"`
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+}
+
+func parseCommandArg(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("command is required")
+	}
+	switch trimmed[0] {
+	case '[':
+		var argv []string
+		if err := json.Unmarshal(trimmed, &argv); err != nil {
+			return nil, fmt.Errorf("invalid command array: %w", err)
+		}
+		if len(argv) == 0 {
+			return nil, errors.New("command array must not be empty")
+		}
+		return argv, nil
+	case '"':
+		var cmdStr string
+		if err := json.Unmarshal(trimmed, &cmdStr); err != nil {
+			return nil, fmt.Errorf("invalid command string: %w", err)
+		}
+		if strings.TrimSpace(cmdStr) == "" {
+			return nil, errors.New("command string must not be empty")
+		}
+		return []string{"sh", "-c", cmdStr}, nil
+	default:
+		return nil, errors.New("command must be a string or an array of strings")
+	}
+}
+
+func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	if s.lifecycle == nil {
+		return toolErrorResult("lifecycle client is not configured")
+	}
+
+	var args execArgs
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	name := types.NormalizeBoxName(args.Name)
+	if name == "" {
+		return toolErrorResult("name is required")
+	}
+
+	cmd, err := parseCommandArg(args.Command)
+	if err != nil {
+		return toolErrorResult(err.Error())
+	}
+
+	box, err := s.store.GetBox(ctx, name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
+	}
+
+	wakeForExec := func(detail string) (*types.Box, *toolCallResult) {
+		updated, wakeErr := s.lifecycle.EnsureRunning(ctx, box)
+		if wakeErr != nil {
+			_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp exec auto-wake failed: %v", wakeErr))
+			res := toolErrorResult(fmt.Sprintf("auto-wake box %q: %v", name, wakeErr))
+			return nil, &res
+		}
+		if updated == nil {
+			updated = box
+		}
+		if updated.Status == "" {
+			updated.Status = types.StatusRunning
+		}
+		updated.LastActiveAt = time.Now().UTC()
+		if err := s.store.UpdateBox(ctx, updated); err != nil {
+			res := toolErrorResult(fmt.Sprintf("update woken box %q: %v", updated.Name, err))
+			return nil, &res
+		}
+		_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, detail)
+		return updated, nil
+	}
+
+	// Auto-wake paused/stopped boxes before executing.
+	woke := false
+	if box.Status != types.StatusRunning {
+		updated, errRes := wakeForExec("auto-woken for mcp exec")
+		if errRes != nil {
+			return *errRes
+		}
+		box = updated
+		woke = true
+	}
+
+	execOpts := &types.ExecOpts{
+		Workdir: args.Workdir,
+	}
+	if args.TimeoutSecs > 0 {
+		execOpts.Timeout = time.Duration(args.TimeoutSecs) * time.Second
+	}
+
+	newExecCtx := func() (context.Context, context.CancelFunc) {
+		if execOpts.Timeout > 0 {
+			return context.WithTimeout(ctx, execOpts.Timeout)
+		}
+		return ctx, func() {}
+	}
+
+	execCtx, cancel := newExecCtx()
+	pipes, err := s.lifecycle.ExecStream(execCtx, box, cmd, execOpts)
+	if err != nil && !woke && isRecoverableExecStateError(err) {
+		cancel()
+		updated, errRes := wakeForExec("auto-woken for mcp exec after stale status")
+		if errRes != nil {
+			return *errRes
+		}
+		box = updated
+		execCtx, cancel = newExecCtx()
+		pipes, err = s.lifecycle.ExecStream(execCtx, box, cmd, execOpts)
+	}
+	defer cancel()
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("exec in box %q: %v", name, err))
+	}
+	if pipes == nil {
+		return toolErrorResult(fmt.Sprintf("exec in box %q returned nil pipes", name))
+	}
+	if pipes.Stdin != nil {
+		_ = pipes.Stdin.Close()
+	}
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	var wg sync.WaitGroup
+	if pipes.Stdout != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer pipes.Stdout.Close()
+			_, _ = io.Copy(&stdoutBuf, io.LimitReader(pipes.Stdout, maxExecOutputBytes))
+			_, _ = io.Copy(io.Discard, pipes.Stdout)
+		}()
+	}
+	if pipes.Stderr != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer pipes.Stderr.Close()
+			_, _ = io.Copy(&stderrBuf, io.LimitReader(pipes.Stderr, maxExecOutputBytes))
+			_, _ = io.Copy(io.Discard, pipes.Stderr)
+		}()
+	}
+	wg.Wait()
+
+	exitCode, waitErr := pipes.WaitContext(execCtx)
+	if waitErr != nil {
+		var exitErr *types.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.Code
+		} else {
+			return toolErrorResult(fmt.Sprintf("wait exec in box %q: %v", name, waitErr))
+		}
+	}
+
+	_ = s.store.UpdateBoxStatus(ctx, box.Name, box.Status, time.Now().UTC())
+
+	return toolJSONResult(execOutput{
+		Box:      box.Name,
+		ExitCode: exitCode,
+		Stdout:   stdoutBuf.String(),
+		Stderr:   stderrBuf.String(),
+	})
+}
+
+type statusArgs struct {
+	Name       string `json:"name"`
+	EventLimit int    `json:"event_limit,omitempty"`
+}
+
+type statusOutput struct {
+	Box      boxSummary     `json:"box"`
+	Events   []*types.Event `json:"events"`
+	SSHHost  string         `json:"ssh_host"`
+	ProxyURL string         `json:"proxy_url"`
+}
+
+func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	if s.lifecycle == nil {
+		return toolErrorResult("lifecycle client is not configured")
+	}
+
+	var args statusArgs
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	name := types.NormalizeBoxName(args.Name)
+	if name == "" {
+		return toolErrorResult("name is required")
+	}
+
+	box, err := s.store.GetBox(ctx, name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
+	}
+
+	liveStatus, err := s.lifecycle.RefreshStatus(ctx, box)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("refresh status for box %q: %v", name, err))
+	}
+	if liveStatus != "" && liveStatus != box.Status {
+		box.Status = liveStatus
+		if err := s.store.UpdateBoxStatus(ctx, box.Name, liveStatus, box.LastActiveAt); err != nil {
+			return toolErrorResult(fmt.Sprintf("persist status for box %q: %v", name, err))
+		}
+	}
+
+	limit := args.EventLimit
+	if limit <= 0 {
+		limit = defaultEventLimit
+	}
+	events, err := s.store.ListEvents(ctx, box.Name, limit)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("list events for box %q: %v", name, err))
+	}
+	if events == nil {
+		events = []*types.Event{}
+	}
+
+	summary := s.summarizeBox(box)
+	return toolJSONResult(statusOutput{
+		Box:      summary,
+		Events:   events,
+		SSHHost:  summary.SSHHost,
+		ProxyURL: summary.ProxyURL,
+	})
+}
+
+func isRecoverableExecStateError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, types.ErrSandboxPaused) || errors.Is(err, types.ErrSandboxStopped) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"paused",
+		"stopped",
+		"not running",
+		"not found",
+		"session closed",
+		"terminated",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func unmarshalArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return json.Unmarshal(trimmed, dst)
+}

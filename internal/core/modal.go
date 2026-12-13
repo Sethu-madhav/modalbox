@@ -1,0 +1,1348 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	modal "github.com/modal-labs/modal-client/go"
+
+	"modalbox/internal/types"
+)
+
+const (
+	persistentDrainTimeoutSecs = 30
+	readyFastCheckTimeout      = 5 * time.Second
+	readyResumeTimeout         = 60 * time.Second
+	readyStatusCheckTimeout    = 3 * time.Second
+	tunnelsFetchTimeout        = 15 * time.Second
+	bootstrapExecTimeout       = 60 * time.Second
+	exitSnapshotTimeout        = 30 * time.Second
+	modalboxInitPath           = "/usr/local/bin/modalbox-init"
+)
+
+// Compile-time check that ModalClient implements types.LifecycleClient.
+var _ types.LifecycleClient = (*ModalClient)(nil)
+
+type sandboxHandle interface {
+	ID() string
+	WaitUntilReady(ctx context.Context, timeout time.Duration) error
+	ExperimentalPause(ctx context.Context, drainTimeout time.Duration) error
+	ExperimentalResume(ctx context.Context) error
+	Poll(ctx context.Context) (*int, error)
+	Terminate(ctx context.Context, wait bool) (int, error)
+	Tunnels(ctx context.Context, timeout time.Duration) (map[int]string, error)
+	SnapshotFilesystem(ctx context.Context) (string, error)
+	ExperimentalGetExitSnapshot(ctx context.Context, timeout time.Duration) (string, error)
+	Exec(ctx context.Context, cmd []string, params *modal.SandboxExecParams) (*types.ExecPipes, error)
+}
+
+type imageSpec struct {
+	ImageID            string
+	RegistryTag        string
+	DockerfileCommands []string
+}
+
+type sandboxCreateRequest struct {
+	AppName string
+	Image   imageSpec
+	Secrets []string
+	Params  *modal.SandboxCreateParams
+}
+
+type sandboxBackend interface {
+	CheckApp(ctx context.Context, appName string) error
+	CreateSandbox(ctx context.Context, req sandboxCreateRequest) (sandboxHandle, error)
+	GetSandbox(ctx context.Context, sandboxID string) (sandboxHandle, error)
+	Close()
+}
+
+type modalSDKBackend struct {
+	client      *modal.Client
+	environment string
+}
+
+func (b *modalSDKBackend) CheckApp(ctx context.Context, appName string) error {
+	_, err := b.client.Apps.FromName(ctx, appName, &modal.AppFromNameParams{
+		Environment:     b.environment,
+		CreateIfMissing: true,
+	})
+	return err
+}
+
+func (b *modalSDKBackend) CreateSandbox(ctx context.Context, req sandboxCreateRequest) (sandboxHandle, error) {
+	app, err := b.client.Apps.FromName(ctx, req.AppName, &modal.AppFromNameParams{
+		Environment:     b.environment,
+		CreateIfMissing: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("resolve modal app %q: %w", req.AppName, err)
+	}
+
+	var img *modal.Image
+	switch {
+	case req.Image.ImageID != "":
+		img, err = b.client.Images.FromID(ctx, req.Image.ImageID, nil)
+		if err != nil {
+			return nil, fmt.Errorf("load modal image %q: %w", req.Image.ImageID, err)
+		}
+	case len(req.Image.DockerfileCommands) > 0:
+		baseTag := req.Image.RegistryTag
+		if baseTag == "" {
+			baseTag = defaultBaseRegistryImage
+		}
+		img = b.client.Images.FromRegistry(baseTag, nil).DockerfileCommands(req.Image.DockerfileCommands, nil)
+	default:
+		baseTag := req.Image.RegistryTag
+		if baseTag == "" {
+			baseTag = defaultBaseRegistryImage
+		}
+		img = b.client.Images.FromRegistry(baseTag, nil)
+	}
+
+	params := *req.Params
+	if len(req.Secrets) > 0 {
+		secrets := make([]*modal.Secret, 0, len(req.Secrets))
+		var secParams *modal.SecretFromNameParams
+		if b.environment != "" {
+			secParams = &modal.SecretFromNameParams{Environment: b.environment}
+		}
+		for _, name := range req.Secrets {
+			sec, err := b.client.Secrets.FromName(ctx, name, secParams)
+			if err != nil {
+				return nil, fmt.Errorf("resolve modal secret %q: %w", name, err)
+			}
+			secrets = append(secrets, sec)
+		}
+		params.Secrets = secrets
+	}
+
+	sb, err := b.client.Sandboxes.Create(ctx, app, img, &params)
+	if err != nil {
+		return nil, err
+	}
+	return &modalSDKSandbox{sb: sb}, nil
+}
+
+func (b *modalSDKBackend) GetSandbox(ctx context.Context, sandboxID string) (sandboxHandle, error) {
+	sb, err := b.client.Sandboxes.FromID(ctx, sandboxID, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &modalSDKSandbox{sb: sb}, nil
+}
+
+func (b *modalSDKBackend) Close() {
+	if b.client != nil {
+		b.client.Close()
+	}
+}
+
+type modalSDKSandbox struct {
+	sb *modal.Sandbox
+}
+
+func (s *modalSDKSandbox) ID() string {
+	return s.sb.SandboxID
+}
+
+func (s *modalSDKSandbox) WaitUntilReady(ctx context.Context, timeout time.Duration) error {
+	return s.sb.WaitUntilReady(ctx, timeout, nil)
+}
+
+func (s *modalSDKSandbox) ExperimentalPause(ctx context.Context, drainTimeout time.Duration) error {
+	return s.sb.ExperimentalPause(ctx, &modal.SandboxExperimentalPauseParams{
+		DrainTimeout: drainTimeout,
+	})
+}
+
+func (s *modalSDKSandbox) ExperimentalResume(ctx context.Context) error {
+	return s.sb.ExperimentalResume(ctx, nil)
+}
+
+func (s *modalSDKSandbox) Poll(ctx context.Context) (*int, error) {
+	return s.sb.Poll(ctx, nil)
+}
+
+func (s *modalSDKSandbox) Terminate(ctx context.Context, wait bool) (int, error) {
+	return s.sb.Terminate(ctx, &modal.SandboxTerminateParams{Wait: wait})
+}
+
+func (s *modalSDKSandbox) Tunnels(ctx context.Context, timeout time.Duration) (map[int]string, error) {
+	tunnels, err := s.sb.Tunnels(ctx, timeout, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int]string, len(tunnels))
+	for port, t := range tunnels {
+		if t != nil {
+			out[port] = t.URL()
+		}
+	}
+	return out, nil
+}
+
+func (s *modalSDKSandbox) SnapshotFilesystem(ctx context.Context) (string, error) {
+	img, err := s.sb.SnapshotFilesystem(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	if img == nil || img.ImageID == "" {
+		return "", fmt.Errorf("modal SnapshotFilesystem returned empty image ID")
+	}
+	return img.ImageID, nil
+}
+
+func (s *modalSDKSandbox) ExperimentalGetExitSnapshot(ctx context.Context, timeout time.Duration) (string, error) {
+	var params *modal.SandboxExperimentalGetExitSnapshotParams
+	if timeout > 0 {
+		d := timeout
+		params = &modal.SandboxExperimentalGetExitSnapshotParams{Timeout: &d}
+	}
+	img, err := s.sb.ExperimentalGetExitSnapshot(ctx, params)
+	if err != nil {
+		return "", err
+	}
+	if img == nil || img.ImageID == "" {
+		return "", fmt.Errorf("modal ExperimentalGetExitSnapshot returned empty image ID")
+	}
+	return img.ImageID, nil
+}
+
+func (s *modalSDKSandbox) Exec(ctx context.Context, cmd []string, params *modal.SandboxExecParams) (*types.ExecPipes, error) {
+	cp, err := s.sb.Exec(ctx, cmd, params)
+	if err != nil {
+		return nil, err
+	}
+	return &types.ExecPipes{
+		Stdin:  cp.Stdin,
+		Stdout: cp.Stdout,
+		Stderr: cp.Stderr,
+		WaitContextFunc: func(wctx context.Context) (int, error) {
+			return cp.Wait(wctx, nil)
+		},
+	}, nil
+}
+
+// ModalOption customizes ModalClient construction.
+type ModalOption func(*ModalClient)
+
+// WithCredentials injects pre-resolved Modal credentials.
+func WithCredentials(creds *Credentials) ModalOption {
+	return func(c *ModalClient) {
+		c.creds = creds
+	}
+}
+
+// WithImageScripts sets the default init.sh and docker-lazy.sh contents baked
+// into the universal Ubuntu devbox image when no custom image is supplied.
+func WithImageScripts(initScript, dockerLazyScript string) ModalOption {
+	return func(c *ModalClient) {
+		c.initScript = initScript
+		c.dockerLazyScript = dockerLazyScript
+	}
+}
+
+// WithStore optionally wires a SQLite store so EnsureRunning and Pause persist
+// updated box state (status, last_active_at, new GPU sandbox_id/tunnel_url,
+// snapshot_image_id) when changed.
+func WithStore(store types.Store) ModalOption {
+	return func(c *ModalClient) {
+		c.store = store
+	}
+}
+
+// WithLockDir configures the directory used for cross-process per-box advisory
+// file locks. When unset, ModalClient lazily defaults to
+// filepath.Join(types.StateDir(), "locks").
+func WithLockDir(dir string) ModalOption {
+	return func(c *ModalClient) {
+		c.lockDir = strings.TrimSpace(dir)
+		if c.lockDir != "" {
+			c.disableFileLock = false
+		}
+	}
+}
+
+// WithDisableFileLock disables cross-process advisory file locking and falls
+// back to in-process per-box mutex serialization only.
+func WithDisableFileLock() ModalOption {
+	return func(c *ModalClient) {
+		c.disableFileLock = true
+		c.lockDir = ""
+	}
+}
+
+func withBackend(backend sandboxBackend) ModalOption {
+	return func(c *ModalClient) {
+		c.backend = backend
+	}
+}
+
+func withCredentialResolver(resolver *CredentialResolver) ModalOption {
+	return func(c *ModalClient) {
+		c.credResolver = resolver
+	}
+}
+
+type cachedBoxTransition struct {
+	prevSandboxID string
+	box           *types.Box
+}
+
+// ModalClient manages Modal sandboxes behind the types.LifecycleClient interface.
+// SDK dialing is deferred lazily until the first Modal API call or CheckAuth.
+type ModalClient struct {
+	cfg              *types.Config
+	creds            *Credentials
+	credResolver     *CredentialResolver
+	initScript       string
+	dockerLazyScript string
+	store            types.Store
+	lockDir          string
+	disableFileLock  bool
+
+	backendMu sync.Mutex
+	backend   sandboxBackend
+
+	boxLocks    sync.Map // map[string]*sync.Mutex
+	recentBoxes sync.Map // map[string]cachedBoxTransition
+}
+
+// NewModalClient creates a ModalClient without eagerly dialing the Modal API.
+func NewModalClient(cfg *types.Config, opts ...ModalOption) (*ModalClient, error) {
+	cfgCopy := &types.Config{
+		ProxyAddr: types.DefaultProxyAddr,
+		AppName:   types.DefaultAppName,
+	}
+	if cfg != nil {
+		*cfgCopy = *cfg
+		if cfgCopy.AppName == "" {
+			cfgCopy.AppName = types.DefaultAppName
+		}
+		if cfgCopy.ProxyAddr == "" {
+			cfgCopy.ProxyAddr = types.DefaultProxyAddr
+		}
+	}
+
+	c := &ModalClient{
+		cfg:          cfgCopy,
+		credResolver: DefaultCredentialResolver(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c, nil
+}
+
+// Close shuts down the underlying Modal SDK client if it was initialized.
+func (c *ModalClient) Close() {
+	c.backendMu.Lock()
+	defer c.backendMu.Unlock()
+	if c.backend != nil {
+		c.backend.Close()
+		c.backend = nil
+	}
+}
+
+func (c *ModalClient) ensureBackend() (sandboxBackend, error) {
+	c.backendMu.Lock()
+	defer c.backendMu.Unlock()
+
+	if c.backend != nil {
+		return c.backend, nil
+	}
+
+	creds := c.creds
+	if creds == nil {
+		resolver := c.credResolver
+		if resolver == nil {
+			resolver = DefaultCredentialResolver()
+		}
+		var err error
+		creds, err = resolver.Resolve(c.cfg)
+		if err != nil {
+			return nil, err
+		}
+		c.creds = creds
+	}
+
+	sdkClient, err := modal.NewClientWithOptions(&modal.ClientParams{
+		TokenID:     creds.TokenID,
+		TokenSecret: creds.TokenSecret,
+		Environment: creds.Environment,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize modal sdk client: %w", err)
+	}
+
+	c.backend = &modalSDKBackend{
+		client:      sdkClient,
+		environment: creds.Environment,
+	}
+	return c.backend, nil
+}
+
+func (c *ModalClient) lockBox(key string) func() {
+	if key == "" {
+		key = "_default"
+	}
+	v, _ := c.boxLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+
+	var fileUnlock func()
+	if lockDir := c.resolveLockDir(); lockDir != "" {
+		if fn, err := acquireFileLock(lockDir, key); err == nil {
+			fileUnlock = fn
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if fileUnlock != nil {
+				fileUnlock()
+			}
+			mu.Unlock()
+		})
+	}
+}
+
+func (c *ModalClient) resolveLockDir() string {
+	if c.disableFileLock {
+		return ""
+	}
+	if c.lockDir != "" {
+		return c.lockDir
+	}
+	stateDir, err := types.StateDir()
+	if err != nil || strings.TrimSpace(stateDir) == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, "locks")
+}
+
+func boxLockKey(box *types.Box) string {
+	if box == nil {
+		return ""
+	}
+	if box.Name != "" {
+		return box.Name
+	}
+	return box.SandboxID
+}
+
+// CheckAuth verifies Modal credentials and connectivity against the configured Modal app.
+func (c *ModalClient) CheckAuth(ctx context.Context) error {
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return err
+	}
+	appName := types.DefaultAppName
+	if c.cfg != nil && c.cfg.AppName != "" {
+		appName = c.cfg.AppName
+	}
+	if err := backend.CheckApp(ctx, appName); err != nil {
+		return fmt.Errorf("modal authentication check failed: %w", err)
+	}
+	return nil
+}
+
+// Create provisions a new Modal sandbox according to the resolved profile.
+// Persistent profiles (dev, lite) create sx-* persistent sandboxes and run the
+// one-time bootstrap exec. GPU profiles create V1 gVisor sandboxes that use
+// SnapshotFilesystem on pause.
+func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types.Box, error) {
+	if opts.AppName == "" && c.cfg != nil && c.cfg.AppName != "" {
+		opts.AppName = c.cfg.AppName
+	}
+	if opts.Image == "" && c.cfg != nil && c.cfg.DefaultImage != "" {
+		opts.Image = c.cfg.DefaultImage
+	}
+	if opts.InitScript == "" && c.initScript != "" {
+		opts.InitScript = c.initScript
+	}
+	if opts.DockerLazyScript == "" && c.dockerLazyScript != "" {
+		opts.DockerLazyScript = c.dockerLazyScript
+	}
+
+	resolved, profile, err := ResolveCreateOpts(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return nil, err
+	}
+
+	imgSpec := buildImageSpec(resolved.Image, resolved.InitScript, resolved.DockerLazyScript)
+	modalRuntime := modalRuntimeFromType(resolved.Runtime)
+	bootstrapEnv := buildBootstrapEnv(resolved.SSHPubKey, resolved.AuthToken, resolved.Services, resolved.EncryptedPort, resolved.Runtime)
+
+	var sb sandboxHandle
+	if profile.Persistent {
+		sb, err = c.createPersistentSandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		sb, err = c.createV1GPUSandbox(ctx, backend, resolved, imgSpec, modalRuntime, bootstrapEnv)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	tunnelURL, err := fetchTunnelURL(ctx, sb, resolved.EncryptedPort)
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = sb.Terminate(cleanupCtx, false)
+		cancel()
+		return nil, fmt.Errorf("fetch tunnel url for box %q: %w", resolved.Name, err)
+	}
+
+	now := time.Now().UTC()
+	box := &types.Box{
+		Name:          resolved.Name,
+		SandboxID:     sb.ID(),
+		Profile:       resolved.Profile,
+		Runtime:       resolved.Runtime,
+		GPU:           resolved.GPU,
+		IdleSecs:      resolved.IdleSecs,
+		SessionSecs:   resolved.SessionSecs,
+		EncryptedPort: resolved.EncryptedPort,
+		TunnelURL:     tunnelURL,
+		AuthToken:     resolved.AuthToken,
+		Services:      resolved.Services,
+		Secrets:       append([]string(nil), resolved.Secrets...),
+		Status:        types.StatusRunning,
+		CreatedAt:     now,
+		LastActiveAt:  now,
+	}
+	return box, nil
+}
+
+func (c *ModalClient) createPersistentSandbox(
+	ctx context.Context,
+	backend sandboxBackend,
+	opts types.CreateOpts,
+	profile types.Profile,
+	imgSpec imageSpec,
+	modalRuntime modal.SandboxRuntime,
+	bootstrapEnv map[string]string,
+) (sandboxHandle, error) {
+	req := sandboxCreateRequest{
+		AppName: opts.AppName,
+		Image:   imgSpec,
+		Secrets: opts.Secrets,
+		Params: &modal.SandboxCreateParams{
+			CPU:                    profile.CPUFloor,
+			MemoryMiB:              profile.MemoryFloorMB,
+			Runtime:                modalRuntime,
+			EncryptedPorts:         []int{opts.EncryptedPort},
+			Command:                []string{modalboxInitPath},
+			ExperimentalPersistent: true,
+			// Required to be zero/nil by Modal Go SDK v0.12.0 createSandboxPersistent:
+			Timeout:     0,
+			IdleTimeout: 0,
+			Env:         nil,
+			Name:        "",
+			Tags:        nil,
+			ExperimentalOptions: map[string]any{
+				"drain_timeout_secs":                      persistentDrainTimeoutSecs,
+				"resume_on_connect":                       true,
+				"persistent_sandbox_session_idle_timeout": strconv.Itoa(opts.IdleSecs),
+				"persistent_sandbox_session_timeout":      strconv.Itoa(opts.SessionSecs),
+			},
+		},
+	}
+
+	sb, err := backend.CreateSandbox(ctx, req)
+	if err != nil && isExperimentalOptionsInvalidError(err) {
+		fallbackParams := *req.Params
+		fallbackParams.ExperimentalOptions = map[string]any{
+			"drain_timeout_secs": persistentDrainTimeoutSecs,
+		}
+		fallbackReq := req
+		fallbackReq.Params = &fallbackParams
+		sb, err = backend.CreateSandbox(ctx, fallbackReq)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create persistent sandbox for %q: %w", opts.Name, err)
+	}
+
+	if err := runBootstrapExec(ctx, sb, bootstrapEnv); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = sb.Terminate(cleanupCtx, false)
+		cancel()
+		return nil, fmt.Errorf("bootstrap persistent sandbox %s: %w", sb.ID(), err)
+	}
+
+	return sb, nil
+}
+
+func (c *ModalClient) createV1GPUSandbox(
+	ctx context.Context,
+	backend sandboxBackend,
+	opts types.CreateOpts,
+	imgSpec imageSpec,
+	modalRuntime modal.SandboxRuntime,
+	bootstrapEnv map[string]string,
+) (sandboxHandle, error) {
+	req := sandboxCreateRequest{
+		AppName: opts.AppName,
+		Image:   imgSpec,
+		Secrets: opts.Secrets,
+		Params: &modal.SandboxCreateParams{
+			Runtime:                modalRuntime,
+			GPU:                    opts.GPU,
+			IdleTimeout:            time.Duration(opts.IdleSecs) * time.Second,
+			Timeout:                time.Duration(opts.SessionSecs) * time.Second,
+			EncryptedPorts:         []int{opts.EncryptedPort},
+			Command:                []string{modalboxInitPath},
+			Env:                    bootstrapEnv,
+			ExperimentalPersistent: false,
+			ExperimentalOptions: map[string]any{
+				"enable_exit_snapshot": true,
+			},
+		},
+	}
+
+	sb, err := createGPUSandboxWithFallback(ctx, backend, req)
+	if err != nil {
+		return nil, fmt.Errorf("create gpu sandbox for %q: %w", opts.Name, err)
+	}
+	return sb, nil
+}
+
+func createGPUSandboxWithFallback(ctx context.Context, backend sandboxBackend, req sandboxCreateRequest) (sandboxHandle, error) {
+	sb, err := backend.CreateSandbox(ctx, req)
+	if err != nil && isExperimentalOptionsInvalidError(err) {
+		fallbackParams := *req.Params
+		fallbackParams.ExperimentalOptions = nil
+		fallbackReq := req
+		fallbackReq.Params = &fallbackParams
+		sb, err = backend.CreateSandbox(ctx, fallbackReq)
+	}
+	return sb, err
+}
+
+func runBootstrapExec(ctx context.Context, sb sandboxHandle, env map[string]string) error {
+	pipes, err := sb.Exec(ctx, []string{modalboxInitPath, "--bootstrap"}, &modal.SandboxExecParams{
+		Stdout:  modal.Pipe,
+		Stderr:  modal.Pipe,
+		Env:     env,
+		Timeout: bootstrapExecTimeout,
+	})
+	if err != nil {
+		return err
+	}
+
+	var stderrOut string
+	if pipes != nil && pipes.Stderr != nil {
+		data, _ := io.ReadAll(io.LimitReader(pipes.Stderr, 8192))
+		stderrOut = strings.TrimSpace(string(data))
+		_ = pipes.Stderr.Close()
+	}
+	if pipes != nil && pipes.Stdout != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(pipes.Stdout, 8192))
+		_ = pipes.Stdout.Close()
+	}
+
+	code, err := pipes.WaitContext(ctx)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		if stderrOut != "" {
+			return fmt.Errorf("%w: %s", &types.ExitError{Code: code}, stderrOut)
+		}
+		return &types.ExitError{Code: code}
+	}
+	return nil
+}
+
+// EnsureRunning guarantees the box's sandbox is active and ready.
+// Concurrent calls for the same box are serialized by an in-process mutex so
+// duplicate resumes or GPU snapshot recreates never occur.
+func (c *ModalClient) EnsureRunning(ctx context.Context, box *types.Box) (*types.Box, error) {
+	if box == nil {
+		return nil, fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
+	}
+	if box.SandboxID == "" && box.SnapshotImageID == "" {
+		return nil, fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, box.Name)
+	}
+
+	unlock := c.lockBox(boxLockKey(box))
+	defer unlock()
+
+	cur := c.refreshLatestBox(ctx, box)
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return nil, err
+	}
+
+	if cur.IsPersistent() {
+		return c.ensurePersistentRunning(ctx, backend, cur)
+	}
+	return c.ensureGPURunning(ctx, backend, cur)
+}
+
+func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandboxBackend, cur *types.Box) (*types.Box, error) {
+	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	if err != nil {
+		if isNotFoundError(err) {
+			cur.Status = types.StatusStopped
+			_ = c.persistBox(ctx, cur)
+			return nil, fmt.Errorf("%w: %s", types.ErrSandboxStopped, cur.SandboxID)
+		}
+		return nil, fmt.Errorf("load persistent sandbox %s: %w", cur.SandboxID, err)
+	}
+
+	readyErr := sb.WaitUntilReady(ctx, readyFastCheckTimeout)
+	if readyErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if isNotFoundError(readyErr) {
+			cur.Status = types.StatusStopped
+			_ = c.persistBox(ctx, cur)
+			return nil, fmt.Errorf("%w: %s", types.ErrSandboxStopped, cur.SandboxID)
+		}
+		if errors.Is(readyErr, context.Canceled) {
+			return nil, readyErr
+		}
+		if !isSandboxPausedError(readyErr) && cur.Status != types.StatusPaused {
+			return nil, fmt.Errorf("wait for sandbox %s: %w", cur.SandboxID, readyErr)
+		}
+
+		if err := sb.ExperimentalResume(ctx); err != nil {
+			return nil, fmt.Errorf("resume sandbox %s: %w", cur.SandboxID, err)
+		}
+		if err := sb.WaitUntilReady(ctx, readyResumeTimeout); err != nil {
+			return nil, fmt.Errorf("wait for resumed sandbox %s: %w", cur.SandboxID, err)
+		}
+	}
+
+	if cur.TunnelURL == "" {
+		port := cur.EncryptedPort
+		if port == 0 {
+			port = types.DefaultEncryptedPort
+		}
+		url, err := fetchTunnelURL(ctx, sb, port)
+		if err != nil {
+			return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, err)
+		}
+		cur.TunnelURL = url
+	}
+
+	cur.Status = types.StatusRunning
+	cur.LastActiveAt = time.Now().UTC()
+	if cur.Name != "" {
+		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+			prevSandboxID: cur.SandboxID,
+			box:           cloneBox(cur),
+		})
+	}
+	if err := c.persistBox(ctx, cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
+}
+
+func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBackend, cur *types.Box) (*types.Box, error) {
+	if cur.SandboxID != "" {
+		sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+		if err == nil {
+			exitCode, pollErr := sb.Poll(ctx)
+			if pollErr == nil && exitCode == nil {
+				if cur.TunnelURL == "" {
+					port := cur.EncryptedPort
+					if port == 0 {
+						port = types.DefaultEncryptedPort
+					}
+					url, tErr := fetchTunnelURL(ctx, sb, port)
+					if tErr != nil {
+						return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, tErr)
+					}
+					cur.TunnelURL = url
+				}
+				cur.Status = types.StatusRunning
+				cur.LastActiveAt = time.Now().UTC()
+				if cur.Name != "" {
+					c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+						prevSandboxID: cur.SandboxID,
+						box:           cloneBox(cur),
+					})
+				}
+				if err := c.persistBox(ctx, cur); err != nil {
+					return nil, err
+				}
+				return cur, nil
+			}
+			if pollErr != nil && !isNotFoundError(pollErr) {
+				return nil, fmt.Errorf("poll gpu sandbox %s: %w", cur.SandboxID, pollErr)
+			}
+			// The existing GPU sandbox has exited (for example after hitting
+			// its 5-10m auto-idle timeout). Prefer its automatic exit snapshot
+			// when available so work survives idle stops.
+			if exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
+				trimmed := strings.TrimSpace(exitSnapID)
+				if trimmed != cur.SnapshotImageID {
+					cur.SnapshotImageID = trimmed
+					cur.Status = types.StatusPaused
+					_ = c.persistBox(ctx, cur)
+				}
+			} else if snapErr != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		} else if !isNotFoundError(err) {
+			return nil, fmt.Errorf("load gpu sandbox %s: %w", cur.SandboxID, err)
+		}
+	}
+
+	if cur.SnapshotImageID == "" {
+		cur.Status = types.StatusStopped
+		_ = c.persistBox(ctx, cur)
+		return nil, fmt.Errorf("%w: gpu sandbox %s is stopped and has no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
+	}
+
+	prevSandboxID := cur.SandboxID
+	port := cur.EncryptedPort
+	if port == 0 {
+		port = types.DefaultEncryptedPort
+	}
+	idleSecs := cur.IdleSecs
+	if idleSecs <= 0 {
+		idleSecs = types.DefaultGPUIdleSecs
+	}
+	sessionSecs := cur.SessionSecs
+	if sessionSecs <= 0 {
+		sessionSecs = types.DefaultSessionSecs
+	}
+	appName := types.DefaultAppName
+	if c.cfg != nil && c.cfg.AppName != "" {
+		appName = c.cfg.AppName
+	}
+	rt := cur.Runtime
+	if rt == "" {
+		rt = types.RuntimeGVisor
+	}
+
+	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, port, rt)
+	req := sandboxCreateRequest{
+		AppName: appName,
+		Image:   imageSpec{ImageID: cur.SnapshotImageID},
+		Secrets: append([]string(nil), cur.Secrets...),
+		Params: &modal.SandboxCreateParams{
+			Runtime:                modalRuntimeFromType(rt),
+			GPU:                    cur.GPU,
+			IdleTimeout:            time.Duration(idleSecs) * time.Second,
+			Timeout:                time.Duration(sessionSecs) * time.Second,
+			EncryptedPorts:         []int{port},
+			Command:                []string{modalboxInitPath},
+			Env:                    env,
+			ExperimentalPersistent: false,
+			ExperimentalOptions: map[string]any{
+				"enable_exit_snapshot": true,
+			},
+		},
+	}
+
+	newSB, err := createGPUSandboxWithFallback(ctx, backend, req)
+	if err != nil {
+		return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w", cur.SnapshotImageID, err)
+	}
+
+	tunnelURL, err := fetchTunnelURL(ctx, newSB, port)
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = newSB.Terminate(cleanupCtx, false)
+		cancel()
+		return nil, fmt.Errorf("fetch tunnel url for recreated gpu sandbox %s: %w", newSB.ID(), err)
+	}
+
+	cur.SandboxID = newSB.ID()
+	cur.TunnelURL = tunnelURL
+	cur.Status = types.StatusRunning
+	cur.LastActiveAt = time.Now().UTC()
+	if err := c.persistBox(ctx, cur); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = newSB.Terminate(cleanupCtx, false)
+		cancel()
+		return nil, err
+	}
+	if cur.Name != "" {
+		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+			prevSandboxID: prevSandboxID,
+			box:           cloneBox(cur),
+		})
+	}
+	return cur, nil
+}
+
+// Pause transitions the box to $0 idle.
+// Persistent boxes use native ExperimentalPause; GPU boxes snapshot their
+// filesystem to SnapshotImageID and terminate the running GPU container.
+func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, error) {
+	if box == nil || (box.SandboxID == "" && box.SnapshotImageID == "") {
+		return nil, fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
+	}
+
+	unlock := c.lockBox(boxLockKey(box))
+	defer unlock()
+
+	cur := c.refreshLatestBox(ctx, box)
+
+	if cur.IsPersistent() {
+		backend, err := c.ensureBackend()
+		if err != nil {
+			return nil, err
+		}
+		sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+		if err != nil {
+			return nil, fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
+		}
+		err = sb.ExperimentalPause(ctx, persistentDrainTimeoutSecs*time.Second)
+		if err != nil && !isSandboxPausedError(err) {
+			return nil, fmt.Errorf("pause persistent sandbox %s: %w", cur.SandboxID, err)
+		}
+		cur.Status = types.StatusPaused
+		cur.LastActiveAt = time.Now().UTC()
+		if cur.Name != "" {
+			c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+				prevSandboxID: cur.SandboxID,
+				box:           cloneBox(cur),
+			})
+		}
+		if err := c.persistBox(ctx, cur); err != nil {
+			return nil, err
+		}
+		return cur, nil
+	}
+
+	// Non-persistent GPU box: treat already-paused boxes with a snapshot as idempotent.
+	if cur.Status == types.StatusPaused && cur.SnapshotImageID != "" {
+		if cur.Name != "" {
+			c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+				prevSandboxID: cur.SandboxID,
+				box:           cloneBox(cur),
+			})
+		}
+		if err := c.persistBox(ctx, cur); err != nil {
+			return nil, err
+		}
+		return cur, nil
+	}
+	if cur.SandboxID == "" {
+		if cur.SnapshotImageID != "" {
+			cur.Status = types.StatusPaused
+			cur.LastActiveAt = time.Now().UTC()
+			if cur.Name != "" {
+				c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+					prevSandboxID: cur.SandboxID,
+					box:           cloneBox(cur),
+				})
+			}
+			if err := c.persistBox(ctx, cur); err != nil {
+				return nil, err
+			}
+			return cur, nil
+		}
+		return nil, fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
+	}
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return nil, err
+	}
+
+	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	if err != nil {
+		if isNotFoundError(err) && cur.SnapshotImageID != "" {
+			cur.Status = types.StatusPaused
+			cur.LastActiveAt = time.Now().UTC()
+			if cur.Name != "" {
+				c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+					prevSandboxID: cur.SandboxID,
+					box:           cloneBox(cur),
+				})
+			}
+			if err := c.persistBox(ctx, cur); err != nil {
+				return nil, err
+			}
+			return cur, nil
+		}
+		return nil, fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
+	}
+
+	exitCode, pollErr := sb.Poll(ctx)
+	if pollErr != nil {
+		if isNotFoundError(pollErr) && cur.SnapshotImageID != "" {
+			cur.Status = types.StatusPaused
+			cur.LastActiveAt = time.Now().UTC()
+			if cur.Name != "" {
+				c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+					prevSandboxID: cur.SandboxID,
+					box:           cloneBox(cur),
+				})
+			}
+			if err := c.persistBox(ctx, cur); err != nil {
+				return nil, err
+			}
+			return cur, nil
+		}
+		return nil, fmt.Errorf("poll gpu sandbox %s: %w", cur.SandboxID, pollErr)
+	}
+	if exitCode != nil {
+		if exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
+			cur.SnapshotImageID = strings.TrimSpace(exitSnapID)
+		} else if snapErr != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cur.SnapshotImageID != "" {
+			cur.Status = types.StatusPaused
+			cur.LastActiveAt = time.Now().UTC()
+			if cur.Name != "" {
+				c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+					prevSandboxID: cur.SandboxID,
+					box:           cloneBox(cur),
+				})
+			}
+			if err := c.persistBox(ctx, cur); err != nil {
+				return nil, err
+			}
+			return cur, nil
+		}
+		return nil, fmt.Errorf("%w: gpu sandbox %s already exited with no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
+	}
+
+	snapshotID, err := sb.SnapshotFilesystem(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot gpu sandbox %s: %w", cur.SandboxID, err)
+	}
+	if _, err := sb.Terminate(ctx, true); err != nil && !isNotFoundError(err) {
+		return nil, fmt.Errorf("terminate gpu sandbox %s after snapshot %s: %w", cur.SandboxID, snapshotID, err)
+	}
+
+	cur.SnapshotImageID = snapshotID
+	cur.Status = types.StatusPaused
+	cur.LastActiveAt = time.Now().UTC()
+	if cur.Name != "" {
+		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+			prevSandboxID: cur.SandboxID,
+			box:           cloneBox(cur),
+		})
+	}
+	if err := c.persistBox(ctx, cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
+}
+
+// Terminate stops and permanently terminates the box's sandbox.
+func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
+	if box == nil {
+		return fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
+	}
+	if box.SandboxID == "" && box.Name == "" {
+		return nil
+	}
+
+	unlock := c.lockBox(boxLockKey(box))
+	defer unlock()
+
+	cur := c.refreshLatestBox(ctx, box)
+	if cur.Name != "" {
+		c.recentBoxes.Delete(cur.Name)
+	}
+	if cur.SandboxID == "" {
+		return nil
+	}
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return err
+	}
+
+	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil
+		}
+		return fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
+	}
+
+	if _, err := sb.Terminate(ctx, true); err != nil && !isNotFoundError(err) {
+		return fmt.Errorf("terminate sandbox %s: %w", cur.SandboxID, err)
+	}
+	return nil
+}
+
+// ExecStream executes cmd inside the box's sandbox and returns binary-safe
+// stdin/stdout/stderr pipes and completion wait hooks.
+func (c *ModalClient) ExecStream(ctx context.Context, box *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
+	if box == nil || box.SandboxID == "" {
+		return nil, fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
+	}
+	if len(cmd) == 0 {
+		return nil, fmt.Errorf("%w: command must not be empty", types.ErrInvalidConfig)
+	}
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return nil, err
+	}
+
+	sb, err := backend.GetSandbox(ctx, box.SandboxID)
+	if err != nil {
+		return nil, fmt.Errorf("load sandbox %s: %w", box.SandboxID, err)
+	}
+
+	params := &modal.SandboxExecParams{
+		Stdout: modal.Pipe,
+		Stderr: modal.Pipe,
+	}
+	if opts != nil {
+		params.Workdir = opts.Workdir
+		params.Env = opts.Env
+		params.Timeout = opts.Timeout
+		params.PTY = opts.PTY
+	}
+
+	return sb.Exec(ctx, cmd, params)
+}
+
+// RefreshStatus queries Modal to determine whether the box is running, paused, or stopped.
+func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.BoxStatus, error) {
+	if box == nil {
+		return "", fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
+	}
+	if box.SandboxID == "" {
+		if !box.IsPersistent() && box.SnapshotImageID != "" {
+			return types.StatusPaused, nil
+		}
+		return types.StatusStopped, nil
+	}
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return "", err
+	}
+
+	sb, err := backend.GetSandbox(ctx, box.SandboxID)
+	if err != nil {
+		if isNotFoundError(err) {
+			if !box.IsPersistent() && box.SnapshotImageID != "" {
+				return types.StatusPaused, nil
+			}
+			return types.StatusStopped, nil
+		}
+		return "", fmt.Errorf("load sandbox %s: %w", box.SandboxID, err)
+	}
+
+	exitCode, err := sb.Poll(ctx)
+	if err != nil {
+		if isNotFoundError(err) {
+			if !box.IsPersistent() && box.SnapshotImageID != "" {
+				return types.StatusPaused, nil
+			}
+			return types.StatusStopped, nil
+		}
+		return "", fmt.Errorf("poll sandbox %s: %w", box.SandboxID, err)
+	}
+	if exitCode != nil {
+		if !box.IsPersistent() && box.SnapshotImageID != "" {
+			return types.StatusPaused, nil
+		}
+		return types.StatusStopped, nil
+	}
+
+	if box.IsPersistent() {
+		readyErr := sb.WaitUntilReady(ctx, readyStatusCheckTimeout)
+		if readyErr == nil {
+			return types.StatusRunning, nil
+		}
+		if isSandboxPausedError(readyErr) {
+			return types.StatusPaused, nil
+		}
+		if isNotFoundError(readyErr) {
+			return types.StatusStopped, nil
+		}
+		return "", fmt.Errorf("check readiness for sandbox %s: %w", box.SandboxID, readyErr)
+	}
+
+	return types.StatusRunning, nil
+}
+
+// TunnelURL returns the HTTPS tunnel URL for the box's encrypted port.
+func (c *ModalClient) TunnelURL(ctx context.Context, box *types.Box) (string, error) {
+	if box == nil || box.SandboxID == "" {
+		return "", fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
+	}
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return "", err
+	}
+
+	sb, err := backend.GetSandbox(ctx, box.SandboxID)
+	if err != nil {
+		return "", fmt.Errorf("load sandbox %s: %w", box.SandboxID, err)
+	}
+
+	port := box.EncryptedPort
+	if port == 0 {
+		port = types.DefaultEncryptedPort
+	}
+	return fetchTunnelURL(ctx, sb, port)
+}
+
+func (c *ModalClient) refreshLatestBox(ctx context.Context, box *types.Box) *types.Box {
+	cur := cloneBox(box)
+	if c.store != nil && cur.Name != "" {
+		if stored, err := c.store.GetBox(ctx, cur.Name); err == nil && stored != nil {
+			return cloneBox(stored)
+		}
+	}
+	if cur.Name != "" {
+		if v, ok := c.recentBoxes.Load(cur.Name); ok {
+			tr := v.(cachedBoxTransition)
+			if tr.box != nil && (tr.prevSandboxID == cur.SandboxID || tr.box.SandboxID == cur.SandboxID) {
+				return cloneBox(tr.box)
+			}
+		}
+	}
+	return cur
+}
+
+func (c *ModalClient) persistBox(ctx context.Context, box *types.Box) error {
+	if c.store == nil || box == nil || box.Name == "" {
+		return nil
+	}
+	err := c.store.UpdateBox(ctx, box)
+	if errors.Is(err, types.ErrBoxNotFound) {
+		return nil
+	}
+	return err
+}
+
+func fetchTunnelURL(ctx context.Context, sb sandboxHandle, port int) (string, error) {
+	tunnels, err := sb.Tunnels(ctx, tunnelsFetchTimeout)
+	if err != nil {
+		return "", err
+	}
+	url, ok := tunnels[port]
+	if !ok || strings.TrimSpace(url) == "" {
+		return "", fmt.Errorf("no tunnel found for encrypted port %d", port)
+	}
+	return url, nil
+}
+
+func buildImageSpec(image, initScript, dockerLazyScript string) imageSpec {
+	trimmed := strings.TrimSpace(image)
+	switch {
+	case strings.HasPrefix(trimmed, "im-"):
+		return imageSpec{ImageID: trimmed}
+	case trimmed != "":
+		return imageSpec{RegistryTag: trimmed}
+	default:
+		return imageSpec{
+			RegistryTag:        defaultBaseRegistryImage,
+			DockerfileCommands: DefaultImageCommands(initScript, dockerLazyScript),
+		}
+	}
+}
+
+func buildBootstrapEnv(sshPubKey, authToken string, services []string, port int, rt types.Runtime) map[string]string {
+	env := map[string]string{
+		"MODALBOX_AUTH_TOKEN": authToken,
+		"MODALBOX_SERVICES":   strings.Join(services, ","),
+		"MODALBOX_PORT":       strconv.Itoa(port),
+		"MODALBOX_RUNTIME":    string(rt),
+	}
+	if strings.TrimSpace(sshPubKey) != "" {
+		env["MODALBOX_SSH_PUBKEY"] = strings.TrimSpace(sshPubKey)
+	}
+	return env
+}
+
+func modalRuntimeFromType(rt types.Runtime) modal.SandboxRuntime {
+	if rt == types.RuntimeVM {
+		return modal.SandboxRuntimeVM
+	}
+	return modal.SandboxRuntimeGVisor
+}
+
+func cloneBox(b *types.Box) *types.Box {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	if b.Services != nil {
+		cp.Services = append([]string(nil), b.Services...)
+	}
+	if b.Secrets != nil {
+		cp.Secrets = append([]string(nil), b.Secrets...)
+	}
+	return &cp
+}
+
+func isSandboxPausedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var val modal.SandboxPaused
+	if errors.As(err, &val) {
+		return true
+	}
+	var ptr *modal.SandboxPaused
+	return errors.As(err, &ptr)
+}
+
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var val modal.NotFoundError
+	if errors.As(err, &val) {
+		return true
+	}
+	var ptr *modal.NotFoundError
+	return errors.As(err, &ptr)
+}
+
+func isInvalidError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var val modal.InvalidError
+	if errors.As(err, &val) {
+		return true
+	}
+	var ptr *modal.InvalidError
+	return errors.As(err, &ptr)
+}
+
+func isExperimentalOptionsInvalidError(err error) bool {
+	if !isInvalidError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "experimental") ||
+		strings.Contains(msg, "option") ||
+		strings.Contains(msg, "resume_on_connect") ||
+		strings.Contains(msg, "persistent_sandbox_session") ||
+		strings.Contains(msg, "enable_exit_snapshot") ||
+		strings.Contains(msg, "exit_snapshot")
+}
