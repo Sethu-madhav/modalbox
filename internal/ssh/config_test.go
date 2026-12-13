@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func TestRenderSSHConfigBlock(t *testing.T) {

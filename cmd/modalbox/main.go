@@ -8,7 +8,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 // version can be overridden at link time via -ldflags "-X main.version=...".

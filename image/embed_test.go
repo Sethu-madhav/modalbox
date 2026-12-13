@@ -21,7 +21,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"modalbox/image"
+	"github.com/Sethu-madhav/modalbox/image"
 )
 
 func TestEmbeddedAssetsNonEmpty(t *testing.T) {

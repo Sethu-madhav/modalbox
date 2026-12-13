@@ -6,10 +6,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/internal/core"
-	"modalbox/internal/ssh"
-	"modalbox/internal/store"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/store"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newSSHProxyCmd() *cobra.Command {
@@ -35,10 +35,10 @@ func newSSHProxyCmd() *cobra.Command {
 			}
 
 			var (
-				st        *store.SQLiteStore
+				st         *store.SQLiteStore
 				storeIface types.Store
-				hub       types.HubClient
-				lifecycle types.LifecycleClient
+				hub        types.HubClient
+				lifecycle  types.LifecycleClient
 			)
 
 			if strings.TrimSpace(cfg.HubURL) != "" {

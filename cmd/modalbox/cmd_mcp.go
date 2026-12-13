@@ -7,9 +7,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/internal/core"
-	"modalbox/internal/mcp"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/mcp"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newMCPCmd() *cobra.Command {

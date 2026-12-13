@@ -11,11 +11,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/image"
-	"modalbox/internal/core"
-	"modalbox/internal/ssh"
-	"modalbox/internal/store"
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/image"
+	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/store"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newRootCmd() *cobra.Command {

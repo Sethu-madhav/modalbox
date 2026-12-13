@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 var errExecUnsupported = errors.New("syscall exec unsupported on this platform")

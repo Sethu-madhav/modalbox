@@ -1,4 +1,4 @@
-module modalbox
+module github.com/Sethu-madhav/modalbox
 
 go 1.27.5
 
