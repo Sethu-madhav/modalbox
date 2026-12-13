@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"syscall"
 
 	"github.com/spf13/cobra"
 
 	"modalbox/internal/types"
 )
+
+var errExecUnsupported = errors.New("syscall exec unsupported on this platform")
 
 func newSSHCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -36,14 +37,17 @@ func newSSHCmd() *cobra.Command {
 				sshArgs = append(sshArgs, args[1:]...)
 			}
 
-			// When attached directly to OS stdio, exec ssh directly so TTY signals
-			// (Ctrl-C, SIGWINCH, job control) are handled natively.
+			// When attached directly to OS stdio on Unix, exec ssh directly so TTY
+			// signals (Ctrl-C, SIGWINCH, job control) are handled natively. On
+			// platforms without execve (e.g. Windows), fall through to exec.CommandContext.
 			if cmd.InOrStdin() == os.Stdin && cmd.OutOrStdout() == os.Stdout && cmd.ErrOrStderr() == os.Stderr {
-				execArgv := append([]string{"ssh"}, sshArgs...)
-				if err := syscall.Exec(sshBin, execArgv, os.Environ()); err != nil {
+				err := execSSHInteractive(sshBin, sshArgs)
+				if err == nil {
+					return nil
+				}
+				if !errors.Is(err, errExecUnsupported) {
 					return fmt.Errorf("exec ssh: %w", err)
 				}
-				return nil
 			}
 
 			c := exec.CommandContext(cmd.Context(), sshBin, sshArgs...)

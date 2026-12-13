@@ -3,16 +3,14 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 )
 
-// acquireFileLock acquires an exclusive cross-process advisory flock on
+// acquireFileLock acquires an exclusive cross-process advisory file lock on
 // <lockDir>/<safe-key>.lock and returns an idempotent release function that
 // unlocks and closes the file descriptor.
 func acquireFileLock(lockDir, key string) (func(), error) {
@@ -30,23 +28,15 @@ func acquireFileLock(lockDir, key string) (func(), error) {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
 
-	fd := int(f.Fd())
-	for {
-		err = syscall.Flock(fd, syscall.LOCK_EX)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
+	if err := lockFile(f); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
+		return nil, fmt.Errorf("lock %s: %w", lockPath, err)
 	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = unlockFile(f)
 			_ = f.Close()
 		})
 	}, nil

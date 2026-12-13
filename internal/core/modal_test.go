@@ -216,6 +216,7 @@ type fakeBackend struct {
 
 	sandboxes       map[string]*fakeSandbox
 	createReqs      []sandboxCreateRequest
+	createErrs      []error
 	createSeq       int
 	createDelay     time.Duration
 	failFirstExpOpt bool
@@ -269,6 +270,14 @@ func (b *fakeBackend) CreateSandbox(ctx context.Context, req sandboxCreateReques
 		reqCopy.Params = &pCopy
 	}
 	b.createReqs = append(b.createReqs, reqCopy)
+
+	if len(b.createErrs) > 0 {
+		err := b.createErrs[0]
+		b.createErrs = b.createErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	if b.failFirstExpOpt {
 		b.failFirstExpOpt = false
@@ -1463,5 +1472,105 @@ func TestGPUEnsureRunningTerminatesOrphanOnPersistBoxFailure(t *testing.T) {
 	// Verify the unpersisted transition was NOT cached in recentBoxes.
 	if _, cached := client.recentBoxes.Load(paused.Name); cached {
 		t.Fatal("expected failed persistBox transition NOT to be cached in recentBoxes")
+	}
+}
+
+func TestCreatePersistentPermissionDeniedFallsBackToV1SnapshotLifecycle(t *testing.T) {
+	ctx := context.Background()
+	memStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open error = %v", err)
+	}
+	defer memStore.Close()
+
+	fb := newFakeBackend()
+	fb.createErrs = []error{
+		errors.New("rpc error: code = PermissionDenied desc = Persistent Sandboxes are not available for this workspace yet."),
+	}
+
+	client, err := NewModalClient(&types.Config{AppName: "modalbox"}, WithStore(memStore), WithDisableFileLock(), withBackend(fb))
+	if err != nil {
+		t.Fatalf("NewModalClient error = %v", err)
+	}
+
+	box, err := client.Create(ctx, types.CreateOpts{
+		Name:      "lite-fallback",
+		Profile:   types.ProfileLite,
+		SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest",
+	})
+	if err != nil {
+		t.Fatalf("Create error = %v", err)
+	}
+	if box.IsPersistent() {
+		t.Fatalf("expected non-persistent sb-* fallback ID, got %q", box.SandboxID)
+	}
+
+	fb.mu.Lock()
+	if len(fb.createReqs) != 2 {
+		fb.mu.Unlock()
+		t.Fatalf("create requests = %d, want 2 (persistent attempt + V1 fallback)", len(fb.createReqs))
+	}
+	fallbackReq := fb.createReqs[1]
+	fb.mu.Unlock()
+
+	if fallbackReq.Params.ExperimentalPersistent {
+		t.Error("fallback V1 request must set ExperimentalPersistent=false")
+	}
+	if fallbackReq.Params.CPU != 0.25 || fallbackReq.Params.MemoryMiB != 256 {
+		t.Errorf("fallback V1 CPU/Memory = %v/%d, want 0.25/256", fallbackReq.Params.CPU, fallbackReq.Params.MemoryMiB)
+	}
+	if fallbackReq.Params.IdleTimeout != time.Duration(types.DefaultLiteIdleSecs)*time.Second {
+		t.Errorf("fallback V1 IdleTimeout = %v, want %ds", fallbackReq.Params.IdleTimeout, types.DefaultLiteIdleSecs)
+	}
+	if fallbackReq.Params.Env["MODALBOX_SSH_PUBKEY"] == "" || fallbackReq.Params.Env["MODALBOX_RUNTIME"] != "gvisor" {
+		t.Errorf("fallback V1 Env missing SSH key or runtime: %+v", fallbackReq.Params.Env)
+	}
+	if fallbackReq.Params.ExperimentalOptions["enable_exit_snapshot"] != true {
+		t.Errorf("fallback V1 ExperimentalOptions = %+v, want enable_exit_snapshot=true", fallbackReq.Params.ExperimentalOptions)
+	}
+
+	if err := memStore.CreateBox(ctx, box); err != nil {
+		t.Fatalf("CreateBox error = %v", err)
+	}
+
+	// Pause should snapshot + terminate cleanly.
+	paused, err := client.Pause(ctx, box)
+	if err != nil {
+		t.Fatalf("Pause error = %v", err)
+	}
+	if paused.Status != types.StatusPaused || paused.SnapshotImageID == "" {
+		t.Fatalf("paused box = %+v, want paused with SnapshotImageID", paused)
+	}
+
+	// EnsureRunning should recreate from snapshot preserving lite profile resources & idle timeout.
+	woken, err := client.EnsureRunning(ctx, paused)
+	if err != nil {
+		t.Fatalf("EnsureRunning error = %v", err)
+	}
+	if woken.SandboxID == box.SandboxID || woken.Status != types.StatusRunning {
+		t.Fatalf("woken box = %+v, want new running sandbox ID", woken)
+	}
+
+	fb.mu.Lock()
+	recreateReq := fb.createReqs[len(fb.createReqs)-1]
+	fb.mu.Unlock()
+	if recreateReq.Image.ImageID != paused.SnapshotImageID {
+		t.Errorf("recreate image = %q, want %q", recreateReq.Image.ImageID, paused.SnapshotImageID)
+	}
+	if recreateReq.Params.CPU != 0.25 || recreateReq.Params.MemoryMiB != 256 {
+		t.Errorf("recreate CPU/Memory = %v/%d, want 0.25/256", recreateReq.Params.CPU, recreateReq.Params.MemoryMiB)
+	}
+	if recreateReq.Params.IdleTimeout != time.Duration(types.DefaultLiteIdleSecs)*time.Second {
+		t.Errorf("recreate IdleTimeout = %v, want %ds", recreateReq.Params.IdleTimeout, types.DefaultLiteIdleSecs)
+	}
+}
+
+func TestIsExperimentalOptionsInvalidErrorHandlesPermissionDenied(t *testing.T) {
+	err := errors.New("rpc error: code = PermissionDenied desc = enable_exit_snapshot is not available for this workspace")
+	if !isExperimentalOptionsInvalidError(err) {
+		t.Fatalf("expected PermissionDenied on enable_exit_snapshot to trigger fallback retry")
+	}
+	if !isPersistentSandboxUnsupportedError(errors.New("rpc error: code = PermissionDenied desc = Persistent Sandboxes are not available for this workspace yet.")) {
+		t.Fatalf("expected PermissionDenied on Persistent Sandboxes to trigger V1 fallback")
 	}
 }

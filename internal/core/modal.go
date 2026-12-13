@@ -492,11 +492,14 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	var sb sandboxHandle
 	if profile.Persistent {
 		sb, err = c.createPersistentSandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
+		if err != nil && isPersistentSandboxUnsupportedError(err) {
+			sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
+		}
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		sb, err = c.createV1GPUSandbox(ctx, backend, resolved, imgSpec, modalRuntime, bootstrapEnv)
+		sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		if err != nil {
 			return nil, err
 		}
@@ -590,10 +593,11 @@ func (c *ModalClient) createPersistentSandbox(
 	return sb, nil
 }
 
-func (c *ModalClient) createV1GPUSandbox(
+func (c *ModalClient) createV1Sandbox(
 	ctx context.Context,
 	backend sandboxBackend,
 	opts types.CreateOpts,
+	profile types.Profile,
 	imgSpec imageSpec,
 	modalRuntime modal.SandboxRuntime,
 	bootstrapEnv map[string]string,
@@ -603,6 +607,8 @@ func (c *ModalClient) createV1GPUSandbox(
 		Image:   imgSpec,
 		Secrets: opts.Secrets,
 		Params: &modal.SandboxCreateParams{
+			CPU:                    profile.CPUFloor,
+			MemoryMiB:              profile.MemoryFloorMB,
 			Runtime:                modalRuntime,
 			GPU:                    opts.GPU,
 			IdleTimeout:            time.Duration(opts.IdleSecs) * time.Second,
@@ -617,14 +623,14 @@ func (c *ModalClient) createV1GPUSandbox(
 		},
 	}
 
-	sb, err := createGPUSandboxWithFallback(ctx, backend, req)
+	sb, err := createV1SandboxWithFallback(ctx, backend, req)
 	if err != nil {
-		return nil, fmt.Errorf("create gpu sandbox for %q: %w", opts.Name, err)
+		return nil, fmt.Errorf("create %s sandbox for %q: %w", opts.Profile, opts.Name, err)
 	}
 	return sb, nil
 }
 
-func createGPUSandboxWithFallback(ctx context.Context, backend sandboxBackend, req sandboxCreateRequest) (sandboxHandle, error) {
+func createV1SandboxWithFallback(ctx context.Context, backend sandboxBackend, req sandboxCreateRequest) (sandboxHandle, error) {
 	sb, err := backend.CreateSandbox(ctx, req)
 	if err != nil && isExperimentalOptionsInvalidError(err) {
 		fallbackParams := *req.Params
@@ -822,9 +828,14 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	if port == 0 {
 		port = types.DefaultEncryptedPort
 	}
+	profile, profileErr := GetProfile(cur.Profile)
 	idleSecs := cur.IdleSecs
 	if idleSecs <= 0 {
-		idleSecs = types.DefaultGPUIdleSecs
+		if profileErr == nil && profile.DefaultIdle > 0 {
+			idleSecs = profile.DefaultIdle
+		} else {
+			idleSecs = types.DefaultGPUIdleSecs
+		}
 	}
 	sessionSecs := cur.SessionSecs
 	if sessionSecs <= 0 {
@@ -836,7 +847,11 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 	rt := cur.Runtime
 	if rt == "" {
-		rt = types.RuntimeGVisor
+		if profileErr == nil && profile.Runtime != "" {
+			rt = profile.Runtime
+		} else {
+			rt = types.RuntimeGVisor
+		}
 	}
 
 	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, port, rt)
@@ -845,6 +860,8 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		Image:   imageSpec{ImageID: cur.SnapshotImageID},
 		Secrets: append([]string(nil), cur.Secrets...),
 		Params: &modal.SandboxCreateParams{
+			CPU:                    profile.CPUFloor,
+			MemoryMiB:              profile.MemoryFloorMB,
 			Runtime:                modalRuntimeFromType(rt),
 			GPU:                    cur.GPU,
 			IdleTimeout:            time.Duration(idleSecs) * time.Second,
@@ -859,7 +876,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		},
 	}
 
-	newSB, err := createGPUSandboxWithFallback(ctx, backend, req)
+	newSB, err := createV1SandboxWithFallback(ctx, backend, req)
 	if err != nil {
 		return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w", cur.SnapshotImageID, err)
 	}
@@ -1334,15 +1351,37 @@ func isInvalidError(err error) bool {
 	return errors.As(err, &ptr)
 }
 
-func isExperimentalOptionsInvalidError(err error) bool {
-	if !isInvalidError(err) {
+func isPersistentSandboxUnsupportedError(err error) bool {
+	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "persistent sandbox") &&
+		(strings.Contains(msg, "not available") ||
+			strings.Contains(msg, "not enabled") ||
+			strings.Contains(msg, "not supported") ||
+			strings.Contains(msg, "permissiondenied") ||
+			strings.Contains(msg, "permission denied") ||
+			strings.Contains(msg, "unimplemented")) {
+		return true
+	}
+	return false
+}
+
+func isExperimentalOptionsInvalidError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	isPermissionDenied := strings.Contains(msg, "permissiondenied") || strings.Contains(msg, "permission denied")
+	if !isInvalidError(err) && !isPermissionDenied {
+		return false
+	}
 	return strings.Contains(msg, "experimental") ||
 		strings.Contains(msg, "option") ||
 		strings.Contains(msg, "resume_on_connect") ||
 		strings.Contains(msg, "persistent_sandbox_session") ||
 		strings.Contains(msg, "enable_exit_snapshot") ||
-		strings.Contains(msg, "exit_snapshot")
+		strings.Contains(msg, "exit_snapshot") ||
+		(isPermissionDenied && strings.Contains(msg, "snapshot"))
 }

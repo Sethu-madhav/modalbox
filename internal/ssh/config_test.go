@@ -795,3 +795,30 @@ func TestRemoveKnownHost(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderSSHConfigBlockWindows(t *testing.T) {
+	block := renderSSHConfigBlockForOS(ConfigBlockOptions{
+		BinaryPath:     `C:\Program Files\modalbox\modalbox.exe`,
+		IdentityFile:   `C:\Users\alice\.modalbox\id_ed25519`,
+		KnownHostsPath: `C:\Users\alice\.modalbox\known_hosts`,
+	}, "windows")
+
+	if !strings.Contains(block, `ProxyCommand "C:\Program Files\modalbox\modalbox.exe" ssh-proxy %h`) {
+		t.Errorf("unexpected Windows ProxyCommand quoting:\n%s", block)
+	}
+	for _, forbidden := range []string{"ControlMaster", "ControlPersist", "ControlPath"} {
+		if strings.Contains(block, forbidden) {
+			t.Errorf("Windows SSH config block must not include %q:\n%s", forbidden, block)
+		}
+	}
+	if !strings.Contains(block, `IdentityFile C:\Users\alice\.modalbox\id_ed25519`) {
+		t.Errorf("Windows SSH config block missing IdentityFile:\n%s", block)
+	}
+
+	noSpace := renderSSHConfigBlockForOS(ConfigBlockOptions{
+		BinaryPath: `C:\Users\alice\bin\modalbox.exe`,
+	}, "windows")
+	if !strings.Contains(noSpace, `ProxyCommand C:\Users\alice\bin\modalbox.exe ssh-proxy %h`) {
+		t.Errorf("unexpected Windows unquoted ProxyCommand:\n%s", noSpace)
+	}
+}

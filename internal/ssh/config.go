@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -42,6 +43,10 @@ type ConfigBlockOptions struct {
 
 // RenderSSHConfigBlock renders the modalbox-managed OpenSSH config stanza.
 func RenderSSHConfigBlock(opts ConfigBlockOptions) string {
+	return renderSSHConfigBlockForOS(opts, runtime.GOOS)
+}
+
+func renderSSHConfigBlockForOS(opts ConfigBlockOptions, goos string) string {
 	user := strings.TrimSpace(opts.User)
 	if user == "" {
 		user = types.DefaultSSHUser
@@ -68,12 +73,19 @@ func RenderSSHConfigBlock(opts ConfigBlockOptions) string {
 	b.WriteString(SSHConfigBeginMarker + "\n")
 	b.WriteString("Host " + types.SSHHostPrefix + "*\n")
 	b.WriteString("  User " + user + "\n")
-	b.WriteString("  ProxyCommand " + quoteProxyCommandBinary(binaryPath) + " ssh-proxy %h\n")
+	if goos == "windows" {
+		b.WriteString("  ProxyCommand " + quoteWindowsProxyCommandBinary(binaryPath) + " ssh-proxy %h\n")
+	} else {
+		b.WriteString("  ProxyCommand " + quoteProxyCommandBinary(binaryPath) + " ssh-proxy %h\n")
+	}
 	b.WriteString("  ServerAliveInterval 30\n")
 	b.WriteString("  ServerAliveCountMax 3\n")
-	b.WriteString("  ControlMaster auto\n")
-	b.WriteString("  ControlPersist 60s\n")
-	b.WriteString("  ControlPath " + quoteSSHConfigPath(controlPath) + "\n")
+	// OpenSSH on Windows does not support Unix-socket ControlMaster multiplexing.
+	if goos != "windows" {
+		b.WriteString("  ControlMaster auto\n")
+		b.WriteString("  ControlPersist 60s\n")
+		b.WriteString("  ControlPath " + quoteSSHConfigPath(controlPath) + "\n")
+	}
 	b.WriteString("  StrictHostKeyChecking accept-new\n")
 	b.WriteString("  UserKnownHostsFile " + quoteSSHConfigPath(knownHosts) + "\n")
 	if identityFile != "" {
@@ -82,6 +94,16 @@ func RenderSSHConfigBlock(opts ConfigBlockOptions) string {
 	}
 	b.WriteString(SSHConfigEndMarker + "\n")
 	return b.String()
+}
+
+// quoteWindowsProxyCommandBinary quotes a Windows executable path for OpenSSH
+// ProxyCommand (which uses CreateProcess rather than POSIX /bin/sh) without
+// escaping path separator backslashes.
+func quoteWindowsProxyCommandBinary(p string) string {
+	if !strings.ContainsAny(p, " \t\"") {
+		return p
+	}
+	return `"` + strings.ReplaceAll(p, `"`, `\"`) + `"`
 }
 
 // quoteProxyCommandBinary safely double-quotes a binary path for POSIX shell
@@ -527,6 +549,9 @@ func defaultControlMasterRunner(ctx context.Context, name string, args ...string
 // prefixed aliases like "modalbox-api"). It bounds execution to 2 seconds and
 // returns nil when ssh exits 0 or when no active control master exists.
 func CloseControlMaster(ctx context.Context, host string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	return closeControlMasterWithRunner(ctx, host, controlMasterRunner)
 }
 

@@ -1,0 +1,59 @@
+BINARY   := modalbox
+PKG      := ./cmd/modalbox
+VERSION  := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS  := -s -w -X main.version=$(VERSION)
+PREFIX   ?= $(HOME)/.local/bin
+
+PLATFORMS := \
+	darwin/arm64 \
+	darwin/amd64 \
+	linux/amd64 \
+	linux/arm64 \
+	windows/amd64 \
+	windows/arm64
+
+.PHONY: all build install build-all test vet check smoke clean
+
+all: build
+
+build:
+	@mkdir -p bin
+	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o bin/$(BINARY) $(PKG)
+
+install: build
+	@mkdir -p "$(PREFIX)"
+	install -m 0755 bin/$(BINARY) "$(PREFIX)/$(BINARY)"
+	@echo "Installed $(BINARY) ($(VERSION)) to $(PREFIX)/$(BINARY)"
+
+build-all:
+	@mkdir -p dist
+	@for target in $(PLATFORMS); do \
+		os="$${target%/*}"; \
+		arch="$${target#*/}"; \
+		ext=""; \
+		if [ "$$os" = "windows" ]; then ext=".exe"; fi; \
+		out="dist/$(BINARY)-$${os}-$${arch}$${ext}"; \
+		echo "Building $$out..."; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="$(LDFLAGS)" -o "$$out" $(PKG) || exit 1; \
+	done
+	@if command -v shasum >/dev/null 2>&1; then \
+		(cd dist && shasum -a 256 $(BINARY)-* > checksums.txt); \
+	elif command -v sha256sum >/dev/null 2>&1; then \
+		(cd dist && sha256sum $(BINARY)-* > checksums.txt); \
+	fi
+	@ls -lh dist/
+
+vet:
+	go vet ./...
+
+test:
+	go test -race -count=1 ./...
+
+check: vet test
+	bash -n image/init.sh image/docker-lazy.sh scripts/smoke-test.sh scripts/install.sh
+
+smoke: build
+	./scripts/smoke-test.sh
+
+clean:
+	rm -rf bin dist
