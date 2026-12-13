@@ -1,0 +1,267 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"modalbox/internal/proxy"
+	"modalbox/internal/ssh"
+	"modalbox/internal/types"
+)
+
+func newWakeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "wake <name>",
+		Short: "Wake a paused or stopped devbox",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			out := cmd.OutOrStdout()
+
+			name := types.NormalizeBoxName(args[0])
+			if err := types.ValidateBoxName(name); err != nil {
+				return err
+			}
+
+			cfg, err := types.LoadConfig()
+			if err != nil {
+				return err
+			}
+
+			var updated *types.Box
+			if hub := newHubClient(cfg); hub != nil {
+				updated, err = hub.WakeBox(ctx, name)
+				if err != nil {
+					return err
+				}
+			} else {
+				st, err := openLocalStore()
+				if err != nil {
+					return err
+				}
+				defer st.Close()
+
+				box, err := st.GetBox(ctx, name)
+				if err != nil {
+					return err
+				}
+
+				lifecycle, err := newLifecycleClient(cfg, st)
+				if err != nil {
+					return err
+				}
+				defer lifecycle.Close()
+
+				updated, err = lifecycle.EnsureRunning(ctx, box)
+				if err != nil {
+					_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("wake failed: %v", err))
+					return err
+				}
+				if updated == nil {
+					updated = box
+				}
+				if updated.Status == "" {
+					updated.Status = types.StatusRunning
+				}
+				updated.LastActiveAt = time.Now().UTC()
+
+				if err := st.UpdateBox(ctx, updated); err != nil {
+					return fmt.Errorf("update box state: %w", err)
+				}
+				_ = st.LogEvent(ctx, updated.Name, types.EventWoken, fmt.Sprintf("sandbox=%s", updated.SandboxID))
+			}
+
+			fmt.Fprintf(out, "Box %q is %s.\n", updated.Name, updated.Status)
+			fmt.Fprintf(out, "  Sandbox ID: %s\n", updated.SandboxID)
+			fmt.Fprintf(out, "  SSH host:   %s\n", updated.SSHHost())
+			fmt.Fprintf(out, "  Proxy URL:  %s\n", proxy.BoxProxyURL(updated.Name, cfg))
+			return nil
+		},
+	}
+}
+
+func newPauseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "pause <name>",
+		Short: "Pause a running devbox ($0/hr idle)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			out := cmd.OutOrStdout()
+
+			name := types.NormalizeBoxName(args[0])
+			if err := types.ValidateBoxName(name); err != nil {
+				return err
+			}
+
+			cfg, err := types.LoadConfig()
+			if err != nil {
+				return err
+			}
+
+			// Close any lingering local SSH ControlMaster mux socket before pausing
+			// so ExperimentalPause doesn't stall waiting for connections to drain.
+			_ = ssh.CloseControlMaster(ctx, types.SSHHostPrefix+name)
+
+			var updated *types.Box
+			if hub := newHubClient(cfg); hub != nil {
+				updated, err = hub.PauseBox(ctx, name)
+				if err != nil {
+					return err
+				}
+			} else {
+				st, err := openLocalStore()
+				if err != nil {
+					return err
+				}
+				defer st.Close()
+
+				box, err := st.GetBox(ctx, name)
+				if err != nil {
+					return err
+				}
+
+				lifecycle, err := newLifecycleClient(cfg, st)
+				if err != nil {
+					return err
+				}
+				defer lifecycle.Close()
+
+				updated, err = lifecycle.Pause(ctx, box)
+				if err != nil {
+					_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
+					return err
+				}
+				if updated == nil {
+					updated = box
+				}
+				if updated.Status == "" {
+					updated.Status = types.StatusPaused
+				}
+
+				if err := st.UpdateBox(ctx, updated); err != nil {
+					return fmt.Errorf("update box state: %w", err)
+				}
+				detail := fmt.Sprintf("sandbox=%s", updated.SandboxID)
+				if updated.SnapshotImageID != "" {
+					detail += " snapshot=" + updated.SnapshotImageID
+				}
+				_ = st.LogEvent(ctx, updated.Name, types.EventPaused, detail)
+			}
+
+			fmt.Fprintf(out, "Paused box %q ($0/hr idle).\n", updated.Name)
+			if updated.SnapshotImageID != "" {
+				fmt.Fprintf(out, "  Snapshot: %s\n", updated.SnapshotImageID)
+			}
+			return nil
+		},
+	}
+}
+
+func newRmCmd() *cobra.Command {
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:     "rm <name>",
+		Aliases: []string{"remove", "delete"},
+		Short:   "Terminate and remove a devbox",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			out := cmd.OutOrStdout()
+			errOut := cmd.ErrOrStderr()
+
+			name := types.NormalizeBoxName(args[0])
+			if err := types.ValidateBoxName(name); err != nil {
+				return err
+			}
+
+			cfg, err := types.LoadConfig()
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(cfg.HubURL) != "" {
+				return fmt.Errorf("cannot run `modalbox rm` against secondary hub client (%s): removing boxes must be run on the hub host to avoid split-brain state.db", cfg.HubURL)
+			}
+
+			st, err := openLocalStore()
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			box, err := st.GetBox(ctx, name)
+			if err != nil {
+				return err
+			}
+
+			if !force {
+				fmt.Fprintf(errOut, "Terminate and remove box %q (sandbox %s)? [y/N]: ", box.Name, box.SandboxID)
+				reader := bufio.NewReader(cmd.InOrStdin())
+				line, readErr := reader.ReadString('\n')
+				if readErr != nil && len(line) == 0 {
+					fmt.Fprintln(out, "Aborted.")
+					return nil
+				}
+				ans := strings.ToLower(strings.TrimSpace(line))
+				if ans != "y" && ans != "yes" {
+					fmt.Fprintln(out, "Aborted.")
+					return nil
+				}
+			}
+
+			// Close any lingering local SSH ControlMaster mux socket before terminating.
+			_ = ssh.CloseControlMaster(ctx, box.SSHHost())
+
+			lifecycle, lcErr := newLifecycleClient(cfg, st)
+			if lcErr != nil {
+				if !force {
+					return lcErr
+				}
+				fmt.Fprintf(errOut, "Warning: could not initialize Modal client (%v); removing local record due to --force\n", lcErr)
+			} else {
+				defer lifecycle.Close()
+				if termErr := lifecycle.Terminate(ctx, box); termErr != nil {
+					if force || isAlreadyGoneError(termErr) {
+						if !isAlreadyGoneError(termErr) {
+							fmt.Fprintf(errOut, "Warning: remote terminate failed (%v); removing local record due to --force\n", termErr)
+						}
+					} else {
+						return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, termErr)
+					}
+				}
+			}
+
+			if err := st.DeleteBox(ctx, box.Name); err != nil {
+				return err
+			}
+			if knownHostsPath, khErr := types.KnownHostsPath(); khErr == nil {
+				_ = ssh.RemoveKnownHost(knownHostsPath, box.SSHHost())
+			}
+			_ = st.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("sandbox=%s", box.SandboxID))
+
+			fmt.Fprintf(out, "Removed box %q.\n", box.Name)
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation and remove local state even if remote sandbox is already gone")
+
+	return cmd
+}
+
+func isAlreadyGoneError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, types.ErrBoxNotFound) || errors.Is(err, types.ErrSandboxStopped) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "notfound") || strings.Contains(msg, "already terminated")
+}

@@ -1,0 +1,143 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"modalbox/internal/core"
+	"modalbox/internal/proxy"
+	"modalbox/internal/types"
+)
+
+type boxStatusOutput struct {
+	Box      *types.Box     `json:"box"`
+	SSHHost  string         `json:"ssh_host"`
+	ProxyURL string         `json:"proxy_url"`
+	Events   []*types.Event `json:"events"`
+}
+
+func newStatusCmd() *cobra.Command {
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "status <name>",
+		Short: "Show live status, metadata, and recent events for a devbox",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			name := types.NormalizeBoxName(args[0])
+			if err := types.ValidateBoxName(name); err != nil {
+				return err
+			}
+
+			cfg, err := types.LoadConfig()
+			if err != nil {
+				return err
+			}
+
+			box, st, err := fetchBox(ctx, cfg, name)
+			if err != nil {
+				return err
+			}
+			if st != nil {
+				defer st.Close()
+			}
+
+			var events []*types.Event
+			if st != nil {
+				// Refresh live status from Modal if credentials are available.
+				if _, credErr := core.ResolveCredentials(cfg); credErr == nil {
+					if lc, lcErr := newLifecycleClient(cfg, st); lcErr == nil {
+						defer lc.Close()
+						if liveStatus, refErr := lc.RefreshStatus(ctx, box); refErr == nil && liveStatus != "" {
+							if liveStatus != box.Status {
+								lastActive := box.LastActiveAt
+								if liveStatus == types.StatusRunning {
+									lastActive = time.Now().UTC()
+								}
+								_ = st.UpdateBoxStatus(ctx, box.Name, liveStatus, lastActive)
+								box.Status = liveStatus
+								box.LastActiveAt = lastActive
+							}
+						}
+					}
+				}
+				events, _ = st.ListEvents(ctx, box.Name, 10)
+			}
+
+			return renderBoxStatus(cmd.OutOrStdout(), box, events, cfg, asJSON, time.Now().UTC())
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output status as JSON")
+
+	return cmd
+}
+
+func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *types.Config, asJSON bool, now time.Time) error {
+	if events == nil {
+		events = []*types.Event{}
+	}
+	proxyURL := proxy.BoxProxyURL(box.Name, cfg)
+
+	if asJSON {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(boxStatusOutput{
+			Box:      box,
+			SSHHost:  box.SSHHost(),
+			ProxyURL: proxyURL,
+			Events:   events,
+		})
+	}
+
+	gpu := box.GPU
+	if gpu == "" {
+		gpu = "-"
+	}
+	services := "-"
+	if len(box.Services) > 0 {
+		services = strings.Join(box.Services, ", ")
+	}
+	persistence := "persistent (sx)"
+	if !box.IsPersistent() {
+		persistence = "snapshot-on-pause"
+		if box.SnapshotImageID != "" {
+			persistence += " (" + box.SnapshotImageID + ")"
+		}
+	}
+
+	fmt.Fprintf(w, "Box:          %s\n", box.Name)
+	fmt.Fprintf(w, "Status:       %s\n", box.Status)
+	fmt.Fprintf(w, "Sandbox ID:   %s\n", box.SandboxID)
+	fmt.Fprintf(w, "Profile:      %s (runtime: %s)\n", box.Profile, box.Runtime)
+	fmt.Fprintf(w, "Persistence:  %s\n", persistence)
+	fmt.Fprintf(w, "GPU:          %s\n", gpu)
+	fmt.Fprintf(w, "Idle Timeout: %s\n", formatDurationShort(box.IdleSecs))
+	fmt.Fprintf(w, "Services:     %s\n", services)
+	fmt.Fprintf(w, "SSH Host:     %s\n", box.SSHHost())
+	fmt.Fprintf(w, "Proxy URL:    %s\n", proxyURL)
+	if box.TunnelURL != "" {
+		fmt.Fprintf(w, "Tunnel URL:   %s\n", box.TunnelURL)
+	}
+	fmt.Fprintf(w, "Created:      %s\n", box.CreatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(w, "Last Active:  %s (%s)\n", formatRelativeTime(box.LastActiveAt, now), box.LastActiveAt.UTC().Format(time.RFC3339))
+
+	if len(events) > 0 {
+		fmt.Fprintf(w, "\nRecent Events:\n")
+		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "TIME\tEVENT\tDETAIL")
+		for _, ev := range events {
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", ev.CreatedAt.UTC().Format("2006-01-02 15:04:05Z"), ev.Event, ev.Detail)
+		}
+		return tw.Flush()
+	}
+
+	return nil
+}

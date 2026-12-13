@@ -1,0 +1,1397 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"modalbox/internal/types"
+)
+
+const (
+	defaultWakeTimeout   = 60 * time.Second
+	defaultRetryTimeout  = 15 * time.Second
+	defaultServerVersion = "0.1.0"
+	maxBufferedBodyBytes = 10 << 20 // 10 MiB
+	sshTeardownTimeout   = 5 * time.Second
+)
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+var retryBackoffs = []time.Duration{
+	150 * time.Millisecond,
+	300 * time.Millisecond,
+	600 * time.Millisecond,
+	1000 * time.Millisecond,
+	1500 * time.Millisecond,
+}
+
+var staticHopByHopHeaders = map[string]struct{}{
+	http.CanonicalHeaderKey("Connection"):          {},
+	http.CanonicalHeaderKey("Proxy-Connection"):    {},
+	http.CanonicalHeaderKey("Keep-Alive"):          {},
+	http.CanonicalHeaderKey("Proxy-Authenticate"):  {},
+	http.CanonicalHeaderKey("Proxy-Authorization"): {},
+	http.CanonicalHeaderKey("Te"):                  {},
+	http.CanonicalHeaderKey("Trailer"):             {},
+	http.CanonicalHeaderKey("Transfer-Encoding"):   {},
+	http.CanonicalHeaderKey("Upgrade"):             {},
+}
+
+var staticWSRequestSkipHeaders = map[string]struct{}{
+	http.CanonicalHeaderKey("Host"):                     {},
+	http.CanonicalHeaderKey("Content-Length"):           {},
+	http.CanonicalHeaderKey("Sec-WebSocket-Key"):        {},
+	http.CanonicalHeaderKey("Sec-WebSocket-Version"):    {},
+	http.CanonicalHeaderKey("Sec-WebSocket-Extensions"): {},
+	http.CanonicalHeaderKey("Sec-WebSocket-Protocol"):   {},
+}
+
+// ServerConfig configures the modalbox reverse proxy and hub control API server.
+type ServerConfig struct {
+	Addr            string
+	HubToken        string
+	TailscaleDomain string
+	Version         string
+	WakeTimeout     time.Duration // default 60s
+	RetryTimeout    time.Duration // default 15s
+	Store           types.Store
+	Lifecycle       types.LifecycleClient
+	HTTPClient      *http.Client // optional custom transport for tests
+}
+
+// Server is the single-port HTTP + WebSocket reverse proxy and hub control API.
+type Server struct {
+	addr            string
+	hubToken        string
+	tailscaleDomain string
+	version         string
+	wakeTimeout     time.Duration
+	retryTimeout    time.Duration
+	store           types.Store
+	lifecycle       types.LifecycleClient
+	httpClient      *http.Client
+}
+
+// NewServer constructs a new reverse proxy and hub API server.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: store is required", types.ErrInvalidConfig)
+	}
+
+	addr := strings.TrimSpace(cfg.Addr)
+	if addr == "" {
+		addr = types.DefaultProxyAddr
+	}
+
+	wakeTimeout := cfg.WakeTimeout
+	if wakeTimeout <= 0 {
+		wakeTimeout = defaultWakeTimeout
+	}
+
+	retryTimeout := cfg.RetryTimeout
+	if retryTimeout <= 0 {
+		retryTimeout = defaultRetryTimeout
+	}
+
+	version := strings.TrimSpace(cfg.Version)
+	if version == "" {
+		version = defaultServerVersion
+	}
+
+	httpClient := buildProxyHTTPClient(cfg.HTTPClient)
+
+	return &Server{
+		addr:            addr,
+		hubToken:        cfg.HubToken,
+		tailscaleDomain: normalizeDomain(cfg.TailscaleDomain),
+		version:         version,
+		wakeTimeout:     wakeTimeout,
+		retryTimeout:    retryTimeout,
+		store:           cfg.Store,
+		lifecycle:       cfg.Lifecycle,
+		httpClient:      httpClient,
+	}, nil
+}
+
+func buildProxyHTTPClient(custom *http.Client) *http.Client {
+	noRedirect := func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	if custom != nil {
+		cloned := *custom
+		cloned.CheckRedirect = noRedirect
+		return &cloned
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	transport.ResponseHeaderTimeout = 0 // allow SSE / long-polling streams
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: noRedirect,
+	}
+}
+
+// Handler returns the http.Handler serving both the hub control API and the reverse proxy.
+func (s *Server) Handler() http.Handler {
+	return s
+}
+
+// ServeHTTP dispatches incoming requests according to routing priority:
+//  1. /api/v1/* -> Hub Control REST API
+//  2. /m/<box>[/*] -> Path prefix fallback proxy
+//  3. Host-header routing -> <box>.<tailscale_domain>, <box>.localhost, <box>.<tailnet>.ts.net
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/v1" || strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		s.handleHubAPI(w, r)
+		return
+	}
+
+	boxName, strippedPath, ok := ResolveBoxFromRequest(r, s.tailscaleDomain)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "no box route matched request")
+		return
+	}
+
+	s.handleBoxProxy(w, r, boxName, strippedPath)
+}
+
+// ListenAndServe starts the HTTP server and shuts down gracefully when ctx is cancelled.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", s.addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", s.addr, err)
+	}
+
+	httpSrv := &http.Server{
+		Addr:              s.addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- httpSrv.Serve(ln)
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+		err := <-errCh
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+// BoxProxyURL returns the user-facing proxy URL for boxName based on cfg.
+// Returns https://<box>.<tailscale_domain> when TailscaleDomain is set,
+// otherwise http://<box>.localhost:<port> (extracting port from ProxyAddr, defaulting to 4321).
+func BoxProxyURL(boxName string, cfg *types.Config) string {
+	name := strings.TrimSpace(boxName)
+	if cfg != nil {
+		if domain := normalizeDomain(cfg.TailscaleDomain); domain != "" {
+			return fmt.Sprintf("https://%s.%s", name, domain)
+		}
+	}
+
+	port := "4321"
+	if cfg != nil && strings.TrimSpace(cfg.ProxyAddr) != "" {
+		if _, p, err := net.SplitHostPort(strings.TrimSpace(cfg.ProxyAddr)); err == nil && p != "" {
+			port = p
+		}
+	}
+	return fmt.Sprintf("http://%s.localhost:%s", name, port)
+}
+
+// ResolveBoxFromRequest determines the target box name and forwarded path from an HTTP request.
+// Priority:
+//  1. Path prefix fallback: /m/<box> or /m/<box>/* (strips /m/<box>, preserving / if empty)
+//  2. Host-header routing:
+//     - <box>.<tailscale_domain> (with optional :port)
+//     - <box>.localhost (with optional :port)
+//     - <box>.<tailnet>.ts.net (when tailscaleDomain is empty and host has >= 4 labels ending in .ts.net)
+func ResolveBoxFromRequest(r *http.Request, tailscaleDomain string) (boxName string, strippedPath string, ok bool) {
+	if r == nil || r.URL == nil {
+		return "", "", false
+	}
+
+	// 1. Path prefix fallback: /m/<box> or /m/<box>/*
+	if strings.HasPrefix(r.URL.Path, "/m/") {
+		rest := strings.TrimPrefix(r.URL.Path, "/m/")
+		var candidate, stripped string
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			candidate = rest[:idx]
+			stripped = rest[idx:]
+		} else {
+			candidate = rest
+			stripped = "/"
+		}
+		candidate = strings.ToLower(strings.TrimSpace(candidate))
+		if candidate != "" && types.ValidateBoxName(candidate) == nil {
+			if stripped == "" {
+				stripped = "/"
+			}
+			return candidate, stripped, true
+		}
+		return "", "", false
+	}
+
+	// 2. Host-header routing
+	rawHost := r.Host
+	if rawHost == "" {
+		rawHost = r.URL.Host
+	}
+	host := normalizeHost(rawHost)
+	if host == "" {
+		return "", "", false
+	}
+
+	path := r.URL.Path
+	if path == "" {
+		path = "/"
+	}
+
+	td := normalizeDomain(tailscaleDomain)
+	if td != "" {
+		suffix := "." + td
+		if strings.HasSuffix(host, suffix) {
+			sub := strings.TrimSuffix(host, suffix)
+			if sub != "" && !strings.Contains(sub, ".") && types.ValidateBoxName(sub) == nil {
+				return sub, path, true
+			}
+		}
+	}
+
+	if strings.HasSuffix(host, ".localhost") {
+		sub := strings.TrimSuffix(host, ".localhost")
+		if sub != "" && !strings.Contains(sub, ".") && types.ValidateBoxName(sub) == nil {
+			return sub, path, true
+		}
+	}
+
+	if td == "" && strings.HasSuffix(host, ".ts.net") {
+		labels := strings.Split(host, ".")
+		if len(labels) >= 4 {
+			candidate := labels[0]
+			if candidate != "" && types.ValidateBoxName(candidate) == nil {
+				return candidate, path, true
+			}
+		}
+	}
+
+	return "", "", false
+}
+
+// --- Hub Control REST API ---
+
+func (s *Server) handleHubAPI(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/api/v1")
+	rel = strings.Trim(rel, "/")
+	var segs []string
+	if rel != "" {
+		segs = strings.Split(rel, "/")
+	}
+
+	// GET /api/v1/health is always allowed (unauthenticated or authenticated).
+	if len(segs) == 1 && segs[0] == "health" {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, types.HealthResponse{
+			Status:  "ok",
+			Version: s.version,
+		})
+		return
+	}
+
+	// Auth check for all other /api/v1/* endpoints.
+	if !s.authorizeHubRequest(r) {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	switch {
+	case len(segs) == 1 && segs[0] == "boxes":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleListBoxes(w, r)
+
+	case len(segs) == 2 && segs[0] == "boxes":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleGetBox(w, r, types.NormalizeBoxName(segs[1]))
+
+	case len(segs) == 3 && segs[0] == "boxes" && segs[2] == "wake":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleWakeBox(w, r, types.NormalizeBoxName(segs[1]))
+
+	case len(segs) == 3 && segs[0] == "boxes" && segs[2] == "pause":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handlePauseBox(w, r, types.NormalizeBoxName(segs[1]))
+
+	case len(segs) == 3 && segs[0] == "boxes" && segs[2] == "ssh":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleBoxSSH(w, r, types.NormalizeBoxName(segs[1]))
+
+	default:
+		writeJSONError(w, http.StatusNotFound, "api endpoint not found")
+	}
+}
+
+func (s *Server) authorizeHubRequest(r *http.Request) bool {
+	if s.hubToken == "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	parts := strings.SplitN(auth, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return false
+	}
+	provided := parts[1]
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.hubToken)) == 1
+}
+
+func (s *Server) handleListBoxes(w http.ResponseWriter, r *http.Request) {
+	boxes, err := s.store.ListBoxes(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("list boxes: %v", err))
+		return
+	}
+	if boxes == nil {
+		boxes = []*types.Box{}
+	}
+	writeJSON(w, http.StatusOK, boxes)
+}
+
+func (s *Server) handleGetBox(w http.ResponseWriter, r *http.Request, name string) {
+	box, err := s.store.GetBox(r.Context(), name)
+	if err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", name))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get box: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, box)
+}
+
+func (s *Server) handleWakeBox(w http.ResponseWriter, r *http.Request, name string) {
+	box, err := s.store.GetBox(r.Context(), name)
+	if err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", name))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get box: %v", err))
+		return
+	}
+	if s.lifecycle == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "lifecycle client not configured")
+		return
+	}
+
+	updated, err := s.ensureBoxRunning(r.Context(), box, "woken via hub api")
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", name, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handlePauseBox(w http.ResponseWriter, r *http.Request, name string) {
+	box, err := s.store.GetBox(r.Context(), name)
+	if err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", name))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get box: %v", err))
+		return
+	}
+	if s.lifecycle == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "lifecycle client not configured")
+		return
+	}
+
+	updated, err := s.lifecycle.Pause(r.Context(), box)
+	if err != nil {
+		_ = s.store.LogEvent(r.Context(), box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("pause box %q: %v", name, err))
+		return
+	}
+	if updated == nil {
+		updated = box
+	}
+	if updated.Status == "" {
+		updated.Status = types.StatusPaused
+	}
+	if err := s.store.UpdateBox(r.Context(), updated); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("update box: %v", err))
+		return
+	}
+	_ = s.store.LogEvent(r.Context(), updated.Name, types.EventPaused, "paused via hub api")
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName string) {
+	if !s.isAllowedOrigin(r) {
+		writeJSONError(w, http.StatusForbidden, "forbidden origin")
+		return
+	}
+
+	boxName := types.NormalizeBoxName(rawName)
+	if err := types.ValidateBoxName(boxName); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ctx := r.Context()
+	box, err := s.store.GetBox(ctx, boxName)
+	if err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", boxName))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("get box: %v", err))
+		return
+	}
+	if s.lifecycle == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "lifecycle client not configured")
+		return
+	}
+
+	updated, err := s.ensureBoxRunning(ctx, box, "woken via hub ssh")
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", boxName, err))
+		return
+	}
+	box = updated
+
+	pipes, err := s.lifecycle.ExecStream(ctx, box, []string{"/usr/sbin/sshd", "-i", "-e"}, nil)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("start sshd on %q: %v", boxName, err))
+		return
+	}
+	if pipes == nil {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("start sshd on %q: empty stdio pipes", boxName))
+		return
+	}
+
+	var closeStdinOnce sync.Once
+	closeStdin := func() {
+		closeStdinOnce.Do(func() {
+			if pipes.Stdin != nil {
+				_ = pipes.Stdin.Close()
+			}
+		})
+	}
+	var closeStdoutOnce sync.Once
+	closeStdout := func() {
+		closeStdoutOnce.Do(func() {
+			if pipes.Stdout != nil {
+				_ = pipes.Stdout.Close()
+			}
+		})
+	}
+	var closeStderrOnce sync.Once
+	closeStderr := func() {
+		closeStderrOnce.Do(func() {
+			if pipes.Stderr != nil {
+				_ = pipes.Stderr.Close()
+			}
+		})
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		closeStdin()
+		closeStdout()
+		closeStderr()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), sshTeardownTimeout)
+		_, _ = pipes.WaitContext(waitCtx)
+		waitCancel()
+		return
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(-1)
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	stderrDone := make(chan struct{})
+	if pipes.Stderr != nil {
+		go func() {
+			defer close(stderrDone)
+			defer closeStderr()
+			_, _ = io.Copy(io.Discard, pipes.Stderr)
+		}()
+	} else {
+		close(stderrDone)
+	}
+
+	stdinDone := make(chan error, 1)
+	go func() {
+		defer closeStdin()
+		bufPtr := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bufPtr)
+		buf := *bufPtr
+
+		for {
+			msgType, reader, err := conn.Reader(streamCtx)
+			if err != nil {
+				stdinDone <- err
+				return
+			}
+			if msgType != websocket.MessageBinary {
+				_ = conn.Close(websocket.StatusUnsupportedData, "expected binary frame")
+				stdinDone <- fmt.Errorf("unexpected websocket message type: %v", msgType)
+				return
+			}
+			if pipes.Stdin == nil {
+				_, _ = io.CopyBuffer(io.Discard, reader, buf)
+				continue
+			}
+			if _, err := io.CopyBuffer(pipes.Stdin, reader, buf); err != nil {
+				stdinDone <- err
+				return
+			}
+		}
+	}()
+
+	stdoutDone := make(chan error, 1)
+	go func() {
+		defer closeStdout()
+		if pipes.Stdout == nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "")
+			stdoutDone <- nil
+			return
+		}
+		bufPtr := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bufPtr)
+		buf := *bufPtr
+
+		for {
+			n, readErr := pipes.Stdout.Read(buf)
+			if n > 0 {
+				if err := conn.Write(streamCtx, websocket.MessageBinary, buf[:n]); err != nil {
+					stdoutDone <- err
+					return
+				}
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					_ = conn.Close(websocket.StatusNormalClosure, "")
+					stdoutDone <- nil
+					return
+				}
+				stdoutDone <- readErr
+				return
+			}
+		}
+	}()
+
+	var waitCtx context.Context
+	var waitCancel context.CancelFunc
+	ensureWaitCtx := func() context.Context {
+		if waitCtx == nil {
+			waitCtx, waitCancel = context.WithTimeout(context.Background(), sshTeardownTimeout)
+		}
+		return waitCtx
+	}
+	defer func() {
+		if waitCancel != nil {
+			waitCancel()
+		}
+	}()
+
+	select {
+	case err := <-stdoutDone:
+		if err != nil {
+			_ = conn.CloseNow()
+		}
+		closeStdin()
+		cancelStream()
+		<-stdinDone
+
+	case <-stdinDone:
+		// pipes.Stdin was already closed cleanly (half-close). Give remote sshd
+		// a bounded window to flush stdout and exit on stdin EOF.
+		tCtx := ensureWaitCtx()
+		select {
+		case <-stdoutDone:
+		case <-tCtx.Done():
+			cancelStream()
+			_ = conn.CloseNow()
+			closeStdout()
+			<-stdoutDone
+		case <-ctx.Done():
+			cancelStream()
+			_ = conn.CloseNow()
+			closeStdout()
+			<-stdoutDone
+		}
+
+	case <-ctx.Done():
+		cancelStream()
+		_ = conn.CloseNow()
+		closeStdin()
+		closeStdout()
+		<-stdinDone
+		<-stdoutDone
+	}
+
+	tCtx := ensureWaitCtx()
+	closeStdin()
+	closeStdout()
+	closeStderr()
+	select {
+	case <-stderrDone:
+	case <-tCtx.Done():
+	}
+	_, _ = pipes.WaitContext(tCtx)
+}
+
+func (s *Server) ensureBoxRunning(ctx context.Context, box *types.Box, detail string) (*types.Box, error) {
+	if s.lifecycle == nil {
+		return nil, errors.New("lifecycle client not configured")
+	}
+	wakeCtx, cancel := context.WithTimeout(ctx, s.wakeTimeout)
+	defer cancel()
+
+	updated, err := s.lifecycle.EnsureRunning(wakeCtx, box)
+	if err != nil {
+		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("wake failed: %v", err))
+		return nil, err
+	}
+	if updated == nil {
+		updated = box
+	}
+	if updated.Status == "" {
+		updated.Status = types.StatusRunning
+	}
+	updated.LastActiveAt = time.Now().UTC()
+	if err := s.store.UpdateBox(ctx, updated); err != nil {
+		return nil, fmt.Errorf("persist woken box: %w", err)
+	}
+	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, detail)
+	return updated, nil
+}
+
+// isAllowedOrigin defends WebSocket endpoints against Cross-Site WebSocket
+// Hijacking (CSWSH) and DNS-rebinding attacks.
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	originHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if originHost == "" {
+		return false
+	}
+
+	if originHost == "localhost" || originHost == "127.0.0.1" || originHost == "::1" {
+		return true
+	}
+	if len(originHost) > len(".localhost") && strings.HasSuffix(originHost, ".localhost") {
+		return true
+	}
+	if s.tailscaleDomain != "" {
+		if originHost == s.tailscaleDomain || (len(originHost) > len(s.tailscaleDomain)+1 && strings.HasSuffix(originHost, "."+s.tailscaleDomain)) {
+			return true
+		}
+		return false
+	}
+
+	// When tailscaleDomain is not explicitly configured, allow same-host *.ts.net
+	// origins (at least 3 non-empty labels, e.g. <host>.<tailnet>.ts.net or
+	// <box>.<tailnet>.ts.net) without permitting arbitrary DNS-rebound domains.
+	reqHost := stripPort(r.Host)
+	if reqHost != "" && originHost == reqHost && isTailscaleNetHost(originHost) {
+		return true
+	}
+	return false
+}
+
+func isTailscaleNetHost(host string) bool {
+	if !strings.HasSuffix(host, ".ts.net") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 3 {
+		return false
+	}
+	for _, lbl := range labels {
+		if lbl == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// --- Reverse Proxy (HTTP + WebSocket) ---
+
+func (s *Server) handleBoxProxy(w http.ResponseWriter, r *http.Request, boxName, strippedPath string) {
+	ctx := r.Context()
+
+	if isWebSocketUpgrade(r) && !s.isAllowedOrigin(r) {
+		writeJSONError(w, http.StatusForbidden, "forbidden origin")
+		return
+	}
+
+	box, err := s.store.GetBox(ctx, boxName)
+	if err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", boxName))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("lookup box %q: %v", boxName, err))
+		return
+	}
+
+	ensureCalled := false
+	if box.Status != types.StatusRunning || strings.TrimSpace(box.TunnelURL) == "" {
+		updated, wakeErr := s.ensureBoxRunning(ctx, box, "woken by proxy request")
+		if wakeErr != nil {
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", boxName, wakeErr))
+			return
+		}
+		box = updated
+		ensureCalled = true
+	}
+
+	if strings.TrimSpace(box.TunnelURL) == "" {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("box %q has no tunnel URL", boxName))
+		return
+	}
+
+	retryDeadline := time.Now().Add(s.retryTimeout)
+
+	if isWebSocketUpgrade(r) {
+		s.proxyWebSocket(w, r, box, strippedPath, retryDeadline, ensureCalled)
+		return
+	}
+
+	s.proxyHTTP(w, r, box, strippedPath, retryDeadline, ensureCalled)
+}
+
+func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, box *types.Box, strippedPath string, retryDeadline time.Time, ensureCalled bool) {
+	ctx := r.Context()
+
+	bodyBytes, streamBody, retryable, err := bufferRequestBody(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("read request body: %v", err))
+		return
+	}
+
+	var lastResp *http.Response
+	var lastErr error
+	backoffAttempt := 0
+
+	for {
+		targetURL, err := buildUpstreamURL(box.TunnelURL, strippedPath, r.URL.RawQuery, false)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("invalid tunnel URL: %v", err))
+			return
+		}
+
+		var bodyReader io.Reader
+		if retryable {
+			if len(bodyBytes) > 0 {
+				bodyReader = bytes.NewReader(bodyBytes)
+			}
+		} else {
+			bodyReader = streamBody
+		}
+
+		outReq, err := http.NewRequestWithContext(ctx, r.Method, targetURL.String(), bodyReader)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("build upstream request: %v", err))
+			return
+		}
+		if retryable {
+			outReq.ContentLength = int64(len(bodyBytes))
+		} else {
+			outReq.ContentLength = r.ContentLength
+		}
+		outReq.Host = targetURL.Host
+		copyProxyHeaders(outReq.Header, r, box.AuthToken, false)
+
+		resp, err := s.httpClient.Do(outReq)
+		if err == nil && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusServiceUnavailable {
+			defer resp.Body.Close()
+			copyResponse(w, resp)
+			return
+		}
+
+		// Failed with transport error or 502/503.
+		if err == nil {
+			lastResp = resp
+			lastErr = nil
+		} else {
+			lastErr = err
+			lastResp = nil
+		}
+
+		if !retryable || ctx.Err() != nil {
+			break
+		}
+		if (ensureCalled || s.lifecycle == nil) && !time.Now().Before(retryDeadline) {
+			break
+		}
+
+		// Close retryable 502/503 response body before retrying.
+		if lastResp != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(lastResp.Body, 4096))
+			_ = lastResp.Body.Close()
+			lastResp = nil
+		}
+
+		if !ensureCalled && s.lifecycle != nil {
+			updated, wakeErr := s.ensureBoxRunning(ctx, box, "woken after upstream retryable error")
+			if wakeErr != nil {
+				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", box.Name, wakeErr))
+				return
+			}
+			box = updated
+			ensureCalled = true
+			retryDeadline = time.Now().Add(s.retryTimeout)
+			continue
+		}
+
+		if !sleepBackoff(ctx, backoffAttempt, retryDeadline) {
+			break
+		}
+		backoffAttempt++
+	}
+
+	if lastResp != nil {
+		defer lastResp.Body.Close()
+		copyResponse(w, lastResp)
+		return
+	}
+	if lastErr != nil {
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("upstream error: %v", lastErr))
+		return
+	}
+	writeJSONError(w, http.StatusBadGateway, "upstream unavailable")
+}
+
+func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, box *types.Box, strippedPath string, retryDeadline time.Time, ensureCalled bool) {
+	if !s.isAllowedOrigin(r) {
+		writeJSONError(w, http.StatusForbidden, "forbidden origin")
+		return
+	}
+
+	ctx := r.Context()
+	requestedSubprotocols := parseWebSocketSubprotocols(r.Header)
+
+	var upstreamConn *websocket.Conn
+	var lastStatus int
+	var lastErr error
+	backoffAttempt := 0
+
+	for {
+		wsURL, err := buildUpstreamURL(box.TunnelURL, strippedPath, r.URL.RawQuery, true)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("invalid tunnel URL: %v", err))
+			return
+		}
+
+		dialHeaders := make(http.Header)
+		copyProxyHeaders(dialHeaders, r, box.AuthToken, true)
+
+		dialCtx, cancel := context.WithDeadline(ctx, retryDeadline)
+		conn, resp, err := websocket.Dial(dialCtx, wsURL.String(), &websocket.DialOptions{
+			HTTPClient:   s.httpClient,
+			HTTPHeader:   dialHeaders,
+			Subprotocols: requestedSubprotocols,
+		})
+
+		if err == nil {
+			cancel()
+			upstreamConn = conn
+			break
+		}
+
+		lastErr = err
+		lastStatus = 0
+		if resp != nil {
+			lastStatus = resp.StatusCode
+			if resp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}
+		cancel()
+
+		retryableStatus := resp == nil || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable
+		if !retryableStatus || ctx.Err() != nil {
+			break
+		}
+		if (ensureCalled || s.lifecycle == nil) && !time.Now().Before(retryDeadline) {
+			break
+		}
+
+		if !ensureCalled && s.lifecycle != nil {
+			updated, wakeErr := s.ensureBoxRunning(ctx, box, "woken by websocket retry")
+			if wakeErr != nil {
+				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", box.Name, wakeErr))
+				return
+			}
+			box = updated
+			ensureCalled = true
+			retryDeadline = time.Now().Add(s.retryTimeout)
+			continue
+		}
+
+		if !sleepBackoff(ctx, backoffAttempt, retryDeadline) {
+			break
+		}
+		backoffAttempt++
+	}
+
+	if upstreamConn == nil {
+		status := http.StatusBadGateway
+		if lastStatus >= 400 && lastStatus < 600 {
+			status = lastStatus
+		}
+		writeJSONError(w, status, fmt.Sprintf("upstream websocket dial failed: %v", lastErr))
+		return
+	}
+	defer upstreamConn.CloseNow()
+
+	acceptOpts := &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	}
+	if sp := upstreamConn.Subprotocol(); sp != "" {
+		acceptOpts.Subprotocols = []string{sp}
+	}
+
+	clientConn, err := websocket.Accept(w, r, acceptOpts)
+	if err != nil {
+		return
+	}
+	defer clientConn.CloseNow()
+
+	clientConn.SetReadLimit(-1)
+	upstreamConn.SetReadLimit(-1)
+
+	pumpCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type pumpResult struct {
+		dst *websocket.Conn
+		err error
+	}
+	errCh := make(chan pumpResult, 2)
+
+	go func() {
+		errCh <- pumpResult{
+			dst: upstreamConn,
+			err: pumpWebSocket(pumpCtx, upstreamConn, clientConn),
+		}
+	}()
+	go func() {
+		errCh <- pumpResult{
+			dst: clientConn,
+			err: pumpWebSocket(pumpCtx, clientConn, upstreamConn),
+		}
+	}()
+
+	first := <-errCh
+	forwardWebSocketClose(first.dst, first.err)
+	cancel()
+	<-errCh
+}
+
+func pumpWebSocket(ctx context.Context, dst, src *websocket.Conn) error {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	for {
+		msgType, reader, err := src.Reader(ctx)
+		if err != nil {
+			return err
+		}
+		writer, err := dst.Writer(ctx, msgType)
+		if err != nil {
+			return err
+		}
+		if _, err := io.CopyBuffer(writer, reader, buf); err != nil {
+			_ = writer.Close()
+			return err
+		}
+		if err := writer.Close(); err != nil {
+			return err
+		}
+	}
+}
+
+func forwardWebSocketClose(dst *websocket.Conn, err error) {
+	if err == nil {
+		_ = dst.Close(websocket.StatusNormalClosure, "")
+		return
+	}
+	var ce websocket.CloseError
+	if errors.As(err, &ce) {
+		if isSendableCloseCode(ce.Code) {
+			_ = dst.Close(ce.Code, ce.Reason)
+			return
+		}
+		_ = dst.Close(websocket.StatusNormalClosure, "")
+		return
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		_ = dst.Close(websocket.StatusGoingAway, "")
+		return
+	}
+	_ = dst.Close(websocket.StatusBadGateway, "peer connection closed")
+}
+
+func isSendableCloseCode(code websocket.StatusCode) bool {
+	if code >= 3000 && code <= 4999 {
+		return true
+	}
+	switch code {
+	case websocket.StatusNormalClosure,
+		websocket.StatusGoingAway,
+		websocket.StatusProtocolError,
+		websocket.StatusUnsupportedData,
+		websocket.StatusInvalidFramePayloadData,
+		websocket.StatusPolicyViolation,
+		websocket.StatusMessageTooBig,
+		websocket.StatusMandatoryExtension,
+		websocket.StatusInternalError,
+		websocket.StatusServiceRestart,
+		websocket.StatusTryAgainLater,
+		websocket.StatusBadGateway:
+		return true
+	default:
+		return false
+	}
+}
+
+// --- Helpers ---
+
+func bufferRequestBody(r *http.Request) (buffered []byte, stream io.Reader, retryable bool, err error) {
+	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		return nil, nil, true, nil
+	}
+	if r.ContentLength > maxBufferedBodyBytes {
+		return nil, r.Body, false, nil
+	}
+	limited := io.LimitReader(r.Body, maxBufferedBodyBytes+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if len(data) > maxBufferedBodyBytes {
+		return nil, io.MultiReader(bytes.NewReader(data), r.Body), false, nil
+	}
+	_ = r.Body.Close()
+	return data, nil, true, nil
+}
+
+func buildUpstreamURL(tunnelURL, strippedPath, rawQuery string, forWebSocket bool) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(tunnelURL))
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("tunnel URL %q missing scheme or host", tunnelURL)
+	}
+	if forWebSocket {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			u.Scheme = "wss"
+		case "http":
+			u.Scheme = "ws"
+		}
+	}
+	u.Path = joinURLPath(u.Path, strippedPath)
+	u.RawPath = ""
+	u.RawQuery = rawQuery
+	return u, nil
+}
+
+func joinURLPath(basePath, reqPath string) string {
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if basePath == "" || basePath == "/" {
+		return reqPath
+	}
+	basePath = strings.TrimRight(basePath, "/")
+	if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	return basePath + reqPath
+}
+
+func parseConnectionHeaderTokens(h http.Header) map[string]struct{} {
+	connVals := h.Values("Connection")
+	if len(connVals) == 0 {
+		return nil
+	}
+	var extra map[string]struct{}
+	for _, connVal := range connVals {
+		for _, tok := range strings.Split(connVal, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				ck := http.CanonicalHeaderKey(tok)
+				if _, already := staticHopByHopHeaders[ck]; already {
+					continue
+				}
+				if extra == nil {
+					extra = make(map[string]struct{}, 4)
+				}
+				extra[ck] = struct{}{}
+			}
+		}
+	}
+	return extra
+}
+
+func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken string, forWebSocket bool) {
+	extraSkip := parseConnectionHeaderTokens(r.Header)
+
+	for k, vals := range r.Header {
+		ck := http.CanonicalHeaderKey(k)
+		if _, excluded := staticHopByHopHeaders[ck]; excluded {
+			continue
+		}
+		if ck == "Authorization" || ck == "X-Modalbox-Auth" {
+			continue
+		}
+		if forWebSocket {
+			if _, excluded := staticWSRequestSkipHeaders[ck]; excluded {
+				continue
+			}
+		}
+		if extraSkip != nil {
+			if _, excluded := extraSkip[ck]; excluded {
+				continue
+			}
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+
+	// Inject Modalbox upstream bearer auth token (client auth headers were already stripped).
+	if boxAuthToken != "" {
+		dst.Set("Authorization", "Bearer "+boxAuthToken)
+	}
+
+	// Preserve or populate X-Forwarded-* headers.
+	if dst.Get("X-Forwarded-Host") == "" && r.Host != "" {
+		dst.Set("X-Forwarded-Host", r.Host)
+	}
+	if dst.Get("X-Forwarded-Proto") == "" {
+		if r.TLS != nil {
+			dst.Set("X-Forwarded-Proto", "https")
+		} else {
+			dst.Set("X-Forwarded-Proto", "http")
+		}
+	}
+	if clientIP, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && clientIP != "" {
+		if prior := dst.Get("X-Forwarded-For"); prior != "" {
+			dst.Set("X-Forwarded-For", prior+", "+clientIP)
+		} else {
+			dst.Set("X-Forwarded-For", clientIP)
+		}
+	}
+}
+
+func copyResponse(w http.ResponseWriter, resp *http.Response) {
+	extraSkip := parseConnectionHeaderTokens(resp.Header)
+
+	dst := w.Header()
+	for k, vals := range resp.Header {
+		ck := http.CanonicalHeaderKey(k)
+		if _, excluded := staticHopByHopHeaders[ck]; excluded {
+			continue
+		}
+		if extraSkip != nil {
+			if _, excluded := extraSkip[ck]; excluded {
+				continue
+			}
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+
+	w.WriteHeader(resp.StatusCode)
+	if flusher, ok := w.(http.Flusher); ok && isStreamingResponse(resp) {
+		copyWithFlush(w, flusher, resp.Body)
+		return
+	}
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
+}
+
+func isStreamingResponse(resp *http.Response) bool {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	return strings.Contains(ct, "text/event-stream") || resp.ContentLength < 0
+}
+
+func copyWithFlush(w io.Writer, flusher http.Flusher, src io.Reader) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func sleepBackoff(ctx context.Context, attempt int, deadline time.Time) bool {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	delay := retryBackoffs[len(retryBackoffs)-1]
+	if attempt < len(retryBackoffs) {
+		delay = retryBackoffs[attempt]
+	}
+	if delay > remaining {
+		delay = remaining
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	if !headerContainsToken(r.Header, "Connection", "upgrade") {
+		return false
+	}
+	return headerContainsToken(r.Header, "Upgrade", "websocket")
+}
+
+func headerContainsToken(h http.Header, key, token string) bool {
+	for _, val := range h.Values(key) {
+		for _, part := range strings.Split(val, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseWebSocketSubprotocols(h http.Header) []string {
+	var out []string
+	for _, val := range h.Values("Sec-WebSocket-Protocol") {
+		for _, part := range strings.Split(val, ",") {
+			if sp := strings.TrimSpace(part); sp != "" {
+				out = append(out, sp)
+			}
+		}
+	}
+	return out
+}
+
+func normalizeDomain(d string) string {
+	d = strings.TrimSpace(strings.ToLower(d))
+	d = strings.TrimPrefix(d, "https://")
+	d = strings.TrimPrefix(d, "http://")
+	d = strings.TrimRight(d, "/")
+	d = strings.Trim(d, ".")
+	return d
+}
+
+func stripPort(raw string) string {
+	return normalizeHost(raw)
+}
+
+func normalizeHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else {
+		h = strings.TrimPrefix(h, "[")
+		h = strings.TrimSuffix(h, "]")
+	}
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, types.APIError{Error: msg})
+}

@@ -1,0 +1,8 @@
+# Build artifacts
+bin/
+
+# Local SQLite / macOS metadata
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
