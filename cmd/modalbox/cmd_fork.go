@@ -3,13 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -17,6 +15,7 @@ import (
 
 	"github.com/Sethu-madhav/modalbox/image"
 	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -29,25 +28,14 @@ const (
 
 	// forkAfterTimeout bounds the --after phase. It runs on a context detached
 	// from Ctrl-C so an interrupted fork still parks or removes its clones.
-	forkAfterTimeout = 5 * time.Minute
+	forkAfterTimeout = fanout.DefaultAfterTimeout
 )
 
 // --after actions.
 const (
-	forkAfterPause = "pause"
-	forkAfterKeep  = "keep"
-	forkAfterRm    = "rm"
-)
-
-// Final per-clone states reported in the summary.
-const (
-	forkStateRunning     = "running"
-	forkStatePaused      = "paused"
-	forkStateRemoved     = "removed"
-	forkStateCreateFail  = "create failed"
-	forkStateNotCreated  = "not created"
-	forkStatePauseFailed = "pause failed"
-	forkStateRmFailed    = "rm failed"
+	forkAfterPause = fanout.AfterPause
+	forkAfterKeep  = fanout.AfterKeep
+	forkAfterRm    = fanout.AfterRm
 )
 
 func newForkCmd() *cobra.Command {
@@ -229,30 +217,47 @@ func (d *forkDeps) fillDefaults() {
 }
 
 // forkClone tracks one clone through create, command, collect, and --after.
+// Create and --after state lives in the embedded fanout.Member.
 type forkClone struct {
-	Index        int    `json:"index"`
-	Name         string `json:"name"`
-	SandboxID    string `json:"sandbox_id,omitempty"`
-	Status       string `json:"status"`
-	CreateError  string `json:"create_error,omitempty"`
-	Workdir      string `json:"workdir,omitempty"`
-	BaseCommit   string `json:"base_commit,omitempty"`
-	ExitCode     *int   `json:"exit_code,omitempty"`
-	CommandError string `json:"command_error,omitempty"`
-	DurationMS   int64  `json:"duration_ms,omitempty"`
-	Patch        string `json:"patch,omitempty"`
-	PatchStat    string `json:"patch_stat,omitempty"`
-	CollectNote  string `json:"collect_note,omitempty"`
-	CollectError string `json:"collect_error,omitempty"`
-	AfterError   string `json:"after_error,omitempty"`
+	*fanout.Member
 
-	opts             types.CreateOpts
-	box              *types.Box
-	ran              bool
-	interruptedEarly bool
+	Workdir      string
+	BaseCommit   string
+	ExitCode     *int
+	CommandError string
+	DurationMS   int64
+	Patch        string
+	PatchStat    string
+	CollectNote  string
+	CollectError string
+
+	ran bool
 }
 
-func (c *forkClone) created() bool { return c.box != nil }
+// MarshalJSON keeps the clone's JSON fields in the order fork has always
+// printed them.
+func (c *forkClone) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Index        int    `json:"index"`
+		Name         string `json:"name"`
+		SandboxID    string `json:"sandbox_id,omitempty"`
+		Status       string `json:"status"`
+		CreateError  string `json:"create_error,omitempty"`
+		Workdir      string `json:"workdir,omitempty"`
+		BaseCommit   string `json:"base_commit,omitempty"`
+		ExitCode     *int   `json:"exit_code,omitempty"`
+		CommandError string `json:"command_error,omitempty"`
+		DurationMS   int64  `json:"duration_ms,omitempty"`
+		Patch        string `json:"patch,omitempty"`
+		PatchStat    string `json:"patch_stat,omitempty"`
+		CollectNote  string `json:"collect_note,omitempty"`
+		CollectError string `json:"collect_error,omitempty"`
+		AfterError   string `json:"after_error,omitempty"`
+	}{
+		c.Index, c.Name, c.SandboxID, c.Status, c.CreateError, c.Workdir, c.BaseCommit, c.ExitCode,
+		c.CommandError, c.DurationMS, c.Patch, c.PatchStat, c.CollectNote, c.CollectError, c.AfterError,
+	})
+}
 
 // forkResult is the summary rendered as a table or JSON.
 type forkResult struct {
@@ -300,6 +305,7 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 	}
 
 	clones := make([]*forkClone, 0, len(slots))
+	members := make([]*fanout.Member, 0, len(slots))
 	var hourly float64
 	for _, slot := range slots {
 		resolved, _, err := core.ResolveCreateOpts(forkCreateOpts(src, deps.BaseOpts, slot.name))
@@ -307,14 +313,12 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 			return fmt.Errorf("clone %q: %w", slot.name, err)
 		}
 		hourly += types.EstimateHourlyRate(&types.Box{Status: types.StatusRunning, Profile: resolved.Profile, GPU: resolved.GPU})
-		clones = append(clones, &forkClone{Index: slot.index, Name: slot.name, Status: forkStateNotCreated, opts: resolved})
+		m := fanout.NewMember(slot.index, slot.name, resolved)
+		members = append(members, m)
+		clones = append(clones, &forkClone{Member: m})
 	}
 
-	console := &forkConsole{out: deps.Out, errOut: deps.ErrOut}
-	console.live = console.out
-	if opts.JSON {
-		console.live = console.errOut
-	}
+	console := fanout.NewConsole(deps.Out, deps.ErrOut, opts.JSON)
 
 	names := make([]string, len(clones))
 	for i, c := range clones {
@@ -324,12 +328,15 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 	if len(opts.Command) > 0 {
 		mode = "command: " + strings.Join(opts.Command, " ")
 	}
-	console.progressf("Plan: fork %q into %d clone(s) [%s] profile=%s parallel=%d after=%s (%s); est. ~$%.2f/hr combined while running",
-		src.Name, len(clones), strings.Join(names, ", "), clones[0].opts.Profile, opts.Parallel, opts.After, mode, hourly)
+	console.Progressf("Plan: fork %q into %d clone(s) [%s] profile=%s parallel=%d after=%s (%s); est. ~$%.2f/hr combined while running",
+		src.Name, len(clones), strings.Join(names, ", "), clones[0].Opts.Profile, opts.Parallel, opts.After, mode, hourly)
 
 	imageID, err := forkSourceImage(ctx, st, lc, src, len(clones), console)
 	if err != nil {
 		return err
+	}
+	for _, m := range members {
+		m.Opts.Image = imageID
 	}
 
 	res := &forkResult{
@@ -342,21 +349,45 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 		Clones:          clones,
 	}
 
-	createForkClones(ctx, deps, src, imageID, clones, opts.Parallel, console)
+	fleet := &fanout.Fleet{
+		Deps: fanout.Deps{
+			Store:     st,
+			Lifecycle: lc,
+			Persist: func(ctx context.Context, box *types.Box, detail string, errOut io.Writer) error {
+				return persistCreatedBox(ctx, st, lc, box, detail, errOut)
+			},
+			Pause:        deps.Pause,
+			Remove:       deps.Remove,
+			AfterTimeout: deps.AfterTimeout,
+		},
+		Console:      console,
+		Members:      members,
+		Parallel:     opts.Parallel,
+		Noun:         "Clones",
+		CreatingNote: "from snapshot " + imageID,
+		CreateDetail: func(_ *fanout.Member, box *types.Box) string {
+			detail := fmt.Sprintf("forked from %s (snapshot %s) profile=%s runtime=%s sandbox=%s", src.Name, imageID, box.Profile, box.Runtime, box.SandboxID)
+			if box.GPU != "" {
+				detail += " gpu=" + box.GPU
+			}
+			return detail
+		},
+	}
+	fleet.Create(ctx, nil)
 
 	if len(opts.Command) > 0 && ctx.Err() == nil {
 		runForkCommands(ctx, deps, src, clones, opts, console)
 	}
 	res.Interrupted = ctx.Err() != nil
 	if res.Interrupted {
-		console.progressf("Interrupted: stopping and applying --after=%s to created clones...", opts.After)
+		console.Progressf("Interrupted: stopping and applying --after=%s to created clones...", opts.After)
 	}
 
-	applyForkAfter(ctx, deps, clones, opts.After, opts.Parallel, console)
+	fleet.ApplyAfter(ctx, opts.After)
 
 	problems := forkProblems(res)
 	res.OK = len(problems) == 0
-	reportForkLeftovers(res, console)
+	fleet.ReportLeftovers(res.Interrupted, opts.After)
 
 	if opts.JSON {
 		enc := json.NewEncoder(deps.Out)
@@ -436,12 +467,12 @@ func forkCreateOpts(src *types.Box, base types.CreateOpts, name string) types.Cr
 // forkSourceImage takes the single snapshot every clone starts from, using
 // the same rules as `up --from <box>`: a paused/stopped box with a stored
 // snapshot image is reused without waking it, otherwise a live snapshot is taken.
-func forkSourceImage(ctx context.Context, st types.Store, lc types.LifecycleClient, src *types.Box, clones int, console *forkConsole) (string, error) {
+func forkSourceImage(ctx context.Context, st types.Store, lc types.LifecycleClient, src *types.Box, clones int, console *fanout.Console) (string, error) {
 	if imageID := storedSnapshotImage(src); imageID != "" {
-		console.progressf("Using stored snapshot %s of %s box %q (not waking it).", imageID, src.Status, src.Name)
+		console.Progressf("Using stored snapshot %s of %s box %q (not waking it).", imageID, src.Status, src.Name)
 		return imageID, nil
 	}
-	console.progressf("Snapshotting source box %q...", src.Name)
+	console.Progressf("Snapshotting source box %q...", src.Name)
 	imageID, err := snapshotSourceBox(ctx, lc, src)
 	if err != nil {
 		_ = st.LogEvent(ctx, src.Name, types.EventError, fmt.Sprintf("fork snapshot failed: %v", err))
@@ -449,120 +480,6 @@ func forkSourceImage(ctx context.Context, st types.Store, lc types.LifecycleClie
 	}
 	_ = st.LogEvent(ctx, src.Name, types.EventSnapshot, fmt.Sprintf("image=%s fork clones=%d", imageID, clones))
 	return imageID, nil
-}
-
-// createForkClones creates every clone from imageID with at most parallel
-// creates in flight, persisting each success. Failures are recorded per clone.
-func createForkClones(ctx context.Context, deps forkDeps, src *types.Box, imageID string, clones []*forkClone, parallel int, console *forkConsole) {
-	sem := make(chan struct{}, parallel)
-	var wg sync.WaitGroup
-	for _, c := range clones {
-		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				c.CreateError = "not started: interrupted"
-				return
-			}
-			defer func() { <-sem }()
-			if ctx.Err() != nil {
-				c.CreateError = "not started: interrupted"
-				return
-			}
-			createForkClone(ctx, deps, src, imageID, c, console)
-		})
-	}
-	wg.Wait()
-}
-
-func createForkClone(ctx context.Context, deps forkDeps, src *types.Box, imageID string, c *forkClone, console *forkConsole) {
-	opts := c.opts
-	opts.Image = imageID
-	console.progressf("[%s] creating from snapshot %s...", c.Name, imageID)
-
-	box, err := deps.Lifecycle.Create(ctx, opts)
-	if err == nil && box == nil {
-		err = errors.New("create returned no box")
-	}
-	if err != nil {
-		c.Status = forkStateCreateFail
-		c.CreateError = err.Error()
-		c.interruptedEarly = ctx.Err() != nil
-		console.progressf("[%s] create failed: %v", c.Name, err)
-		return
-	}
-	if box.RepoURL == "" {
-		box.RepoURL = opts.RepoURL
-	}
-
-	detail := fmt.Sprintf("forked from %s (snapshot %s) profile=%s runtime=%s sandbox=%s", src.Name, imageID, box.Profile, box.Runtime, box.SandboxID)
-	if box.GPU != "" {
-		detail += " gpu=" + box.GPU
-	}
-	// Persist even if the user interrupts right now, so the clone is tracked
-	// and --after can still park it.
-	if err := persistCreatedBox(context.WithoutCancel(ctx), deps.Store, deps.Lifecycle, box, detail, console.errWriter()); err != nil {
-		c.Status = forkStateCreateFail
-		c.SandboxID = box.SandboxID
-		c.CreateError = err.Error()
-		console.progressf("[%s] %v (sandbox %s terminated)", c.Name, err, box.SandboxID)
-		return
-	}
-	c.box = box
-	c.SandboxID = box.SandboxID
-	c.Status = forkStateRunning
-	console.progressf("[%s] created (sandbox %s)", c.Name, box.SandboxID)
-}
-
-// applyForkAfter pauses, keeps, or removes every created clone. It uses a
-// context detached from ctx (bounded by deps.AfterTimeout) so Ctrl-C during
-// the run still parks the clones instead of leaving them billing.
-func applyForkAfter(ctx context.Context, deps forkDeps, clones []*forkClone, after string, parallel int, console *forkConsole) {
-	if after == forkAfterKeep {
-		return
-	}
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deps.AfterTimeout)
-	defer cancel()
-
-	sem := make(chan struct{}, parallel)
-	var wg sync.WaitGroup
-	for _, c := range clones {
-		if !c.created() {
-			continue
-		}
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			switch after {
-			case forkAfterPause:
-				updated, err := deps.Pause(actx, c.box)
-				if err != nil {
-					c.Status = forkStatePauseFailed
-					c.AfterError = err.Error()
-					console.progressf("[%s] pause failed: %v", c.Name, err)
-					return
-				}
-				if updated != nil {
-					c.box = updated
-					if updated.SandboxID != "" {
-						c.SandboxID = updated.SandboxID
-					}
-				}
-				c.Status = forkStatePaused
-				console.progressf("[%s] paused ($0/hr)", c.Name)
-			case forkAfterRm:
-				if err := deps.Remove(actx, c.box, console.errWriter()); err != nil {
-					c.Status = forkStateRmFailed
-					c.AfterError = err.Error()
-					console.progressf("[%s] rm failed: %v", c.Name, err)
-					return
-				}
-				c.Status = forkStateRemoved
-				console.progressf("[%s] removed", c.Name)
-			}
-		})
-	}
-	wg.Wait()
 }
 
 // forkProblems lists everything that makes the fork exit non-zero.
@@ -589,35 +506,6 @@ func forkProblems(res *forkResult) []string {
 		}
 	}
 	return problems
-}
-
-// reportForkLeftovers warns about clones that may still be billing after an
-// interrupt or a failed --after action, with the command that removes them.
-func reportForkLeftovers(res *forkResult, console *forkConsole) {
-	var running, orphaned []string
-	for _, c := range res.Clones {
-		switch c.Status {
-		case forkStatePauseFailed, forkStateRmFailed:
-			running = append(running, c.Name)
-		case forkStateRunning:
-			if res.Interrupted {
-				running = append(running, c.Name)
-			}
-		}
-		if res.Interrupted && c.interruptedEarly {
-			orphaned = append(orphaned, c.Name)
-		}
-	}
-	if len(running) > 0 {
-		console.progressf("Clones that may still be running (and billing): %s", strings.Join(running, ", "))
-		console.progressf("Remove them with:")
-		for _, name := range running {
-			console.progressf("  modalbox rm --force %s", name)
-		}
-	}
-	if len(orphaned) > 0 {
-		console.progressf("Creates interrupted mid-flight for %s; if a sandbox was created remotely it has no local record, so check the Modal dashboard.", strings.Join(orphaned, ", "))
-	}
 }
 
 func renderForkSummary(w io.Writer, res *forkResult) {
@@ -667,14 +555,7 @@ func forkDurationColumn(c *forkClone) string {
 	if !c.ran {
 		return "-"
 	}
-	d := time.Duration(c.DurationMS) * time.Millisecond
-	if d < time.Second {
-		return d.String()
-	}
-	if d < time.Minute {
-		return d.Round(100 * time.Millisecond).String()
-	}
-	return d.Round(time.Second).String()
+	return fanout.FormatDuration(time.Duration(c.DurationMS) * time.Millisecond)
 }
 
 func forkPatchColumn(c *forkClone) string {

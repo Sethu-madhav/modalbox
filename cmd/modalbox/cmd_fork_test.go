@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -765,51 +763,6 @@ func TestRunForkWorkdirFallsBackToWorkspace(t *testing.T) {
 	}
 }
 
-func TestPrefixLineWriterNeverInterleaves(t *testing.T) {
-	var mu sync.Mutex
-	var out bytes.Buffer
-	const writers, lines = 8, 200
-	var wg sync.WaitGroup
-	for w := 0; w < writers; w++ {
-		pw := newPrefixLineWriter(&mu, &out, fmt.Sprintf("[w%d] ", w))
-		wg.Go(func() {
-			rng := rand.New(rand.NewSource(int64(w)))
-			var all bytes.Buffer
-			for i := 0; i < lines; i++ {
-				fmt.Fprintf(&all, "line-%d-%s\n", i, strings.Repeat("x", rng.Intn(80)))
-			}
-			all.WriteString("tail")
-			data := all.Bytes()
-			for len(data) > 0 {
-				n := 1 + rng.Intn(17)
-				if n > len(data) {
-					n = len(data)
-				}
-				_, _ = pw.Write(data[:n])
-				data = data[n:]
-			}
-			_ = pw.Close()
-			_, _ = pw.Write([]byte("dropped after close\n"))
-		})
-	}
-	wg.Wait()
-
-	lineRe := regexp.MustCompile(`^\[w(\d)\] (line-\d+-x*|tail)$`)
-	counts := map[string]int{}
-	for _, l := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
-		m := lineRe.FindStringSubmatch(l)
-		if m == nil {
-			t.Fatalf("interleaved or malformed line %q", l)
-		}
-		counts[m[1]]++
-	}
-	for w := 0; w < writers; w++ {
-		if got := counts[fmt.Sprint(w)]; got != lines+1 {
-			t.Errorf("writer %d emitted %d lines, want %d", w, got, lines+1)
-		}
-	}
-}
-
 func TestRunForkExitCodeAggregation(t *testing.T) {
 	requireGit(t)
 	h := newForkHarness(t, forkSourceBox("dev1"))
@@ -1177,4 +1130,29 @@ func sortedCopy(in []string) []string {
 	return out
 }
 
-var _ io.Writer = (*prefixLineWriter)(nil)
+// The fanout refactor moved clone state into an embedded struct; the JSON a
+// script reads must keep the same keys in the same order.
+func TestRunForkJSONKeyOrderUnchanged(t *testing.T) {
+	requireGit(t)
+	h := newForkHarness(t, forkSourceBox("dev1"))
+	if err := runFork(context.Background(), h.deps(), forkOptions{
+		Source: "dev1", Count: 1, Parallel: 1, JSON: true, After: "keep", Command: []string{"true"},
+	}); err != nil {
+		t.Fatalf("runFork: %v", err)
+	}
+	out := h.out.String()
+	clones := out[strings.Index(out, `"clones"`):]
+	last := -1
+	for _, key := range []string{`"index"`, `"name"`, `"sandbox_id"`, `"status"`, `"workdir"`, `"exit_code"`, `"duration_ms"`} {
+		i := strings.Index(clones, key)
+		if i < 0 || i < last {
+			t.Fatalf("key %s missing or out of order in:\n%s", key, clones)
+		}
+		last = i
+	}
+	for _, unwanted := range []string{`"Member"`, `"Opts"`, `"Box"`} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("internal field %s leaked into JSON:\n%s", unwanted, out)
+		}
+	}
+}
