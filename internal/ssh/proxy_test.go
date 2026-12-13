@@ -24,6 +24,7 @@ import (
 type fakeStore struct {
 	mu                 sync.Mutex
 	boxes              map[string]*types.Box
+	snapshots          map[string]*types.Snapshot
 	events             []types.Event
 	getBoxCalls        int
 	updateBoxCalls     int
@@ -35,7 +36,8 @@ type fakeStore struct {
 
 func newFakeStore(boxes ...*types.Box) *fakeStore {
 	s := &fakeStore{
-		boxes: make(map[string]*types.Box),
+		boxes:     make(map[string]*types.Box),
+		snapshots: make(map[string]*types.Snapshot),
 	}
 	for _, b := range boxes {
 		cp := *b
@@ -114,6 +116,64 @@ func (s *fakeStore) DeleteBox(ctx context.Context, name string) error {
 	return nil
 }
 
+func (s *fakeStore) CreateSnapshot(ctx context.Context, snap *types.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkAllowed("CreateSnapshot")
+	if s.snapshots == nil {
+		s.snapshots = make(map[string]*types.Snapshot)
+	}
+	if _, exists := s.snapshots[snap.ID]; exists {
+		return types.ErrSnapshotExists
+	}
+	cp := *snap
+	s.snapshots[snap.ID] = &cp
+	return nil
+}
+
+func (s *fakeStore) GetSnapshot(ctx context.Context, idOrImageID string) (*types.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkAllowed("GetSnapshot")
+	if snap, ok := s.snapshots[idOrImageID]; ok {
+		cp := *snap
+		return &cp, nil
+	}
+	for _, snap := range s.snapshots {
+		if snap.ImageID == idOrImageID {
+			cp := *snap
+			return &cp, nil
+		}
+	}
+	return nil, types.ErrSnapshotNotFound
+}
+
+func (s *fakeStore) ListSnapshots(ctx context.Context, boxName string) ([]*types.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkAllowed("ListSnapshots")
+	var res []*types.Snapshot
+	for _, snap := range s.snapshots {
+		if boxName != "" && snap.BoxName != boxName {
+			continue
+		}
+		cp := *snap
+		res = append(res, &cp)
+	}
+	return res, nil
+}
+
+func (s *fakeStore) DeleteSnapshot(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkAllowed("DeleteSnapshot")
+	if _, ok := s.snapshots[id]; !ok {
+		return types.ErrSnapshotNotFound
+	}
+	delete(s.snapshots, id)
+	return nil
+}
+
 func (s *fakeStore) LogEvent(ctx context.Context, boxName string, event types.EventType, detail string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -165,6 +225,10 @@ func (l *fakeLifecycle) EnsureRunning(ctx context.Context, box *types.Box) (*typ
 
 func (l *fakeLifecycle) Pause(ctx context.Context, box *types.Box) (*types.Box, error) {
 	return nil, errors.New("not implemented")
+}
+
+func (l *fakeLifecycle) Snapshot(ctx context.Context, box *types.Box) (string, error) {
+	return "", errors.New("not implemented")
 }
 
 func (l *fakeLifecycle) Terminate(ctx context.Context, box *types.Box) error {

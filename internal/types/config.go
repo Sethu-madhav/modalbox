@@ -21,6 +21,7 @@ type Config struct {
 	DefaultImage    string `toml:"default_image,omitempty" json:"default_image,omitempty"`
 	ModalProfile    string `toml:"modal_profile,omitempty" json:"modal_profile,omitempty"`
 	ModalEnv        string `toml:"modal_env,omitempty" json:"modal_env,omitempty"`
+	ForwardAgent    bool   `toml:"forward_agent,omitempty" json:"forward_agent,omitempty"`
 }
 
 // StateDir returns the modalbox local state directory.

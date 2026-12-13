@@ -434,6 +434,24 @@ func toolDefinitions() []toolDefinition {
 						"items":       map[string]any{"type": "string"},
 						"description": "Named Modal secrets to attach to the sandbox.",
 					},
+					"volumes": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional Modal Volumes to mount as \"<name>:</abs/mount/path>\" specs.",
+					},
+					"ports": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+						"description": "Optional extra encrypted preview ports to expose (1-65535, e.g. [3000, 8000]).",
+					},
+					"from": map[string]any{
+						"type":        "string",
+						"description": "Optional base image source to clone from: an existing box name, a saved snapshot ID, or a Modal image ID (im-...).",
+					},
+					"repo": map[string]any{
+						"type":        "string",
+						"description": "Optional git repository URL to clone into /home/dev/workspace.",
+					},
 				},
 				"required": []string{"name"},
 			},
@@ -518,6 +536,50 @@ func toolDefinitions() []toolDefinition {
 				"required": []string{"name"},
 			},
 		},
+		{
+			Name:        "modalbox_snapshot",
+			Description: "Take a reusable filesystem snapshot of a modalbox devbox so it can be cloned into new boxes.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Name of the box to snapshot.",
+					},
+					"label": map[string]any{
+						"type":        "string",
+						"description": "Optional snapshot ID label (defaults to the Modal image ID im-...).",
+					},
+					"note": map[string]any{
+						"type":        "string",
+						"description": "Optional description for the snapshot.",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "modalbox_rm",
+			Description: "Permanently terminate and remove a modalbox devbox. Requires explicit confirm: true.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Name of the box to terminate and remove.",
+					},
+					"confirm": map[string]any{
+						"type":        "boolean",
+						"description": "Must be set to true to confirm destructive removal.",
+					},
+					"force": map[string]any{
+						"type":        "boolean",
+						"description": "If true, remove the local box record even if remote termination fails.",
+					},
+				},
+				"required": []string{"name", "confirm"},
+			},
+		},
 	}
 }
 
@@ -537,36 +599,63 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		return s.toolExec(ctx, rawArgs)
 	case "modalbox_status":
 		return s.toolStatus(ctx, rawArgs)
+	case "modalbox_snapshot":
+		return s.toolSnapshot(ctx, rawArgs)
+	case "modalbox_rm":
+		return s.toolRm(ctx, rawArgs)
 	default:
 		return toolErrorResult(fmt.Sprintf("unknown tool %q", name))
 	}
 }
 
 type boxSummary struct {
-	Name         string            `json:"name"`
-	SandboxID    string            `json:"sandbox_id,omitempty"`
-	Profile      types.ProfileName `json:"profile"`
-	Runtime      types.Runtime     `json:"runtime,omitempty"`
-	GPU          string            `json:"gpu"`
-	Status       types.BoxStatus   `json:"status"`
-	SSHHost      string            `json:"ssh_host"`
-	ProxyURL     string            `json:"proxy_url"`
-	Services     []string          `json:"services,omitempty"`
-	LastActiveAt time.Time         `json:"last_active_at"`
+	Name               string              `json:"name"`
+	SandboxID          string              `json:"sandbox_id,omitempty"`
+	Profile            types.ProfileName   `json:"profile"`
+	Runtime            types.Runtime       `json:"runtime,omitempty"`
+	GPU                string              `json:"gpu"`
+	Status             types.BoxStatus     `json:"status"`
+	SSHHost            string              `json:"ssh_host"`
+	ProxyURL           string              `json:"proxy_url"`
+	ExtraPorts         []int               `json:"extra_ports,omitempty"`
+	PreviewURLs        map[int]string      `json:"preview_urls,omitempty"`
+	Services           []string            `json:"services,omitempty"`
+	Volumes            []types.VolumeMount `json:"volumes,omitempty"`
+	RepoURL            string              `json:"repo_url,omitempty"`
+	EstimatedHourlyUSD float64             `json:"estimated_hourly_usd"`
+	LastActiveAt       time.Time           `json:"last_active_at"`
 }
 
 func (s *Server) summarizeBox(b *types.Box) boxSummary {
+	var previewURLs map[int]string
+	if len(b.ExtraPorts) > 0 {
+		previewURLs = make(map[int]string, len(b.ExtraPorts))
+		for _, p := range b.ExtraPorts {
+			if p > 0 {
+				previewURLs[p] = proxy.BoxPortProxyURL(b.Name, p, s.cfg)
+			}
+		}
+		if len(previewURLs) == 0 {
+			previewURLs = nil
+		}
+	}
+
 	return boxSummary{
-		Name:         b.Name,
-		SandboxID:    b.SandboxID,
-		Profile:      b.Profile,
-		Runtime:      b.Runtime,
-		GPU:          b.GPU,
-		Status:       b.Status,
-		SSHHost:      b.SSHHost(),
-		ProxyURL:     proxy.BoxProxyURL(b.Name, s.cfg),
-		Services:     b.Services,
-		LastActiveAt: b.LastActiveAt,
+		Name:               b.Name,
+		SandboxID:          b.SandboxID,
+		Profile:            b.Profile,
+		Runtime:            b.Runtime,
+		GPU:                b.GPU,
+		Status:             b.Status,
+		SSHHost:            b.SSHHost(),
+		ProxyURL:           proxy.BoxProxyURL(b.Name, s.cfg),
+		ExtraPorts:         b.ExtraPorts,
+		PreviewURLs:        previewURLs,
+		Services:           b.Services,
+		Volumes:            b.Volumes,
+		RepoURL:            b.RepoURL,
+		EstimatedHourlyUSD: types.EstimateHourlyRate(b),
+		LastActiveAt:       b.LastActiveAt,
 	}
 }
 
@@ -592,6 +681,10 @@ type createArgs struct {
 	IdleSecs int      `json:"idle_secs,omitempty"`
 	Services []string `json:"services,omitempty"`
 	Secrets  []string `json:"secrets,omitempty"`
+	Volumes  []string `json:"volumes,omitempty"`
+	Ports    []int    `json:"ports,omitempty"`
+	From     string   `json:"from,omitempty"`
+	Repo     string   `json:"repo,omitempty"`
 }
 
 func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
@@ -626,6 +719,42 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 		return toolErrorResult("gpu profile requires a non-empty gpu parameter (e.g. T4, L4, A100)")
 	}
 
+	var volumes []types.VolumeMount
+	if len(args.Volumes) > 0 {
+		seenMounts := make(map[string]struct{}, len(args.Volumes))
+		volumes = make([]types.VolumeMount, 0, len(args.Volumes))
+		for _, spec := range args.Volumes {
+			vm, err := types.ParseVolumeMount(spec)
+			if err != nil {
+				return toolErrorResult(err.Error())
+			}
+			if _, dup := seenMounts[vm.MountPath]; dup {
+				return toolErrorResult(fmt.Sprintf("%v: duplicate volume mount path %q", types.ErrInvalidConfig, vm.MountPath))
+			}
+			seenMounts[vm.MountPath] = struct{}{}
+			volumes = append(volumes, vm)
+		}
+	}
+
+	var extraPorts []int
+	if len(args.Ports) > 0 {
+		seenPorts := make(map[int]struct{}, len(args.Ports))
+		extraPorts = make([]int, 0, len(args.Ports))
+		for _, p := range args.Ports {
+			if p < 1 || p > 65535 {
+				return toolErrorResult(fmt.Sprintf("%v: port %d must be between 1 and 65535", types.ErrInvalidConfig, p))
+			}
+			if p == types.DefaultEncryptedPort {
+				continue
+			}
+			if _, dup := seenPorts[p]; dup {
+				continue
+			}
+			seenPorts[p] = struct{}{}
+			extraPorts = append(extraPorts, p)
+		}
+	}
+
 	if existing, err := s.store.GetBox(ctx, name); err == nil && existing != nil {
 		return toolErrorResult(fmt.Sprintf("%v: %q", types.ErrBoxExists, name))
 	} else if err != nil && !errors.Is(err, types.ErrBoxNotFound) {
@@ -633,14 +762,17 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 	}
 
 	opts := types.CreateOpts{
-		Name:     name,
-		Profile:  profile,
-		GPU:      strings.TrimSpace(args.GPU),
-		IdleSecs: args.IdleSecs,
-		Services: args.Services,
-		Secrets:  args.Secrets,
-		AppName:  s.cfg.AppName,
-		Image:    s.cfg.DefaultImage,
+		Name:       name,
+		Profile:    profile,
+		GPU:        strings.TrimSpace(args.GPU),
+		IdleSecs:   args.IdleSecs,
+		ExtraPorts: extraPorts,
+		Services:   args.Services,
+		Secrets:    args.Secrets,
+		Volumes:    volumes,
+		RepoURL:    strings.TrimSpace(args.Repo),
+		AppName:    s.cfg.AppName,
+		Image:      s.cfg.DefaultImage,
 	}
 	if opts.SSHPubKey == "" && s.pubKeyProvider != nil {
 		pubKey, err := s.pubKeyProvider(s.cfg)
@@ -648,6 +780,14 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 			return toolErrorResult(fmt.Sprintf("resolve ssh public key: %v", err))
 		}
 		opts.SSHPubKey = strings.TrimSpace(pubKey)
+	}
+
+	if from := strings.TrimSpace(args.From); from != "" {
+		resolvedImage, err := s.resolveFromImage(ctx, from)
+		if err != nil {
+			return toolErrorResult(err.Error())
+		}
+		opts.Image = resolvedImage
 	}
 
 	box, err := s.lifecycle.Create(ctx, opts)
@@ -669,6 +809,52 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 	_ = s.store.LogEvent(ctx, box.Name, types.EventCreated, fmt.Sprintf("created via mcp (profile=%s)", box.Profile))
 
 	return toolJSONResult(s.summarizeBox(box))
+}
+
+func (s *Server) resolveFromImage(ctx context.Context, from string) (string, error) {
+	if strings.HasPrefix(from, "im-") {
+		if len(from) == len("im-") {
+			return "", fmt.Errorf("%w: invalid image ID %q", types.ErrInvalidConfig, from)
+		}
+		return from, nil
+	}
+
+	snap, err := s.store.GetSnapshot(ctx, from)
+	if err == nil && snap != nil {
+		imgID := strings.TrimSpace(snap.ImageID)
+		if imgID == "" {
+			return "", fmt.Errorf("snapshot %q has empty image_id", from)
+		}
+		return imgID, nil
+	}
+	if err != nil && !errors.Is(err, types.ErrSnapshotNotFound) {
+		return "", fmt.Errorf("lookup snapshot %q: %v", from, err)
+	}
+
+	boxName := types.NormalizeBoxName(from)
+	srcBox, err := s.store.GetBox(ctx, boxName)
+	if err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			return "", fmt.Errorf("source %q not found as snapshot or box", from)
+		}
+		return "", fmt.Errorf("lookup source box %q: %v", boxName, err)
+	}
+
+	if srcBox.Status != types.StatusRunning {
+		if imgID := strings.TrimSpace(srcBox.SnapshotImageID); imgID != "" {
+			return imgID, nil
+		}
+	}
+
+	imgID, err := s.lifecycle.Snapshot(ctx, srcBox)
+	if err != nil {
+		return "", fmt.Errorf("snapshot source box %q: %v", srcBox.Name, err)
+	}
+	imgID = strings.TrimSpace(imgID)
+	if imgID == "" {
+		return "", fmt.Errorf("snapshot source box %q returned empty image ID", srcBox.Name)
+	}
+	return imgID, nil
 }
 
 type nameArgs struct {
@@ -1003,6 +1189,152 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 		Events:   events,
 		SSHHost:  summary.SSHHost,
 		ProxyURL: summary.ProxyURL,
+	})
+}
+
+type snapshotArgs struct {
+	Name  string `json:"name"`
+	Label string `json:"label,omitempty"`
+	Note  string `json:"note,omitempty"`
+}
+
+type snapshotOutput struct {
+	ID           string `json:"id"`
+	ImageID      string `json:"image_id"`
+	BoxName      string `json:"box_name"`
+	Note         string `json:"note"`
+	CloneCommand string `json:"clone_command"`
+}
+
+func (s *Server) toolSnapshot(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	if s.lifecycle == nil {
+		return toolErrorResult("lifecycle client is not configured")
+	}
+
+	var args snapshotArgs
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	name := types.NormalizeBoxName(args.Name)
+	if name == "" {
+		return toolErrorResult("name is required")
+	}
+	label := strings.TrimSpace(args.Label)
+	note := strings.TrimSpace(args.Note)
+
+	box, err := s.store.GetBox(ctx, name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
+	}
+
+	if label != "" {
+		if existing, getErr := s.store.GetSnapshot(ctx, label); getErr == nil && existing != nil && existing.ID == label {
+			return toolErrorResult(fmt.Sprintf("%v: %q", types.ErrSnapshotExists, label))
+		} else if getErr != nil && !errors.Is(getErr, types.ErrSnapshotNotFound) {
+			return toolErrorResult(fmt.Sprintf("check existing snapshot %q: %v", label, getErr))
+		}
+	}
+
+	imageID, err := s.lifecycle.Snapshot(ctx, box)
+	if err != nil {
+		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp snapshot failed: %v", err))
+		return toolErrorResult(fmt.Sprintf("snapshot box %q: %v", name, err))
+	}
+	imageID = strings.TrimSpace(imageID)
+	if imageID == "" {
+		return toolErrorResult(fmt.Sprintf("snapshot box %q returned empty image ID", name))
+	}
+
+	snapID := label
+	if snapID == "" {
+		snapID = imageID
+	}
+
+	snap := &types.Snapshot{
+		ID:        snapID,
+		ImageID:   imageID,
+		BoxName:   box.Name,
+		Note:      note,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := s.store.CreateSnapshot(ctx, snap); err != nil {
+		return toolErrorResult(fmt.Sprintf("persist snapshot %q: %v", snapID, err))
+	}
+
+	detail := fmt.Sprintf("snapshot=%s image=%s", snap.ID, snap.ImageID)
+	if snap.Note != "" {
+		detail += " note=" + snap.Note
+	}
+	_ = s.store.LogEvent(ctx, box.Name, types.EventSnapshot, detail)
+
+	return toolJSONResult(snapshotOutput{
+		ID:           snap.ID,
+		ImageID:      snap.ImageID,
+		BoxName:      snap.BoxName,
+		Note:         snap.Note,
+		CloneCommand: fmt.Sprintf("modalbox up <new-name> --from %s", snap.ID),
+	})
+}
+
+type rmArgs struct {
+	Name    string `json:"name"`
+	Confirm bool   `json:"confirm"`
+	Force   bool   `json:"force,omitempty"`
+}
+
+type rmOutput struct {
+	Removed   string `json:"removed"`
+	SandboxID string `json:"sandbox_id"`
+}
+
+func (s *Server) toolRm(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	if s.store == nil {
+		return toolErrorResult("store is not configured")
+	}
+	if s.lifecycle == nil {
+		return toolErrorResult("lifecycle client is not configured")
+	}
+
+	var args rmArgs
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	name := types.NormalizeBoxName(args.Name)
+	if name == "" {
+		return toolErrorResult("name is required")
+	}
+	if !args.Confirm {
+		return toolErrorResult(fmt.Sprintf("removing box %q is destructive and requires explicit confirm: true", name))
+	}
+
+	box, err := s.store.GetBox(ctx, name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
+	}
+
+	if err := s.lifecycle.Terminate(ctx, box); err != nil {
+		if !args.Force {
+			_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp rm terminate failed: %v", err))
+			return toolErrorResult(fmt.Sprintf("terminate box %q: %v (set force: true to remove local record anyway)", name, err))
+		}
+	}
+
+	if err := s.store.DeleteBox(ctx, box.Name); err != nil {
+		return toolErrorResult(fmt.Sprintf("delete box %q: %v", box.Name, err))
+	}
+	if knownHostsPath, khErr := types.KnownHostsPath(); khErr == nil {
+		_ = ssh.RemoveKnownHost(knownHostsPath, box.SSHHost())
+	}
+	_ = s.store.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("removed via mcp (sandbox=%s)", box.SandboxID))
+
+	return toolJSONResult(rmOutput{
+		Removed:   box.Name,
+		SandboxID: box.SandboxID,
 	})
 }
 

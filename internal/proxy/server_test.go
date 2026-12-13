@@ -22,15 +22,17 @@ import (
 // --- Thread-safe test mocks ---
 
 type memStore struct {
-	mu     sync.Mutex
-	boxes  map[string]*types.Box
-	events []*types.Event
-	nextID int64
+	mu        sync.Mutex
+	boxes     map[string]*types.Box
+	snapshots map[string]*types.Snapshot
+	events    []*types.Event
+	nextID    int64
 }
 
 func newMemStore(initial ...*types.Box) *memStore {
 	s := &memStore{
-		boxes: make(map[string]*types.Box),
+		boxes:     make(map[string]*types.Box),
+		snapshots: make(map[string]*types.Snapshot),
 	}
 	for _, b := range initial {
 		cp := cloneBox(b)
@@ -46,6 +48,21 @@ func cloneBox(b *types.Box) *types.Box {
 	cp := *b
 	if b.Services != nil {
 		cp.Services = append([]string(nil), b.Services...)
+	}
+	if b.Secrets != nil {
+		cp.Secrets = append([]string(nil), b.Secrets...)
+	}
+	if b.ExtraPorts != nil {
+		cp.ExtraPorts = append([]int(nil), b.ExtraPorts...)
+	}
+	if b.TunnelURLs != nil {
+		cp.TunnelURLs = make(map[int]string, len(b.TunnelURLs))
+		for k, v := range b.TunnelURLs {
+			cp.TunnelURLs[k] = v
+		}
+	}
+	if b.Volumes != nil {
+		cp.Volumes = append([]types.VolumeMount(nil), b.Volumes...)
 	}
 	return &cp
 }
@@ -107,6 +124,65 @@ func (s *memStore) DeleteBox(_ context.Context, name string) error {
 	defer s.mu.Unlock()
 	delete(s.boxes, name)
 	return nil
+}
+
+func (s *memStore) CreateSnapshot(_ context.Context, snap *types.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshots == nil {
+		s.snapshots = make(map[string]*types.Snapshot)
+	}
+	if _, exists := s.snapshots[snap.ID]; exists {
+		return types.ErrSnapshotExists
+	}
+	cp := *snap
+	s.snapshots[cp.ID] = &cp
+	return nil
+}
+
+func (s *memStore) GetSnapshot(_ context.Context, idOrImageID string) (*types.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap, ok := s.snapshots[idOrImageID]; ok {
+		cp := *snap
+		return &cp, nil
+	}
+	for _, snap := range s.snapshots {
+		if snap.ImageID == idOrImageID {
+			cp := *snap
+			return &cp, nil
+		}
+	}
+	return nil, types.ErrSnapshotNotFound
+}
+
+func (s *memStore) ListSnapshots(_ context.Context, boxName string) ([]*types.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*types.Snapshot, 0, len(s.snapshots))
+	for _, snap := range s.snapshots {
+		if boxName == "" || snap.BoxName == boxName {
+			cp := *snap
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) DeleteSnapshot(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.snapshots[id]; ok {
+		delete(s.snapshots, id)
+		return nil
+	}
+	for k, snap := range s.snapshots {
+		if snap.ImageID == id {
+			delete(s.snapshots, k)
+			return nil
+		}
+	}
+	return types.ErrSnapshotNotFound
 }
 
 func (s *memStore) LogEvent(_ context.Context, boxName string, event types.EventType, detail string) error {
@@ -181,6 +257,10 @@ func (m *mockLifecycle) Pause(ctx context.Context, box *types.Box) (*types.Box, 
 	updated := cloneBox(box)
 	updated.Status = types.StatusPaused
 	return updated, nil
+}
+
+func (m *mockLifecycle) Snapshot(_ context.Context, box *types.Box) (string, error) {
+	return "im-snap-" + box.Name, nil
 }
 
 func (m *mockLifecycle) Terminate(_ context.Context, _ *types.Box) error { return nil }
@@ -1537,9 +1617,9 @@ func (b *trackingBody) Close() error {
 }
 
 type trackingRoundTripper struct {
-	base      http.RoundTripper
-	opened    atomic.Int32
-	closed    atomic.Int32
+	base   http.RoundTripper
+	opened atomic.Int32
+	closed atomic.Int32
 }
 
 func (rt *trackingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -1862,6 +1942,505 @@ func TestProxyWebSocketStreamLargeBinaryPayload(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("large binary payload mismatch: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestBoxPortProxyURL(t *testing.T) {
+	tests := []struct {
+		name string
+		box  string
+		port int
+		cfg  *types.Config
+		want string
+	}{
+		{
+			name: "default port delegates to BoxProxyURL (local)",
+			box:  "app",
+			port: types.DefaultEncryptedPort,
+			cfg:  &types.Config{ProxyAddr: "127.0.0.1:4321"},
+			want: "http://app.localhost:4321",
+		},
+		{
+			name: "zero port delegates to BoxProxyURL (tailscale)",
+			box:  "app",
+			port: 0,
+			cfg:  &types.Config{TailscaleDomain: "my-tailnet.ts.net"},
+			want: "https://app.my-tailnet.ts.net",
+		},
+		{
+			name: "negative port delegates to BoxProxyURL",
+			box:  "app",
+			port: -1,
+			cfg:  nil,
+			want: "http://app.localhost:4321",
+		},
+		{
+			name: "extra port local default proxy addr",
+			box:  "app",
+			port: 3000,
+			cfg:  nil,
+			want: "http://app-3000.localhost:4321",
+		},
+		{
+			name: "extra port local custom proxy port",
+			box:  "app",
+			port: 8000,
+			cfg:  &types.Config{ProxyAddr: "127.0.0.1:9090"},
+			want: "http://app-8000.localhost:9090",
+		},
+		{
+			name: "extra port tailscale domain",
+			box:  "app",
+			port: 3000,
+			cfg:  &types.Config{TailscaleDomain: "macmini.tail123.ts.net.", ProxyAddr: "127.0.0.1:4321"},
+			want: "https://app-3000.macmini.tail123.ts.net",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := BoxPortProxyURL(tc.box, tc.port, tc.cfg); got != tc.want {
+				t.Fatalf("BoxPortProxyURL(%q, %d) = %q, want %q", tc.box, tc.port, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveBoxPortFromRequest(t *testing.T) {
+	tests := []struct {
+		name            string
+		rawURL          string
+		host            string
+		tailscaleDomain string
+		wantBox         string
+		wantPort        int
+		wantPath        string
+		wantOK          bool
+	}{
+		{
+			name:     "path prefix with port and subpath",
+			rawURL:   "http://127.0.0.1:4321/m/app:3000/api/items?page=2",
+			host:     "127.0.0.1:4321",
+			wantBox:  "app",
+			wantPort: 3000,
+			wantPath: "/api/items",
+			wantOK:   true,
+		},
+		{
+			name:     "path prefix with port and bare root",
+			rawURL:   "http://127.0.0.1:4321/m/app:8888",
+			host:     "127.0.0.1:4321",
+			wantBox:  "app",
+			wantPort: 8888,
+			wantPath: "/",
+			wantOK:   true,
+		},
+		{
+			name:     "path prefix without port",
+			rawURL:   "http://127.0.0.1:4321/m/app/health",
+			host:     "127.0.0.1:4321",
+			wantBox:  "app",
+			wantPort: 0,
+			wantPath: "/health",
+			wantOK:   true,
+		},
+		{
+			name:   "path prefix with zero port rejected",
+			rawURL: "http://127.0.0.1:4321/m/app:0/api",
+			host:   "127.0.0.1:4321",
+			wantOK: false,
+		},
+		{
+			name:   "path prefix with out-of-range port rejected",
+			rawURL: "http://127.0.0.1:4321/m/app:65536/api",
+			host:   "127.0.0.1:4321",
+			wantOK: false,
+		},
+		{
+			name:   "path prefix with non-numeric port rejected",
+			rawURL: "http://127.0.0.1:4321/m/app:http/api",
+			host:   "127.0.0.1:4321",
+			wantOK: false,
+		},
+		{
+			name:     "host header with port suffix returns full label and port 0 for disambiguation",
+			rawURL:   "http://app-3000.localhost:4321/v1/test",
+			host:     "app-3000.localhost:4321",
+			wantBox:  "app-3000",
+			wantPort: 0,
+			wantPath: "/v1/test",
+			wantOK:   true,
+		},
+		{
+			name:            "tailscale host header with port suffix returns full label and port 0",
+			rawURL:          "https://app-3000.my-tailnet.ts.net/dashboard",
+			host:            "app-3000.my-tailnet.ts.net",
+			tailscaleDomain: "my-tailnet.ts.net",
+			wantBox:         "app-3000",
+			wantPort:        0,
+			wantPath:        "/dashboard",
+			wantOK:          true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.rawURL, nil)
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			gotBox, gotPort, gotPath, gotOK := ResolveBoxPortFromRequest(req, tc.tailscaleDomain)
+			if gotBox != tc.wantBox || gotPort != tc.wantPort || gotPath != tc.wantPath || gotOK != tc.wantOK {
+				t.Fatalf("ResolveBoxPortFromRequest() = (%q, %d, %q, %v), want (%q, %d, %q, %v)",
+					gotBox, gotPort, gotPath, gotOK, tc.wantBox, tc.wantPort, tc.wantPath, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		primaryAuth     string
+		primaryPath     string
+		previewAuth     string
+		previewPath     string
+		previewQuery    string
+		previewModalHdr string
+		app2026Auth     string
+		app2026Path     string
+	)
+
+	primaryUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		primaryAuth = r.Header.Get("Authorization")
+		primaryPath = r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("primary-3773"))
+	}))
+	defer primaryUpstream.Close()
+
+	preview3000Upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		previewAuth = r.Header.Get("Authorization")
+		previewPath = r.URL.Path
+		previewQuery = r.URL.RawQuery
+		previewModalHdr = r.Header.Get("X-Modalbox-Auth")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("preview-3000"))
+	}))
+	defer preview3000Upstream.Close()
+
+	app2026Upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		app2026Auth = r.Header.Get("Authorization")
+		app2026Path = r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("box-app-2026"))
+	}))
+	defer app2026Upstream.Close()
+
+	store := newMemStore(
+		&types.Box{
+			Name:          "app",
+			SandboxID:     "sx-app",
+			Status:        types.StatusRunning,
+			EncryptedPort: types.DefaultEncryptedPort,
+			ExtraPorts:    []int{3000},
+			TunnelURL:     primaryUpstream.URL,
+			TunnelURLs: map[int]string{
+				3773: primaryUpstream.URL,
+				3000: preview3000Upstream.URL,
+			},
+			AuthToken: "modalbox-primary-secret",
+		},
+		&types.Box{
+			Name:          "app-2026",
+			SandboxID:     "sx-app-2026",
+			Status:        types.StatusRunning,
+			EncryptedPort: types.DefaultEncryptedPort,
+			TunnelURL:     app2026Upstream.URL,
+			AuthToken:     "modalbox-app2026-secret",
+		},
+	)
+
+	srv, err := NewServer(ServerConfig{
+		TailscaleDomain: "my-tailnet.ts.net",
+		Store:           store,
+		Lifecycle:       &mockLifecycle{},
+		HTTPClient:      primaryUpstream.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. Primary port 3773 strips client Authorization and injects box.AuthToken.
+	req := httptest.NewRequest(http.MethodGet, "http://app.localhost:4321/t3", nil)
+	req.Host = "app.localhost:4321"
+	req.Header.Set("Authorization", "Bearer client-token-must-be-replaced")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "primary-3773" {
+		t.Fatalf("primary port got status=%d body=%q, want 200 primary-3773", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	gotPrimaryAuth, gotPrimaryPath := primaryAuth, primaryPath
+	mu.Unlock()
+	if gotPrimaryAuth != "Bearer modalbox-primary-secret" || gotPrimaryPath != "/t3" {
+		t.Fatalf("primary upstream got auth=%q path=%q, want Bearer modalbox-primary-secret /t3", gotPrimaryAuth, gotPrimaryPath)
+	}
+
+	// 2. Host routing <box>-3000.localhost:4321 preserves client Authorization and never injects box.AuthToken.
+	req = httptest.NewRequest(http.MethodGet, "http://app-3000.localhost:4321/api/items?limit=10", nil)
+	req.Host = "app-3000.localhost:4321"
+	req.Header.Set("Authorization", "Basic dXNlcjpwYXNz")
+	req.Header.Set("X-Modalbox-Auth", "must-strip")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "preview-3000" {
+		t.Fatalf("host preview port got status=%d body=%q, want 200 preview-3000", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	gotPreviewAuth, gotPreviewPath, gotPreviewQuery, gotModalHdr := previewAuth, previewPath, previewQuery, previewModalHdr
+	mu.Unlock()
+	if gotPreviewAuth != "Basic dXNlcjpwYXNz" {
+		t.Fatalf("preview upstream Authorization = %q, want Basic dXNlcjpwYXNz", gotPreviewAuth)
+	}
+	if gotModalHdr != "" {
+		t.Fatalf("preview upstream X-Modalbox-Auth = %q, want empty", gotModalHdr)
+	}
+	if gotPreviewPath != "/api/items" || gotPreviewQuery != "limit=10" {
+		t.Fatalf("preview upstream path/query = (%q, %q), want (/api/items, limit=10)", gotPreviewPath, gotPreviewQuery)
+	}
+
+	// 3. Path routing /m/<box>:3000/api without client Authorization sends NO Authorization header (does NOT leak box.AuthToken).
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:3000/api?v=2", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "preview-3000" {
+		t.Fatalf("path preview port got status=%d body=%q, want 200 preview-3000", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	gotPreviewAuth, gotPreviewPath, gotPreviewQuery = previewAuth, previewPath, previewQuery
+	mu.Unlock()
+	if gotPreviewAuth != "" {
+		t.Fatalf("preview upstream without client auth got Authorization = %q, want empty", gotPreviewAuth)
+	}
+	if gotPreviewPath != "/api" || gotPreviewQuery != "v=2" {
+		t.Fatalf("path preview upstream got (%q, %q), want (/api, v=2)", gotPreviewPath, gotPreviewQuery)
+	}
+
+	// 4. Explicit /m/<box>:3773/api targeting primary port STILL strips client auth & injects box.AuthToken.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:3773/primary-explicit", nil)
+	req.Header.Set("Authorization", "Bearer user-should-be-stripped")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "primary-3773" {
+		t.Fatalf("explicit primary path got status=%d body=%q, want 200 primary-3773", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	gotPrimaryAuth, gotPrimaryPath = primaryAuth, primaryPath
+	mu.Unlock()
+	if gotPrimaryAuth != "Bearer modalbox-primary-secret" || gotPrimaryPath != "/primary-explicit" {
+		t.Fatalf("explicit primary upstream got auth=%q path=%q", gotPrimaryAuth, gotPrimaryPath)
+	}
+
+	// 5. Hyphenated box name disambiguation: real box "app-2026" still matches first on its default port!
+	req = httptest.NewRequest(http.MethodGet, "http://app-2026.localhost:4321/hello", nil)
+	req.Host = "app-2026.localhost:4321"
+	req.Header.Set("Authorization", "Bearer client-ignored")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "box-app-2026" {
+		t.Fatalf("app-2026 got status=%d body=%q, want 200 box-app-2026", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	gotApp2026Auth, gotApp2026Path := app2026Auth, app2026Path
+	mu.Unlock()
+	if gotApp2026Auth != "Bearer modalbox-app2026-secret" || gotApp2026Path != "/hello" {
+		t.Fatalf("app-2026 upstream got auth=%q path=%q", gotApp2026Auth, gotApp2026Path)
+	}
+
+	// 6. Unexposed port returns 404 (both host suffix and path prefix).
+	req = httptest.NewRequest(http.MethodGet, "http://app-9999.localhost:4321/", nil)
+	req.Host = "app-9999.localhost:4321"
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("unexposed host port app-9999 status = %d, want 404; body=%s", rr.Code, rr.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/m/app:9999/api", nil)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("unexposed path port /m/app:9999 status = %d, want 404; body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestProxyMultiPortWakePausedBox(t *testing.T) {
+	previewUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer jupyter-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("woke-preview-8888"))
+	}))
+	defer previewUpstream.Close()
+
+	store := newMemStore(&types.Box{
+		Name:          "ml",
+		SandboxID:     "sx-ml",
+		Status:        types.StatusPaused,
+		EncryptedPort: types.DefaultEncryptedPort,
+		ExtraPorts:    []int{8888},
+		AuthToken:     "modalbox-internal-tok",
+	})
+
+	lc := &mockLifecycle{
+		ensureRunningF: func(_ context.Context, box *types.Box) (*types.Box, error) {
+			updated := cloneBox(box)
+			updated.Status = types.StatusRunning
+			updated.TunnelURL = "https://primary.unused.local"
+			updated.TunnelURLs = map[int]string{
+				3773: "https://primary.unused.local",
+				8888: previewUpstream.URL,
+			}
+			return updated, nil
+		},
+	}
+
+	srv, err := NewServer(ServerConfig{
+		Store:      store,
+		Lifecycle:  lc,
+		HTTPClient: previewUpstream.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://ml-8888.localhost:4321/lab", nil)
+	req.Host = "ml-8888.localhost:4321"
+	req.Header.Set("Authorization", "Bearer jupyter-token")
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK || rr.Body.String() != "woke-preview-8888" {
+		t.Fatalf("paused preview wake got status=%d body=%q, want 200 woke-preview-8888", rr.Code, rr.Body.String())
+	}
+	if lc.EnsureCalls() != 1 {
+		t.Fatalf("EnsureRunning calls = %d, want 1", lc.EnsureCalls())
+	}
+}
+
+func TestProxyWebSocketExtraPreviewPort(t *testing.T) {
+	var upstreamAuth atomic.Value
+	var upstreamPath atomic.Value
+
+	previewWSUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamAuth.Store(r.Header.Get("Authorization"))
+		upstreamPath.Store(r.URL.Path)
+
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		c.SetReadLimit(-1)
+
+		for {
+			typ, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if err := c.Write(r.Context(), typ, data); err != nil {
+				return
+			}
+		}
+	}))
+	defer previewWSUpstream.Close()
+
+	store := newMemStore(&types.Box{
+		Name:          "app",
+		SandboxID:     "sx-app",
+		Status:        types.StatusRunning,
+		EncryptedPort: types.DefaultEncryptedPort,
+		ExtraPorts:    []int{3000},
+		TunnelURL:     "http://127.0.0.1:1", // unused primary
+		TunnelURLs: map[int]string{
+			3773: "http://127.0.0.1:1",
+			3000: previewWSUpstream.URL,
+		},
+		AuthToken: "modalbox-primary-secret-must-not-leak",
+	})
+
+	srv, err := NewServer(ServerConfig{
+		Store:      store,
+		Lifecycle:  &mockLifecycle{},
+		HTTPClient: previewWSUpstream.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	proxyTS := httptest.NewServer(srv.Handler())
+	defer proxyTS.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Disallowed browser Origin is still blocked on extra preview port WebSockets (CSWSH protection).
+	wsHostURL := "ws" + strings.TrimPrefix(proxyTS.URL, "http") + "/ws"
+	_, resp, err := websocket.Dial(ctx, wsHostURL, &websocket.DialOptions{
+		Host: "app-3000.localhost:4321",
+		HTTPHeader: http.Header{
+			"Origin": []string{"https://evil.example.com"},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected evil Origin on preview WS port to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("evil Origin on preview WS status = %v (err=%v), want 403", resp, err)
+	}
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	// 2. Host-routed ws://app-3000.localhost:4321/ws succeeds and preserves client Authorization.
+	conn, _, err := websocket.Dial(ctx, wsHostURL, &websocket.DialOptions{
+		Host: "app-3000.localhost:4321",
+		HTTPHeader: http.Header{
+			"Origin":        []string{"http://app-3000.localhost:4321"},
+			"Authorization": []string{"Bearer user-ws-jwt"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("preview WS dial failed: %v", err)
+	}
+	defer conn.CloseNow()
+
+	if err := conn.Write(ctx, websocket.MessageText, []byte("hello-port-3000")); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read: %v", err)
+	}
+	if typ != websocket.MessageText || string(data) != "hello-port-3000" {
+		t.Fatalf("ws echo = (%v, %q), want (MessageText, hello-port-3000)", typ, string(data))
+	}
+	if got := upstreamAuth.Load(); got != "Bearer user-ws-jwt" {
+		t.Fatalf("preview WS upstream Authorization = %v, want Bearer user-ws-jwt", got)
+	}
+	if got := upstreamPath.Load(); got != "/ws" {
+		t.Fatalf("preview WS upstream path = %v, want /ws", got)
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 }

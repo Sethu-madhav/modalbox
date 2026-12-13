@@ -199,10 +199,14 @@ CREATE TABLE IF NOT EXISTS boxes (
 	idle_secs INTEGER NOT NULL,
 	session_secs INTEGER NOT NULL,
 	encrypted_port INTEGER NOT NULL,
+	extra_ports_json TEXT NOT NULL DEFAULT '[]',
 	tunnel_url TEXT NOT NULL DEFAULT '',
+	tunnel_urls_json TEXT NOT NULL DEFAULT '{}',
 	auth_token TEXT NOT NULL DEFAULT '',
 	services_json TEXT NOT NULL DEFAULT '[]',
 	secrets_json TEXT NOT NULL DEFAULT '[]',
+	volumes_json TEXT NOT NULL DEFAULT '[]',
+	repo_url TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
 	snapshot_image_id TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
@@ -213,24 +217,48 @@ CREATE TABLE IF NOT EXISTS boxes (
 		return fmt.Errorf("create boxes table: %w", err)
 	}
 
-	hasSnapshotCol, err := s.tableHasColumn("boxes", "snapshot_image_id")
-	if err != nil {
-		return err
+	boxColumns := []struct {
+		name string
+		ddl  string
+	}{
+		{"snapshot_image_id", `ALTER TABLE boxes ADD COLUMN snapshot_image_id TEXT NOT NULL DEFAULT '';`},
+		{"secrets_json", `ALTER TABLE boxes ADD COLUMN secrets_json TEXT NOT NULL DEFAULT '[]';`},
+		{"extra_ports_json", `ALTER TABLE boxes ADD COLUMN extra_ports_json TEXT NOT NULL DEFAULT '[]';`},
+		{"tunnel_urls_json", `ALTER TABLE boxes ADD COLUMN tunnel_urls_json TEXT NOT NULL DEFAULT '{}';`},
+		{"volumes_json", `ALTER TABLE boxes ADD COLUMN volumes_json TEXT NOT NULL DEFAULT '[]';`},
+		{"repo_url", `ALTER TABLE boxes ADD COLUMN repo_url TEXT NOT NULL DEFAULT '';`},
 	}
-	if !hasSnapshotCol {
-		if _, err := s.db.Exec(`ALTER TABLE boxes ADD COLUMN snapshot_image_id TEXT NOT NULL DEFAULT '';`); err != nil {
-			return fmt.Errorf("add snapshot_image_id column to boxes: %w", err)
+	for _, col := range boxColumns {
+		hasCol, err := s.tableHasColumn("boxes", col.name)
+		if err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := s.db.Exec(col.ddl); err != nil {
+				return fmt.Errorf("add %s column to boxes: %w", col.name, err)
+			}
 		}
 	}
 
-	hasSecretsCol, err := s.tableHasColumn("boxes", "secrets_json")
-	if err != nil {
-		return err
+	const createSnapshotsSQL = `
+CREATE TABLE IF NOT EXISTS snapshots (
+	id TEXT PRIMARY KEY,
+	image_id TEXT NOT NULL,
+	box_name TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);`
+
+	if _, err := s.db.Exec(createSnapshotsSQL); err != nil {
+		return fmt.Errorf("create snapshots table: %w", err)
 	}
-	if !hasSecretsCol {
-		if _, err := s.db.Exec(`ALTER TABLE boxes ADD COLUMN secrets_json TEXT NOT NULL DEFAULT '[]';`); err != nil {
-			return fmt.Errorf("add secrets_json column to boxes: %w", err)
-		}
+
+	const createSnapshotsIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_snapshots_box_name_created_at
+	ON snapshots (box_name, created_at DESC);`
+
+	if _, err := s.db.Exec(createSnapshotsIndexSQL); err != nil {
+		return fmt.Errorf("create snapshots index: %w", err)
 	}
 
 	const createEventsSQL = `
@@ -313,13 +341,27 @@ func (s *SQLiteStore) CreateBox(ctx context.Context, box *types.Box) error {
 	if err != nil {
 		return err
 	}
+	extraPortsJSON, err := marshalIntSlice("extra_ports", box.ExtraPorts)
+	if err != nil {
+		return err
+	}
+	tunnelURLsJSON, err := marshalTunnelURLs(box.TunnelURLs)
+	if err != nil {
+		return err
+	}
+	volumesJSON, err := marshalVolumes(box.Volumes)
+	if err != nil {
+		return err
+	}
 
 	const query = `
 INSERT INTO boxes (
 	name, sandbox_id, profile, runtime, gpu,
-	idle_secs, session_secs, encrypted_port, tunnel_url, auth_token,
-	services_json, secrets_json, status, snapshot_image_id, created_at, last_active_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+	idle_secs, session_secs, encrypted_port, extra_ports_json,
+	tunnel_url, tunnel_urls_json, auth_token,
+	services_json, secrets_json, volumes_json, repo_url,
+	status, snapshot_image_id, created_at, last_active_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
 
 	_, err = s.db.ExecContext(
 		ctx,
@@ -332,10 +374,14 @@ INSERT INTO boxes (
 		box.IdleSecs,
 		box.SessionSecs,
 		box.EncryptedPort,
+		extraPortsJSON,
 		box.TunnelURL,
+		tunnelURLsJSON,
 		box.AuthToken,
 		servicesJSON,
 		secretsJSON,
+		volumesJSON,
+		box.RepoURL,
 		string(box.Status),
 		box.SnapshotImageID,
 		formatTime(createdAt),
@@ -355,8 +401,10 @@ func (s *SQLiteStore) GetBox(ctx context.Context, name string) (*types.Box, erro
 	const query = `
 SELECT
 	name, sandbox_id, profile, runtime, gpu,
-	idle_secs, session_secs, encrypted_port, tunnel_url, auth_token,
-	services_json, secrets_json, status, snapshot_image_id, created_at, last_active_at
+	idle_secs, session_secs, encrypted_port, extra_ports_json,
+	tunnel_url, tunnel_urls_json, auth_token,
+	services_json, secrets_json, volumes_json, repo_url,
+	status, snapshot_image_id, created_at, last_active_at
 FROM boxes
 WHERE name = ?;`
 
@@ -376,8 +424,10 @@ func (s *SQLiteStore) ListBoxes(ctx context.Context) ([]*types.Box, error) {
 	const query = `
 SELECT
 	name, sandbox_id, profile, runtime, gpu,
-	idle_secs, session_secs, encrypted_port, tunnel_url, auth_token,
-	services_json, secrets_json, status, snapshot_image_id, created_at, last_active_at
+	idle_secs, session_secs, encrypted_port, extra_ports_json,
+	tunnel_url, tunnel_urls_json, auth_token,
+	services_json, secrets_json, volumes_json, repo_url,
+	status, snapshot_image_id, created_at, last_active_at
 FROM boxes
 ORDER BY name ASC;`
 
@@ -415,6 +465,18 @@ func (s *SQLiteStore) UpdateBox(ctx context.Context, box *types.Box) error {
 	if err != nil {
 		return err
 	}
+	extraPortsJSON, err := marshalIntSlice("extra_ports", box.ExtraPorts)
+	if err != nil {
+		return err
+	}
+	tunnelURLsJSON, err := marshalTunnelURLs(box.TunnelURLs)
+	if err != nil {
+		return err
+	}
+	volumesJSON, err := marshalVolumes(box.Volumes)
+	if err != nil {
+		return err
+	}
 
 	createdAt := box.CreatedAt.UTC()
 	if box.CreatedAt.IsZero() {
@@ -434,10 +496,14 @@ UPDATE boxes SET
 	idle_secs = ?,
 	session_secs = ?,
 	encrypted_port = ?,
+	extra_ports_json = ?,
 	tunnel_url = ?,
+	tunnel_urls_json = ?,
 	auth_token = ?,
 	services_json = ?,
 	secrets_json = ?,
+	volumes_json = ?,
+	repo_url = ?,
 	status = ?,
 	snapshot_image_id = ?,
 	created_at = ?,
@@ -454,10 +520,14 @@ WHERE name = ?;`
 		box.IdleSecs,
 		box.SessionSecs,
 		box.EncryptedPort,
+		extraPortsJSON,
 		box.TunnelURL,
+		tunnelURLsJSON,
 		box.AuthToken,
 		servicesJSON,
 		secretsJSON,
+		volumesJSON,
+		box.RepoURL,
 		string(box.Status),
 		box.SnapshotImageID,
 		formatTime(createdAt),
@@ -515,6 +585,139 @@ func (s *SQLiteStore) DeleteBox(ctx context.Context, name string) error {
 	}
 	if affected == 0 {
 		return fmt.Errorf("%w: %s", types.ErrBoxNotFound, name)
+	}
+	return nil
+}
+
+// CreateSnapshot persists a reusable snapshot record. Returns types.ErrSnapshotExists on primary key conflict.
+func (s *SQLiteStore) CreateSnapshot(ctx context.Context, snap *types.Snapshot) error {
+	if snap == nil {
+		return fmt.Errorf("%w: snapshot must not be nil", types.ErrInvalidConfig)
+	}
+	id := strings.TrimSpace(snap.ID)
+	imageID := strings.TrimSpace(snap.ImageID)
+	if id == "" {
+		id = imageID
+	}
+	if id == "" || imageID == "" {
+		return fmt.Errorf("%w: snapshot id and image_id are required", types.ErrInvalidConfig)
+	}
+	createdAt := snap.CreatedAt.UTC()
+	if snap.CreatedAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	const query = `
+INSERT INTO snapshots (id, image_id, box_name, note, created_at)
+VALUES (?, ?, ?, ?, ?);`
+	if _, err := s.db.ExecContext(ctx, query, id, imageID, strings.TrimSpace(snap.BoxName), strings.TrimSpace(snap.Note), formatTime(createdAt)); err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: %s", types.ErrSnapshotExists, id)
+		}
+		return fmt.Errorf("insert snapshot %q: %w", id, err)
+	}
+	return nil
+}
+
+// GetSnapshot retrieves a snapshot by its ID or Modal image_id. Returns types.ErrSnapshotNotFound if missing.
+func (s *SQLiteStore) GetSnapshot(ctx context.Context, idOrImageID string) (*types.Snapshot, error) {
+	key := strings.TrimSpace(idOrImageID)
+	if key == "" {
+		return nil, fmt.Errorf("%w: empty snapshot key", types.ErrSnapshotNotFound)
+	}
+	const query = `
+SELECT id, image_id, box_name, note, created_at
+FROM snapshots
+WHERE id = ? OR image_id = ?
+ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, created_at DESC
+LIMIT 1;`
+
+	var (
+		snap      types.Snapshot
+		createdAt string
+	)
+	err := s.db.QueryRowContext(ctx, query, key, key, key).Scan(
+		&snap.ID,
+		&snap.ImageID,
+		&snap.BoxName,
+		&snap.Note,
+		&createdAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: %s", types.ErrSnapshotNotFound, key)
+		}
+		return nil, fmt.Errorf("get snapshot %q: %w", key, err)
+	}
+	ts, err := parseTime(createdAt)
+	if err != nil {
+		return nil, fmt.Errorf("parse snapshot created_at %q: %w", createdAt, err)
+	}
+	snap.CreatedAt = ts
+	return &snap, nil
+}
+
+// ListSnapshots returns saved snapshots ordered newest first. When boxName is non-empty, filters to that box.
+func (s *SQLiteStore) ListSnapshots(ctx context.Context, boxName string) ([]*types.Snapshot, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(boxName) != "" {
+		const query = `
+SELECT id, image_id, box_name, note, created_at
+FROM snapshots
+WHERE box_name = ?
+ORDER BY created_at DESC, id ASC;`
+		rows, err = s.db.QueryContext(ctx, query, strings.TrimSpace(boxName))
+	} else {
+		const query = `
+SELECT id, image_id, box_name, note, created_at
+FROM snapshots
+ORDER BY created_at DESC, id ASC;`
+		rows, err = s.db.QueryContext(ctx, query)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list snapshots: %w", err)
+	}
+	defer rows.Close()
+
+	snaps := make([]*types.Snapshot, 0)
+	for rows.Next() {
+		var (
+			snap      types.Snapshot
+			createdAt string
+		)
+		if err := rows.Scan(&snap.ID, &snap.ImageID, &snap.BoxName, &snap.Note, &createdAt); err != nil {
+			return nil, fmt.Errorf("scan snapshot: %w", err)
+		}
+		ts, err := parseTime(createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse snapshot created_at %q: %w", createdAt, err)
+		}
+		snap.CreatedAt = ts
+		snaps = append(snaps, &snap)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate snapshots: %w", err)
+	}
+	return snaps, nil
+}
+
+// DeleteSnapshot removes a snapshot by ID or image_id. Returns types.ErrSnapshotNotFound if missing.
+func (s *SQLiteStore) DeleteSnapshot(ctx context.Context, id string) error {
+	key := strings.TrimSpace(id)
+	const query = `DELETE FROM snapshots WHERE id = ? OR image_id = ?;`
+	res, err := s.db.ExecContext(ctx, query, key, key)
+	if err != nil {
+		return fmt.Errorf("delete snapshot %q: %w", key, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check deleted snapshot rows for %q: %w", key, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: %s", types.ErrSnapshotNotFound, key)
 	}
 	return nil
 }
@@ -601,14 +804,17 @@ type rowScanner interface {
 
 func scanBox(r rowScanner) (*types.Box, error) {
 	var (
-		box          types.Box
-		profileStr   string
-		runtimeStr   string
-		servicesJSON string
-		secretsJSON  string
-		statusStr    string
-		createdAtStr string
-		lastActStr   string
+		box            types.Box
+		profileStr     string
+		runtimeStr     string
+		extraPortsJSON string
+		tunnelURLsJSON string
+		servicesJSON   string
+		secretsJSON    string
+		volumesJSON    string
+		statusStr      string
+		createdAtStr   string
+		lastActStr     string
 	)
 
 	err := r.Scan(
@@ -620,10 +826,14 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		&box.IdleSecs,
 		&box.SessionSecs,
 		&box.EncryptedPort,
+		&extraPortsJSON,
 		&box.TunnelURL,
+		&tunnelURLsJSON,
 		&box.AuthToken,
 		&servicesJSON,
 		&secretsJSON,
+		&volumesJSON,
+		&box.RepoURL,
 		&statusStr,
 		&box.SnapshotImageID,
 		&createdAtStr,
@@ -637,6 +847,18 @@ func scanBox(r rowScanner) (*types.Box, error) {
 	box.Runtime = types.Runtime(runtimeStr)
 	box.Status = types.BoxStatus(statusStr)
 
+	extraPorts, err := unmarshalIntSlice(extraPortsJSON)
+	if err != nil {
+		return nil, fmt.Errorf("decode extra_ports_json for %q: %w", box.Name, err)
+	}
+	box.ExtraPorts = extraPorts
+
+	tunnelURLs, err := unmarshalTunnelURLs(tunnelURLsJSON)
+	if err != nil {
+		return nil, fmt.Errorf("decode tunnel_urls_json for %q: %w", box.Name, err)
+	}
+	box.TunnelURLs = tunnelURLs
+
 	services, err := unmarshalStringSlice(servicesJSON)
 	if err != nil {
 		return nil, fmt.Errorf("decode services_json for %q: %w", box.Name, err)
@@ -648,6 +870,12 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		return nil, fmt.Errorf("decode secrets_json for %q: %w", box.Name, err)
 	}
 	box.Secrets = secrets
+
+	volumes, err := unmarshalVolumes(volumesJSON)
+	if err != nil {
+		return nil, fmt.Errorf("decode volumes_json for %q: %w", box.Name, err)
+	}
+	box.Volumes = volumes
 
 	createdAt, err := parseTime(createdAtStr)
 	if err != nil {
@@ -662,6 +890,81 @@ func scanBox(r rowScanner) (*types.Box, error) {
 	box.LastActiveAt = lastActiveAt
 
 	return &box, nil
+}
+
+func marshalIntSlice(field string, items []int) (string, error) {
+	if items == nil {
+		items = []int{}
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return "", fmt.Errorf("marshal %s: %w", field, err)
+	}
+	return string(data), nil
+}
+
+func unmarshalIntSlice(raw string) ([]int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return []int{}, nil
+	}
+	var items []int
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return nil, err
+	}
+	if items == nil {
+		return []int{}, nil
+	}
+	return items, nil
+}
+
+func marshalTunnelURLs(urls map[int]string) (string, error) {
+	if urls == nil {
+		urls = map[int]string{}
+	}
+	data, err := json.Marshal(urls)
+	if err != nil {
+		return "", fmt.Errorf("marshal tunnel_urls: %w", err)
+	}
+	return string(data), nil
+}
+
+func unmarshalTunnelURLs(raw string) (map[int]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return map[int]string{}, nil
+	}
+	var urls map[int]string
+	if err := json.Unmarshal([]byte(raw), &urls); err != nil {
+		return nil, err
+	}
+	if urls == nil {
+		return map[int]string{}, nil
+	}
+	return urls, nil
+}
+
+func marshalVolumes(vols []types.VolumeMount) (string, error) {
+	if vols == nil {
+		vols = []types.VolumeMount{}
+	}
+	data, err := json.Marshal(vols)
+	if err != nil {
+		return "", fmt.Errorf("marshal volumes: %w", err)
+	}
+	return string(data), nil
+}
+
+func unmarshalVolumes(raw string) ([]types.VolumeMount, error) {
+	if strings.TrimSpace(raw) == "" {
+		return []types.VolumeMount{}, nil
+	}
+	var vols []types.VolumeMount
+	if err := json.Unmarshal([]byte(raw), &vols); err != nil {
+		return nil, err
+	}
+	if vols == nil {
+		return []types.VolumeMount{}, nil
+	}
+	return vols, nil
 }
 
 func marshalStringSlice(field string, items []string) (string, error) {

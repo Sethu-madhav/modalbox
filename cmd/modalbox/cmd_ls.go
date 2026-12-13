@@ -1,20 +1,28 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"modalbox/internal/core"
 	"modalbox/internal/proxy"
 	"modalbox/internal/types"
 )
 
+const lsRefreshConcurrency = 5
+
 func newLsCmd() *cobra.Command {
-	var asJSON bool
+	var (
+		asJSON  bool
+		refresh bool
+	)
 
 	cmd := &cobra.Command{
 		Use:     "ls",
@@ -44,6 +52,19 @@ func newLsCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+
+				if refresh && len(boxes) > 0 {
+					if _, credErr := core.ResolveCredentials(cfg); credErr == nil {
+						if lc, lcErr := newLifecycleClient(cfg, st); lcErr == nil {
+							defer lc.Close()
+							refreshBoxesStatus(ctx, boxes, st, lc, time.Now().UTC())
+						} else {
+							fmt.Fprintf(cmd.ErrOrStderr(), "Warning: --refresh skipped (Modal client init failed: %v)\n", lcErr)
+						}
+					} else {
+						fmt.Fprintf(cmd.ErrOrStderr(), "Warning: --refresh skipped (Modal credentials not found)\n")
+					}
+				}
 			}
 
 			return renderBoxList(cmd.OutOrStdout(), boxes, cfg, asJSON, time.Now().UTC())
@@ -51,8 +72,56 @@ func newLsCmd() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output boxes as JSON")
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Refresh live box status from Modal before displaying")
 
 	return cmd
+}
+
+func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store, lc types.LifecycleClient, now time.Time) {
+	if len(boxes) == 0 || lc == nil {
+		return
+	}
+
+	statuses := make([]types.BoxStatus, len(boxes))
+	sem := make(chan struct{}, lsRefreshConcurrency)
+	var wg sync.WaitGroup
+
+	for i, b := range boxes {
+		if b == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, boxCopy types.Box) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			liveStatus, err := lc.RefreshStatus(ctx, &boxCopy)
+			if err == nil && liveStatus != "" {
+				statuses[idx] = liveStatus
+			}
+		}(i, *b)
+	}
+	wg.Wait()
+
+	for i, liveStatus := range statuses {
+		b := boxes[i]
+		if b == nil || liveStatus == "" || liveStatus == b.Status {
+			continue
+		}
+		lastActive := b.LastActiveAt
+		if liveStatus == types.StatusRunning {
+			lastActive = now
+		}
+		if st != nil {
+			_ = st.UpdateBoxStatus(ctx, b.Name, liveStatus, lastActive)
+		}
+		b.Status = liveStatus
+		b.LastActiveAt = lastActive
+	}
 }
 
 func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bool, now time.Time) error {
@@ -70,7 +139,7 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tPROFILE\tGPU\tSTATUS\tSSH HOST\tPROXY URL\tLAST ACTIVE")
+	fmt.Fprintln(tw, "NAME\tPROFILE\tGPU\tSTATUS\tEST. RATE\tSSH HOST\tPROXY URL\tLAST ACTIVE")
 	for _, b := range boxes {
 		gpu := b.GPU
 		if gpu == "" {
@@ -78,15 +147,23 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 		}
 		fmt.Fprintf(
 			tw,
-			"%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			b.Name,
 			b.Profile,
 			gpu,
 			b.Status,
+			types.FormatBurnEstimate(b, now),
 			b.SSHHost(),
 			proxy.BoxProxyURL(b.Name, cfg),
 			formatRelativeTime(b.LastActiveAt, now),
 		)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+
+	if runningCount, totalRate := types.TotalActiveHourlyRate(boxes); runningCount > 0 {
+		fmt.Fprintf(w, "\nActive spend: %d running box(es), est. ~$%.2f/hr (run 'modalbox pause --all' for $0/hr idle)\n", runningCount, totalRate)
+	}
+	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestNormalizeAndValidateBoxName(t *testing.T) {
@@ -144,5 +145,100 @@ func TestBoxSecretsJSON(t *testing.T) {
 	}
 	if len(got.Secrets) != 2 || got.Secrets[0] != "hf-token" || got.Secrets[1] != "wandb-key" {
 		t.Fatalf("secrets roundtrip mismatch: %+v", got.Secrets)
+	}
+}
+
+func TestParseVolumeMount(t *testing.T) {
+	vm, err := ParseVolumeMount("hf-cache:/home/dev/.cache/huggingface/")
+	if err != nil {
+		t.Fatalf("ParseVolumeMount valid error = %v", err)
+	}
+	if vm.Name != "hf-cache" || vm.MountPath != "/home/dev/.cache/huggingface" {
+		t.Fatalf("ParseVolumeMount = %+v", vm)
+	}
+
+	invalid := []string{
+		"",
+		"no-colon",
+		":/data",
+		"vol:",
+		"bad name:/data",
+		"vol:relative/path",
+		"vol:/",
+		"vol:/etc",
+		"vol:/usr",
+	}
+	for _, spec := range invalid {
+		if _, err := ParseVolumeMount(spec); err == nil {
+			t.Errorf("ParseVolumeMount(%q) expected error", spec)
+		}
+	}
+}
+
+func TestBoxPortsAndTunnelLookup(t *testing.T) {
+	b := &Box{
+		Name:          "web",
+		EncryptedPort: 3773,
+		ExtraPorts:    []int{8000, 3000, 3773, 3000},
+		TunnelURL:     "https://primary.modal.host",
+		TunnelURLs: map[int]string{
+			3773: "https://primary-map.modal.host",
+			3000: "https://p3000.modal.host",
+			8000: "https://p8000.modal.host",
+		},
+	}
+	ports := b.AllPorts()
+	if len(ports) != 3 || ports[0] != 3773 || ports[1] != 3000 || ports[2] != 8000 {
+		t.Fatalf("AllPorts() = %v, want [3773 3000 8000]", ports)
+	}
+	if !b.HasPort(3000) || !b.HasPort(3773) || b.HasPort(9999) {
+		t.Fatalf("HasPort unexpected results")
+	}
+	if got := b.TunnelURLForPort(0); got != "https://primary-map.modal.host" {
+		t.Fatalf("TunnelURLForPort(0) = %q", got)
+	}
+	if got := b.TunnelURLForPort(3000); got != "https://p3000.modal.host" {
+		t.Fatalf("TunnelURLForPort(3000) = %q", got)
+	}
+	if got := b.TunnelURLForPort(9999); got != "" {
+		t.Fatalf("TunnelURLForPort(9999) = %q, want empty", got)
+	}
+
+	bFallback := &Box{Name: "legacy", TunnelURL: "https://legacy.modal.host"}
+	if got := bFallback.TunnelURLForPort(DefaultEncryptedPort); got != "https://legacy.modal.host" {
+		t.Fatalf("legacy TunnelURLForPort = %q", got)
+	}
+}
+
+func TestPricingEstimates(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 30, 0, 0, time.UTC)
+
+	pausedGPU := &Box{Name: "ml", Profile: ProfileGPU, GPU: "L4", Status: StatusPaused}
+	if got := EstimateHourlyRate(pausedGPU); got != 0 {
+		t.Fatalf("paused rate = %v, want 0", got)
+	}
+	if got := FormatBurnEstimate(pausedGPU, now); got != "$0/hr" {
+		t.Fatalf("paused burn = %q, want $0/hr", got)
+	}
+
+	runningL4 := &Box{Name: "ml", Profile: ProfileGPU, GPU: "L4", Status: StatusRunning, LastActiveAt: now.Add(-14 * time.Minute)}
+	if got := EstimateHourlyRate(runningL4); got != 0.80 {
+		t.Fatalf("L4 rate = %v, want 0.80", got)
+	}
+	if got := FormatBurnEstimate(runningL4, now); got != "~$0.80/hr (up 14m)" {
+		t.Fatalf("L4 burn = %q", got)
+	}
+
+	multiA100 := &Box{Name: "train", Profile: ProfileGPU, GPU: "A100-80GB:2", Status: StatusRunning, LastActiveAt: now.Add(-90 * time.Minute)}
+	if got := EstimateHourlyRate(multiA100); got != 5.00 {
+		t.Fatalf("A100-80GB:2 rate = %v, want 5.00", got)
+	}
+	if got := FormatBurnEstimate(multiA100, now); got != "~$5.00/hr (up 1h30m)" {
+		t.Fatalf("A100-80GB:2 burn = %q", got)
+	}
+
+	running, total := TotalActiveHourlyRate([]*Box{pausedGPU, runningL4, multiA100})
+	if running != 2 || total != 5.80 {
+		t.Fatalf("TotalActiveHourlyRate = (%d, %.2f), want (2, 5.80)", running, total)
 	}
 }

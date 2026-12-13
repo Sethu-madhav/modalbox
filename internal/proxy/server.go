@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -160,21 +161,21 @@ func (s *Server) Handler() http.Handler {
 
 // ServeHTTP dispatches incoming requests according to routing priority:
 //  1. /api/v1/* -> Hub Control REST API
-//  2. /m/<box>[/*] -> Path prefix fallback proxy
-//  3. Host-header routing -> <box>.<tailscale_domain>, <box>.localhost, <box>.<tailnet>.ts.net
+//  2. /m/<box>[:<port>][/*] -> Path prefix fallback proxy
+//  3. Host-header routing -> <box>[-<port>].<tailscale_domain>, <box>[-<port>].localhost, <box>[-<port>].<tailnet>.ts.net
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/v1" || strings.HasPrefix(r.URL.Path, "/api/v1/") {
 		s.handleHubAPI(w, r)
 		return
 	}
 
-	boxName, strippedPath, ok := ResolveBoxFromRequest(r, s.tailscaleDomain)
+	boxName, port, strippedPath, ok := ResolveBoxPortFromRequest(r, s.tailscaleDomain)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "no box route matched request")
 		return
 	}
 
-	s.handleBoxProxy(w, r, boxName, strippedPath)
+	s.handleBoxProxy(w, r, boxName, port, strippedPath)
 }
 
 // ListenAndServe starts the HTTP server and shuts down gracefully when ctx is cancelled.
@@ -234,6 +235,18 @@ func BoxProxyURL(boxName string, cfg *types.Config) string {
 	return fmt.Sprintf("http://%s.localhost:%s", name, port)
 }
 
+// BoxPortProxyURL returns the user-facing proxy URL for a specific encrypted port on boxName.
+// When port <= 0 or port == types.DefaultEncryptedPort, it delegates to BoxProxyURL.
+// Otherwise it returns https://<box>-<port>.<tailscale_domain> when TailscaleDomain is configured,
+// or http://<box>-<port>.localhost:<proxyPort>.
+func BoxPortProxyURL(boxName string, port int, cfg *types.Config) string {
+	if port <= 0 || port == types.DefaultEncryptedPort {
+		return BoxProxyURL(boxName, cfg)
+	}
+	name := strings.TrimSpace(boxName)
+	return BoxProxyURL(fmt.Sprintf("%s-%d", name, port), cfg)
+}
+
 // ResolveBoxFromRequest determines the target box name and forwarded path from an HTTP request.
 // Priority:
 //  1. Path prefix fallback: /m/<box> or /m/<box>/* (strips /m/<box>, preserving / if empty)
@@ -242,11 +255,25 @@ func BoxProxyURL(boxName string, cfg *types.Config) string {
 //     - <box>.localhost (with optional :port)
 //     - <box>.<tailnet>.ts.net (when tailscaleDomain is empty and host has >= 4 labels ending in .ts.net)
 func ResolveBoxFromRequest(r *http.Request, tailscaleDomain string) (boxName string, strippedPath string, ok bool) {
-	if r == nil || r.URL == nil {
+	box, port, stripped, ok := ResolveBoxPortFromRequest(r, tailscaleDomain)
+	if !ok || port != 0 {
 		return "", "", false
 	}
+	return box, stripped, true
+}
 
-	// 1. Path prefix fallback: /m/<box> or /m/<box>/*
+// ResolveBoxPortFromRequest determines the target box name, optional explicit port,
+// and forwarded path from an HTTP request.
+// Priority:
+//  1. Path prefix fallback: /m/<box>[:<port>] or /m/<box>[:<port>]/* (extracts port 1..65535 when present)
+//  2. Host-header routing: returns the matched subdomain label with port=0, leaving
+//     -<port> disambiguation to handleBoxProxy so hyphenated box names (e.g. app-2026) match first.
+func ResolveBoxPortFromRequest(r *http.Request, tailscaleDomain string) (boxName string, port int, strippedPath string, ok bool) {
+	if r == nil || r.URL == nil {
+		return "", 0, "", false
+	}
+
+	// 1. Path prefix fallback: /m/<box>[:<port>] or /m/<box>[:<port>]/*
 	if strings.HasPrefix(r.URL.Path, "/m/") {
 		rest := strings.TrimPrefix(r.URL.Path, "/m/")
 		var candidate, stripped string
@@ -258,13 +285,23 @@ func ResolveBoxFromRequest(r *http.Request, tailscaleDomain string) (boxName str
 			stripped = "/"
 		}
 		candidate = strings.ToLower(strings.TrimSpace(candidate))
+		parsedPort := 0
+		if colonIdx := strings.IndexByte(candidate, ':'); colonIdx >= 0 {
+			portStr := candidate[colonIdx+1:]
+			candidate = candidate[:colonIdx]
+			p, valid := parseValidPort(portStr)
+			if !valid {
+				return "", 0, "", false
+			}
+			parsedPort = p
+		}
 		if candidate != "" && types.ValidateBoxName(candidate) == nil {
 			if stripped == "" {
 				stripped = "/"
 			}
-			return candidate, stripped, true
+			return candidate, parsedPort, stripped, true
 		}
-		return "", "", false
+		return "", 0, "", false
 	}
 
 	// 2. Host-header routing
@@ -274,7 +311,7 @@ func ResolveBoxFromRequest(r *http.Request, tailscaleDomain string) (boxName str
 	}
 	host := normalizeHost(rawHost)
 	if host == "" {
-		return "", "", false
+		return "", 0, "", false
 	}
 
 	path := r.URL.Path
@@ -288,7 +325,7 @@ func ResolveBoxFromRequest(r *http.Request, tailscaleDomain string) (boxName str
 		if strings.HasSuffix(host, suffix) {
 			sub := strings.TrimSuffix(host, suffix)
 			if sub != "" && !strings.Contains(sub, ".") && types.ValidateBoxName(sub) == nil {
-				return sub, path, true
+				return sub, 0, path, true
 			}
 		}
 	}
@@ -296,7 +333,7 @@ func ResolveBoxFromRequest(r *http.Request, tailscaleDomain string) (boxName str
 	if strings.HasSuffix(host, ".localhost") {
 		sub := strings.TrimSuffix(host, ".localhost")
 		if sub != "" && !strings.Contains(sub, ".") && types.ValidateBoxName(sub) == nil {
-			return sub, path, true
+			return sub, 0, path, true
 		}
 	}
 
@@ -305,12 +342,39 @@ func ResolveBoxFromRequest(r *http.Request, tailscaleDomain string) (boxName str
 		if len(labels) >= 4 {
 			candidate := labels[0]
 			if candidate != "" && types.ValidateBoxName(candidate) == nil {
-				return candidate, path, true
+				return candidate, 0, path, true
 			}
 		}
 	}
 
-	return "", "", false
+	return "", 0, "", false
+}
+
+func parseValidPort(s string) (int, bool) {
+	if s == "" || len(s) > 5 || s[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, false
+	}
+	return p, true
+}
+
+func primaryPortForBox(box *types.Box) int {
+	if box != nil && box.EncryptedPort > 0 {
+		return box.EncryptedPort
+	}
+	return types.DefaultEncryptedPort
+}
+
+func isPrimaryPort(box *types.Box, targetPort int) bool {
+	return targetPort <= 0 || targetPort == primaryPortForBox(box)
 }
 
 // --- Hub Control REST API ---
@@ -782,7 +846,7 @@ func isTailscaleNetHost(host string) bool {
 
 // --- Reverse Proxy (HTTP + WebSocket) ---
 
-func (s *Server) handleBoxProxy(w http.ResponseWriter, r *http.Request, boxName, strippedPath string) {
+func (s *Server) handleBoxProxy(w http.ResponseWriter, r *http.Request, boxName string, port int, strippedPath string) {
 	ctx := r.Context()
 
 	if isWebSocketUpgrade(r) && !s.isAllowedOrigin(r) {
@@ -790,43 +854,79 @@ func (s *Server) handleBoxProxy(w http.ResponseWriter, r *http.Request, boxName,
 		return
 	}
 
+	targetPort := port
 	box, err := s.store.GetBox(ctx, boxName)
 	if err != nil {
-		if errors.Is(err, types.ErrBoxNotFound) {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", boxName))
+		if errors.Is(err, types.ErrBoxNotFound) && targetPort == 0 {
+			if dash := strings.LastIndexByte(boxName, '-'); dash > 0 && dash < len(boxName)-1 {
+				baseBox := boxName[:dash]
+				portStr := boxName[dash+1:]
+				if parsedPort, valid := parseValidPort(portStr); valid && types.ValidateBoxName(baseBox) == nil {
+					base, baseErr := s.store.GetBox(ctx, baseBox)
+					if baseErr != nil {
+						if errors.Is(baseErr, types.ErrBoxNotFound) {
+							writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", boxName))
+							return
+						}
+						writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("lookup box %q: %v", baseBox, baseErr))
+						return
+					}
+					if !base.HasPort(parsedPort) {
+						writeJSONError(w, http.StatusNotFound, fmt.Sprintf("port %d is not exposed on box %q", parsedPort, base.Name))
+						return
+					}
+					box = base
+					targetPort = parsedPort
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, types.ErrBoxNotFound) {
+				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("box %q not found", boxName))
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("lookup box %q: %v", boxName, err))
 			return
 		}
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("lookup box %q: %v", boxName, err))
+	} else if targetPort > 0 && !box.HasPort(targetPort) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("port %d is not exposed on box %q", targetPort, box.Name))
 		return
 	}
 
 	ensureCalled := false
-	if box.Status != types.StatusRunning || strings.TrimSpace(box.TunnelURL) == "" {
+	tunnelURL := box.TunnelURLForPort(targetPort)
+	if box.Status != types.StatusRunning || tunnelURL == "" {
 		updated, wakeErr := s.ensureBoxRunning(ctx, box, "woken by proxy request")
 		if wakeErr != nil {
-			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", boxName, wakeErr))
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", box.Name, wakeErr))
 			return
 		}
 		box = updated
 		ensureCalled = true
+		tunnelURL = box.TunnelURLForPort(targetPort)
 	}
 
-	if strings.TrimSpace(box.TunnelURL) == "" {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("box %q has no tunnel URL", boxName))
+	if tunnelURL == "" {
+		if targetPort > 0 {
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("box %q has no tunnel URL for port %d", box.Name, targetPort))
+		} else {
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("box %q has no tunnel URL", box.Name))
+		}
 		return
 	}
 
 	retryDeadline := time.Now().Add(s.retryTimeout)
 
 	if isWebSocketUpgrade(r) {
-		s.proxyWebSocket(w, r, box, strippedPath, retryDeadline, ensureCalled)
+		s.proxyWebSocket(w, r, box, targetPort, strippedPath, retryDeadline, ensureCalled)
 		return
 	}
 
-	s.proxyHTTP(w, r, box, strippedPath, retryDeadline, ensureCalled)
+	s.proxyHTTP(w, r, box, targetPort, strippedPath, retryDeadline, ensureCalled)
 }
 
-func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, box *types.Box, strippedPath string, retryDeadline time.Time, ensureCalled bool) {
+func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, box *types.Box, targetPort int, strippedPath string, retryDeadline time.Time, ensureCalled bool) {
 	ctx := r.Context()
 
 	bodyBytes, streamBody, retryable, err := bufferRequestBody(r)
@@ -840,7 +940,7 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, box *types.Bo
 	backoffAttempt := 0
 
 	for {
-		targetURL, err := buildUpstreamURL(box.TunnelURL, strippedPath, r.URL.RawQuery, false)
+		targetURL, err := buildUpstreamURL(box.TunnelURLForPort(targetPort), strippedPath, r.URL.RawQuery, false)
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("invalid tunnel URL: %v", err))
 			return
@@ -866,7 +966,7 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, box *types.Bo
 			outReq.ContentLength = r.ContentLength
 		}
 		outReq.Host = targetURL.Host
-		copyProxyHeaders(outReq.Header, r, box.AuthToken, false)
+		copyProxyHeaders(outReq.Header, r, box.AuthToken, isPrimaryPort(box, targetPort), false)
 
 		resp, err := s.httpClient.Do(outReq)
 		if err == nil && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusServiceUnavailable {
@@ -928,7 +1028,7 @@ func (s *Server) proxyHTTP(w http.ResponseWriter, r *http.Request, box *types.Bo
 	writeJSONError(w, http.StatusBadGateway, "upstream unavailable")
 }
 
-func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, box *types.Box, strippedPath string, retryDeadline time.Time, ensureCalled bool) {
+func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, box *types.Box, targetPort int, strippedPath string, retryDeadline time.Time, ensureCalled bool) {
 	if !s.isAllowedOrigin(r) {
 		writeJSONError(w, http.StatusForbidden, "forbidden origin")
 		return
@@ -943,14 +1043,14 @@ func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, box *typ
 	backoffAttempt := 0
 
 	for {
-		wsURL, err := buildUpstreamURL(box.TunnelURL, strippedPath, r.URL.RawQuery, true)
+		wsURL, err := buildUpstreamURL(box.TunnelURLForPort(targetPort), strippedPath, r.URL.RawQuery, true)
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("invalid tunnel URL: %v", err))
 			return
 		}
 
 		dialHeaders := make(http.Header)
-		copyProxyHeaders(dialHeaders, r, box.AuthToken, true)
+		copyProxyHeaders(dialHeaders, r, box.AuthToken, isPrimaryPort(box, targetPort), true)
 
 		dialCtx, cancel := context.WithDeadline(ctx, retryDeadline)
 		conn, resp, err := websocket.Dial(dialCtx, wsURL.String(), &websocket.DialOptions{
@@ -1204,7 +1304,7 @@ func parseConnectionHeaderTokens(h http.Header) map[string]struct{} {
 	return extra
 }
 
-func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken string, forWebSocket bool) {
+func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken string, injectBoxAuth bool, forWebSocket bool) {
 	extraSkip := parseConnectionHeaderTokens(r.Header)
 
 	for k, vals := range r.Header {
@@ -1212,7 +1312,10 @@ func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken string, for
 		if _, excluded := staticHopByHopHeaders[ck]; excluded {
 			continue
 		}
-		if ck == "Authorization" || ck == "X-Modalbox-Auth" {
+		if ck == "X-Modalbox-Auth" {
+			continue
+		}
+		if injectBoxAuth && ck == "Authorization" {
 			continue
 		}
 		if forWebSocket {
@@ -1230,8 +1333,9 @@ func copyProxyHeaders(dst http.Header, r *http.Request, boxAuthToken string, for
 		}
 	}
 
-	// Inject Modalbox upstream bearer auth token (client auth headers were already stripped).
-	if boxAuthToken != "" {
+	// Inject Modalbox upstream bearer auth token only for the primary encrypted port.
+	// User preview ports preserve client Authorization headers unmodified.
+	if injectBoxAuth && boxAuthToken != "" {
 		dst.Set("Authorization", "Bearer "+boxAuthToken)
 	}
 

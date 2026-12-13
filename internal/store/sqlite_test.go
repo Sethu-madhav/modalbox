@@ -583,3 +583,93 @@ func TestSQLiteStoreConcurrentProcessOpens(t *testing.T) {
 		t.Fatalf("concurrent Open failed: %v", err)
 	}
 }
+
+func TestSQLiteStoreVolumesPortsRepoAndSnapshots(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:) error = %v", err)
+	}
+	defer st.Close()
+
+	box := sampleBox("ml-dev")
+	box.ExtraPorts = []int{3000, 8000}
+	box.TunnelURLs = map[int]string{
+		3773: "https://t3.modal.host",
+		3000: "https://app.modal.host",
+		8000: "https://api.modal.host",
+	}
+	box.Volumes = []types.VolumeMount{
+		{Name: "hf-cache", MountPath: "/home/dev/.cache/huggingface"},
+		{Name: "datasets", MountPath: "/data"},
+	}
+	box.RepoURL = "https://github.com/example/ml-repo.git"
+
+	if err := st.CreateBox(ctx, box); err != nil {
+		t.Fatalf("CreateBox error = %v", err)
+	}
+
+	got, err := st.GetBox(ctx, "ml-dev")
+	if err != nil {
+		t.Fatalf("GetBox error = %v", err)
+	}
+	if !reflect.DeepEqual(got.ExtraPorts, []int{3000, 8000}) {
+		t.Fatalf("ExtraPorts = %v, want [3000 8000]", got.ExtraPorts)
+	}
+	if !reflect.DeepEqual(got.TunnelURLs, box.TunnelURLs) {
+		t.Fatalf("TunnelURLs = %v, want %v", got.TunnelURLs, box.TunnelURLs)
+	}
+	if !reflect.DeepEqual(got.Volumes, box.Volumes) {
+		t.Fatalf("Volumes = %+v, want %+v", got.Volumes, box.Volumes)
+	}
+	if got.RepoURL != box.RepoURL {
+		t.Fatalf("RepoURL = %q, want %q", got.RepoURL, box.RepoURL)
+	}
+
+	// Snapshot CRUD
+	snap1 := &types.Snapshot{
+		ID:      "cuda-base",
+		ImageID: "im-cuda111",
+		BoxName: "ml-dev",
+		Note:    "pytorch + deps installed",
+	}
+	snap2 := &types.Snapshot{
+		ID:      "im-other222",
+		ImageID: "im-other222",
+		BoxName: "other-box",
+	}
+	if err := st.CreateSnapshot(ctx, snap1); err != nil {
+		t.Fatalf("CreateSnapshot(1) error = %v", err)
+	}
+	if err := st.CreateSnapshot(ctx, snap1); !errors.Is(err, types.ErrSnapshotExists) {
+		t.Fatalf("duplicate CreateSnapshot error = %v, want ErrSnapshotExists", err)
+	}
+	if err := st.CreateSnapshot(ctx, snap2); err != nil {
+		t.Fatalf("CreateSnapshot(2) error = %v", err)
+	}
+
+	byID, err := st.GetSnapshot(ctx, "cuda-base")
+	if err != nil || byID.ImageID != "im-cuda111" || byID.Note != "pytorch + deps installed" {
+		t.Fatalf("GetSnapshot by id = %+v, err=%v", byID, err)
+	}
+	byImageID, err := st.GetSnapshot(ctx, "im-cuda111")
+	if err != nil || byImageID.ID != "cuda-base" {
+		t.Fatalf("GetSnapshot by image_id = %+v, err=%v", byImageID, err)
+	}
+
+	allSnaps, err := st.ListSnapshots(ctx, "")
+	if err != nil || len(allSnaps) != 2 {
+		t.Fatalf("ListSnapshots('') len=%d, err=%v", len(allSnaps), err)
+	}
+	boxSnaps, err := st.ListSnapshots(ctx, "ml-dev")
+	if err != nil || len(boxSnaps) != 1 || boxSnaps[0].ID != "cuda-base" {
+		t.Fatalf("ListSnapshots('ml-dev') = %+v, err=%v", boxSnaps, err)
+	}
+
+	if err := st.DeleteSnapshot(ctx, "cuda-base"); err != nil {
+		t.Fatalf("DeleteSnapshot error = %v", err)
+	}
+	if _, err := st.GetSnapshot(ctx, "cuda-base"); !errors.Is(err, types.ErrSnapshotNotFound) {
+		t.Fatalf("GetSnapshot after delete err = %v, want ErrSnapshotNotFound", err)
+	}
+}

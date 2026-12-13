@@ -39,6 +39,7 @@ type ConfigBlockOptions struct {
 	KnownHostsPath string
 	ControlPath    string
 	User           string
+	ForwardAgent   bool
 }
 
 // RenderSSHConfigBlock renders the modalbox-managed OpenSSH config stanza.
@@ -91,6 +92,9 @@ func renderSSHConfigBlockForOS(opts ConfigBlockOptions, goos string) string {
 	if identityFile != "" {
 		b.WriteString("  IdentityFile " + quoteSSHConfigPath(identityFile) + "\n")
 		b.WriteString("  IdentitiesOnly yes\n")
+	}
+	if opts.ForwardAgent {
+		b.WriteString("  ForwardAgent yes\n")
 	}
 	b.WriteString(SSHConfigEndMarker + "\n")
 	return b.String()

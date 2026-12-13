@@ -55,6 +55,9 @@ func TestDockerfileContainsRequiredDirectives(t *testing.T) {
 		"/var/lock/modalbox",
 		"chown dev:docker /var/lock/modalbox",
 		"chmod 0775 /var/lock/modalbox",
+		"/etc/profile.d/modalbox.sh",
+		"/home/dev/.bashrc",
+		"[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env",
 		"/usr/local/bin/modalbox-init",
 		`WORKDIR /home/dev/workspace`,
 		`ENTRYPOINT ["/usr/local/bin/modalbox-init"]`,
@@ -75,6 +78,10 @@ func TestInitScriptContainsRequiredBehaviors(t *testing.T) {
 		"MODALBOX_SERVICES",
 		"MODALBOX_PORT",
 		"MODALBOX_SSH_PUBKEY",
+		"MODALBOX_USER_ENV_B64",
+		"setup_user_env",
+		".modalbox_env",
+		"unset ENV_USER_ENV_B64 MODALBOX_USER_ENV_B64",
 		"authorized_keys",
 		"/run/sshd",
 		"/var/lock/modalbox",
@@ -95,6 +102,102 @@ func TestInitScriptContainsRequiredBehaviors(t *testing.T) {
 		if !strings.Contains(image.InitScript, want) {
 			t.Errorf("init.sh missing expected behavior/marker: %q", want)
 		}
+	}
+
+	// Verify persist_config does NOT persist MODALBOX_USER_ENV_B64 into /etc/modalbox/config.env.
+	const persistStart = "persist_config() {"
+	startIdx := strings.Index(image.InitScript, persistStart)
+	if startIdx < 0 {
+		t.Fatal("could not find persist_config in init.sh")
+	}
+	endIdx := strings.Index(image.InitScript[startIdx:], "\n}\n")
+	if endIdx < 0 {
+		t.Fatal("could not find end of persist_config in init.sh")
+	}
+	persistBody := image.InitScript[startIdx : startIdx+endIdx]
+	if strings.Contains(persistBody, "USER_ENV") {
+		t.Errorf("persist_config must NOT store MODALBOX_USER_ENV_B64 in config.env:\n%s", persistBody)
+	}
+}
+
+func TestInitScriptBashSyntaxAndUserEnvDecode(t *testing.T) {
+	bashBin, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found on PATH")
+	}
+
+	initPath := filepath.Join(t.TempDir(), "init.sh")
+	if err := os.WriteFile(initPath, []byte(image.InitScript), 0o700); err != nil {
+		t.Fatalf("write init.sh: %v", err)
+	}
+	if out, err := exec.Command(bashBin, "-n", initPath).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n init.sh failed: %v\n%s", err, string(out))
+	}
+
+	// Extract setup_user_env() and verify it decodes MODALBOX_USER_ENV_B64 with 0600 perms,
+	// prepends the .modalbox_env hook before .bashrc's interactive guard, and unsets env vars.
+	const fnStart = "setup_user_env() {"
+	sIdx := strings.Index(image.InitScript, fnStart)
+	if sIdx < 0 {
+		t.Fatal("setup_user_env not found in init.sh")
+	}
+	eIdx := strings.Index(image.InitScript[sIdx:], "\n}\n")
+	if eIdx < 0 {
+		t.Fatal("end of setup_user_env not found in init.sh")
+	}
+	fnSrc := image.InitScript[sIdx : sIdx+eIdx+3]
+
+	devHome := t.TempDir()
+	origBashrc := "case $- in\n  *i*) ;;\n    *) return;;\nesac\necho interactive\n"
+	bashrcPath := filepath.Join(devHome, ".bashrc")
+	if err := os.WriteFile(bashrcPath, []byte(origBashrc), 0o644); err != nil {
+		t.Fatalf("write .bashrc: %v", err)
+	}
+
+	wantPayload := "export API_KEY='secret-val'\n"
+	encoded := base64.StdEncoding.EncodeToString([]byte(wantPayload))
+
+	harness := strings.Join([]string{
+		"set -euo pipefail",
+		fmt.Sprintf("DEV_USER='nonexistent_modalbox_test_user'"),
+		fmt.Sprintf("DEV_HOME=%q", devHome),
+		"ENV_USER_ENV_B64=\"${MODALBOX_USER_ENV_B64:-}\"",
+		fnSrc,
+		"setup_user_env",
+		"if [ -n \"${ENV_USER_ENV_B64:-}\" ] || [ -n \"${MODALBOX_USER_ENV_B64:-}\" ]; then echo 'env vars not unset' >&2; exit 1; fi",
+	}, "\n")
+
+	cmd := exec.Command(bashBin, "-c", harness)
+	cmd.Env = append(os.Environ(), "MODALBOX_USER_ENV_B64="+encoded)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("setup_user_env harness failed: %v\n%s", err, string(out))
+	}
+
+	envPath := filepath.Join(devHome, ".modalbox_env")
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read .modalbox_env: %v", err)
+	}
+	if string(data) != wantPayload {
+		t.Fatalf(".modalbox_env = %q, want %q", string(data), wantPayload)
+	}
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat .modalbox_env: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf(".modalbox_env permissions = %04o, want 0600", perm)
+	}
+
+	rcData, err := os.ReadFile(bashrcPath)
+	if err != nil {
+		t.Fatalf("read .bashrc: %v", err)
+	}
+	rcStr := string(rcData)
+	hookIdx := strings.Index(rcStr, "[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env")
+	guardIdx := strings.Index(rcStr, "case $- in")
+	if hookIdx < 0 || guardIdx < 0 || hookIdx > guardIdx {
+		t.Fatalf(".bashrc hook must appear BEFORE interactive guard:\n%s", rcStr)
 	}
 }
 

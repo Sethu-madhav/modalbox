@@ -88,6 +88,17 @@ func formatPairOutput(box *types.Box, cfg *types.Config) string {
 	if box.AuthToken != "" && box.TunnelURL != "" {
 		fmt.Fprintf(&b, "   Direct check:     curl -H \"Authorization: Bearer %s\" %s/_modalbox/health\n", box.AuthToken, strings.TrimRight(box.TunnelURL, "/"))
 	}
+	if len(box.ExtraPorts) > 0 {
+		b.WriteString("   Preview Ports:\n")
+		for _, p := range box.ExtraPorts {
+			line := fmt.Sprintf("     :%d -> %s", p, proxy.BoxPortProxyURL(box.Name, p, cfg))
+			if direct := box.TunnelURLForPort(p); direct != "" {
+				line += fmt.Sprintf(" (tunnel: %s)", direct)
+			}
+			b.WriteString(line + "\n")
+		}
+		fmt.Fprintf(&b, "   Inspect all:      modalbox ports %s\n", box.Name)
+	}
 	b.WriteString("\n")
 
 	// 4. Cursor / VS Code Remote-SSH
@@ -101,6 +112,7 @@ func formatPairOutput(box *types.Box, cfg *types.Config) string {
 	b.WriteString("   ------------------------\n")
 	fmt.Fprintf(&b, "   Claude Code: modalbox ssh %s -- claude\n", box.Name)
 	fmt.Fprintf(&b, "   Codex CLI:   modalbox ssh %s -- codex\n", box.Name)
+	b.WriteString("\nTip: Auto-configure clients with `modalbox setup claude-desktop` or `modalbox setup claude-code` (or `modalbox setup all`).\n")
 
 	return b.String()
 }

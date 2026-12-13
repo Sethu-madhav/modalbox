@@ -14,6 +14,13 @@ set -euo pipefail
 mkdir -p /home/dev/.ssh /etc/modalbox /run/sshd
 chmod 700 /home/dev/.ssh
 
+if [ -n "${MODALBOX_USER_ENV_B64:-}" ]; then
+  ( umask 077 && printf '%s' "$MODALBOX_USER_ENV_B64" | base64 -d > /home/dev/.modalbox_env )
+  chmod 600 /home/dev/.modalbox_env
+  chown dev:dev /home/dev/.modalbox_env || true
+  unset MODALBOX_USER_ENV_B64
+fi
+
 if [ "${1:-}" = "--bootstrap" ]; then
   if [ -n "${MODALBOX_SSH_PUBKEY:-}" ]; then
     printf '%s\n' "$MODALBOX_SSH_PUBKEY" > /home/dev/.ssh/authorized_keys
@@ -127,8 +134,11 @@ func DefaultImageCommands(initScript, dockerLazyScript string) []string {
 			"'AcceptEnv LANG LC_*' " +
 			"> /etc/ssh/sshd_config.d/modalbox.conf " +
 			"&& ssh-keygen -A && /usr/sbin/sshd -t",
-		"RUN printf '%s\\n' 'export PATH=\"/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH}\"' > /etc/profile.d/modalbox.sh " +
-			"&& chmod 0644 /etc/profile.d/modalbox.sh",
+		"RUN printf '%s\\n' 'export PATH=\"/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH}\"' '[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env' > /etc/profile.d/modalbox.sh " +
+			"&& chmod 0644 /etc/profile.d/modalbox.sh " +
+			"&& { printf '%s\\n' 'export PATH=\"/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH}\"' '[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env'; [ -f /home/dev/.bashrc ] && cat /home/dev/.bashrc || true; } > /home/dev/.bashrc.tmp " +
+			"&& mv /home/dev/.bashrc.tmp /home/dev/.bashrc " +
+			"&& chown dev:dev /home/dev/.bashrc",
 		"RUN npm install -g --prefix /usr/local @anthropic-ai/claude-code @openai/codex " +
 			"&& (npm install -g --prefix /usr/local t3 || true) " +
 			"&& (npm cache clean --force || true) " +

@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"modalbox/internal/types"
@@ -243,6 +244,204 @@ func TestResolveCreateOptsDefaultsAndGuardrails(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, _, err := ResolveCreateOpts(tc.opts); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("ResolveCreateOpts(%s) error = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestResolveCreateOptsVolumesPortsRepoAndEnv(t *testing.T) {
+	inEnv := map[string]string{"API_KEY": "secret-1", "DEBUG": "1"}
+	resolved, _, err := ResolveCreateOpts(types.CreateOpts{
+		Name:          "work",
+		Profile:       types.ProfileDev,
+		EncryptedPort: 3773,
+		ExtraPorts:    []int{8080, 3000, 3773, 3000, 5173},
+		Volumes: []types.VolumeMount{
+			{Name: " hf-cache ", MountPath: "/home/dev/.cache/huggingface/"},
+			{Name: "hf-cache", MountPath: "/home/dev/.cache/huggingface"}, // exact duplicate -> deduplicated
+			{Name: "datasets", MountPath: "/mnt/data/../datasets/"},       // cleaned to /mnt/datasets
+		},
+		RepoURL: "https://github.com/example/my-repo.git",
+		EnvVars: inEnv,
+	})
+	if err != nil {
+		t.Fatalf("ResolveCreateOpts valid extras error = %v", err)
+	}
+
+	wantPorts := []int{3000, 5173, 8080}
+	if !reflect.DeepEqual(resolved.ExtraPorts, wantPorts) {
+		t.Fatalf("ExtraPorts = %v, want %v", resolved.ExtraPorts, wantPorts)
+	}
+	wantAllPorts := []int{3773, 3000, 5173, 8080}
+	if !reflect.DeepEqual(resolved.AllPorts(), wantAllPorts) {
+		t.Fatalf("AllPorts() = %v, want %v", resolved.AllPorts(), wantAllPorts)
+	}
+
+	wantVols := []types.VolumeMount{
+		{Name: "hf-cache", MountPath: "/home/dev/.cache/huggingface"},
+		{Name: "datasets", MountPath: "/mnt/datasets"},
+	}
+	if !reflect.DeepEqual(resolved.Volumes, wantVols) {
+		t.Fatalf("Volumes = %+v, want %+v", resolved.Volumes, wantVols)
+	}
+	if resolved.RepoURL != "https://github.com/example/my-repo.git" {
+		t.Fatalf("RepoURL = %q", resolved.RepoURL)
+	}
+	// Mutating caller's map must not mutate resolved.EnvVars.
+	inEnv["API_KEY"] = "mutated"
+	if resolved.EnvVars["API_KEY"] != "secret-1" {
+		t.Fatalf("resolved.EnvVars was not cloned: %+v", resolved.EnvVars)
+	}
+
+	// Verify all supported RepoURL schemes succeed.
+	validRepos := []string{
+		"https://github.com/org/repo.git",
+		"http://git.internal:8080/org/repo",
+		"ssh://git@github.com/org/repo.git",
+		"git@github.com:org/repo.git",
+		"git@gitlab.com:group/sub/repo",
+	}
+	for _, u := range validRepos {
+		res, _, err := ResolveCreateOpts(types.CreateOpts{Name: "repo-ok", RepoURL: u})
+		if err != nil {
+			t.Errorf("ResolveCreateOpts(RepoURL=%q) unexpected error = %v", u, err)
+		}
+		if res.RepoURL != u {
+			t.Errorf("resolved.RepoURL = %q, want %q", res.RepoURL, u)
+		}
+	}
+
+	// ExtraPorts containing only primary port resolves to nil.
+	onlyPrimary, _, err := ResolveCreateOpts(types.CreateOpts{
+		Name:       "primary-only",
+		ExtraPorts: []int{types.DefaultEncryptedPort},
+	})
+	if err != nil {
+		t.Fatalf("ResolveCreateOpts(only primary extra port) error = %v", err)
+	}
+	if len(onlyPrimary.ExtraPorts) != 0 {
+		t.Fatalf("ExtraPorts = %v, want empty", onlyPrimary.ExtraPorts)
+	}
+
+	// Validation rejection cases.
+	errorCases := []struct {
+		name string
+		opts types.CreateOpts
+	}{
+		{
+			name: "duplicate volume mount path across different volumes",
+			opts: types.CreateOpts{
+				Name: "dup-vol",
+				Volumes: []types.VolumeMount{
+					{Name: "vol-a", MountPath: "/mnt/shared/"},
+					{Name: "vol-b", MountPath: "/mnt/shared"},
+				},
+			},
+		},
+		{
+			name: "reserved volume mount path",
+			opts: types.CreateOpts{
+				Name:    "res-vol",
+				Volumes: []types.VolumeMount{{Name: "vol-a", MountPath: "/etc"}},
+			},
+		},
+		{
+			name: "relative volume mount path",
+			opts: types.CreateOpts{
+				Name:    "rel-vol",
+				Volumes: []types.VolumeMount{{Name: "vol-a", MountPath: "relative/dir"}},
+			},
+		},
+		{
+			name: "invalid volume name",
+			opts: types.CreateOpts{
+				Name:    "bad-vol",
+				Volumes: []types.VolumeMount{{Name: "bad name!", MountPath: "/data"}},
+			},
+		},
+		{
+			name: "extra port zero",
+			opts: types.CreateOpts{
+				Name:       "port-zero",
+				ExtraPorts: []int{0},
+			},
+		},
+		{
+			name: "extra port negative",
+			opts: types.CreateOpts{
+				Name:       "port-neg",
+				ExtraPorts: []int{-80},
+			},
+		},
+		{
+			name: "extra port above 65535",
+			opts: types.CreateOpts{
+				Name:       "port-high",
+				ExtraPorts: []int{65536},
+			},
+		},
+		{
+			name: "repo URL leading dash option injection",
+			opts: types.CreateOpts{
+				Name:    "repo-dash",
+				RepoURL: "--upload-pack=sh",
+			},
+		},
+		{
+			name: "repo URL with whitespace",
+			opts: types.CreateOpts{
+				Name:    "repo-space",
+				RepoURL: "https://github.com/org/my repo.git",
+			},
+		},
+		{
+			name: "repo URL with newline",
+			opts: types.CreateOpts{
+				Name:    "repo-nl",
+				RepoURL: "https://github.com/org/repo.git\nid",
+			},
+		},
+		{
+			name: "repo URL unsupported file scheme",
+			opts: types.CreateOpts{
+				Name:    "repo-file",
+				RepoURL: "file:///etc/passwd",
+			},
+		},
+		{
+			name: "repo URL missing host",
+			opts: types.CreateOpts{
+				Name:    "repo-nohost",
+				RepoURL: "https://",
+			},
+		},
+		{
+			name: "repo URL malformed git@",
+			opts: types.CreateOpts{
+				Name:    "repo-badgit",
+				RepoURL: "git@github.com:",
+			},
+		},
+		{
+			name: "reserved MODALBOX_* in EnvVars",
+			opts: types.CreateOpts{
+				Name:    "env-reserved",
+				EnvVars: map[string]string{"MODALBOX_AUTH_TOKEN": "override"},
+			},
+		},
+		{
+			name: "invalid identifier in EnvVars",
+			opts: types.CreateOpts{
+				Name:    "env-badkey",
+				EnvVars: map[string]string{"123_BAD": "x"},
+			},
+		},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := ResolveCreateOpts(tc.opts); !errors.Is(err, types.ErrInvalidConfig) {
+				t.Fatalf("ResolveCreateOpts(%s) error = %v, want %v", tc.name, err, types.ErrInvalidConfig)
 			}
 		})
 	}

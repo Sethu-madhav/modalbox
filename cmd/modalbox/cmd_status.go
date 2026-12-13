@@ -121,6 +121,15 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	fmt.Fprintf(w, "GPU:          %s\n", gpu)
 	fmt.Fprintf(w, "Idle Timeout: %s\n", formatDurationShort(box.IdleSecs))
 	fmt.Fprintf(w, "Services:     %s\n", services)
+	if len(box.Volumes) > 0 {
+		fmt.Fprintf(w, "Volumes:      %s\n", formatVolumeMounts(box.Volumes))
+	}
+	if len(box.ExtraPorts) > 0 {
+		fmt.Fprintf(w, "Extra Ports:  %s\n", formatPortList(box.ExtraPorts))
+	}
+	if box.RepoURL != "" {
+		fmt.Fprintf(w, "Repo:         %s\n", box.RepoURL)
+	}
 	fmt.Fprintf(w, "SSH Host:     %s\n", box.SSHHost())
 	fmt.Fprintf(w, "Proxy URL:    %s\n", proxyURL)
 	if box.TunnelURL != "" {

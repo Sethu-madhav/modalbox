@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -22,14 +24,18 @@ import (
 // --- Mocks ---
 
 type memStore struct {
-	mu     sync.Mutex
-	boxes  map[string]*types.Box
-	events []*types.Event
-	nextID int64
+	mu        sync.Mutex
+	boxes     map[string]*types.Box
+	snapshots map[string]*types.Snapshot
+	events    []*types.Event
+	nextID    int64
 }
 
 func newMemStore() *memStore {
-	return &memStore{boxes: make(map[string]*types.Box)}
+	return &memStore{
+		boxes:     make(map[string]*types.Box),
+		snapshots: make(map[string]*types.Snapshot),
+	}
 }
 
 func cloneBox(b *types.Box) *types.Box {
@@ -39,6 +45,21 @@ func cloneBox(b *types.Box) *types.Box {
 	cp := *b
 	if b.Services != nil {
 		cp.Services = append([]string(nil), b.Services...)
+	}
+	if b.Secrets != nil {
+		cp.Secrets = append([]string(nil), b.Secrets...)
+	}
+	if b.ExtraPorts != nil {
+		cp.ExtraPorts = append([]int(nil), b.ExtraPorts...)
+	}
+	if b.TunnelURLs != nil {
+		cp.TunnelURLs = make(map[int]string, len(b.TunnelURLs))
+		for k, v := range b.TunnelURLs {
+			cp.TunnelURLs[k] = v
+		}
+	}
+	if b.Volumes != nil {
+		cp.Volumes = append([]types.VolumeMount(nil), b.Volumes...)
 	}
 	return &cp
 }
@@ -98,8 +119,75 @@ func (s *memStore) UpdateBoxStatus(_ context.Context, name string, status types.
 func (s *memStore) DeleteBox(_ context.Context, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.boxes[name]; !ok {
+		return types.ErrBoxNotFound
+	}
 	delete(s.boxes, name)
 	return nil
+}
+
+func (s *memStore) CreateSnapshot(_ context.Context, snap *types.Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshots == nil {
+		s.snapshots = make(map[string]*types.Snapshot)
+	}
+	id := strings.TrimSpace(snap.ID)
+	if id == "" {
+		id = strings.TrimSpace(snap.ImageID)
+	}
+	if _, exists := s.snapshots[id]; exists {
+		return types.ErrSnapshotExists
+	}
+	cp := *snap
+	cp.ID = id
+	s.snapshots[id] = &cp
+	return nil
+}
+
+func (s *memStore) GetSnapshot(_ context.Context, idOrImageID string) (*types.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap, ok := s.snapshots[idOrImageID]; ok {
+		cp := *snap
+		return &cp, nil
+	}
+	for _, snap := range s.snapshots {
+		if snap.ImageID == idOrImageID {
+			cp := *snap
+			return &cp, nil
+		}
+	}
+	return nil, types.ErrSnapshotNotFound
+}
+
+func (s *memStore) ListSnapshots(_ context.Context, boxName string) ([]*types.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*types.Snapshot, 0, len(s.snapshots))
+	for _, snap := range s.snapshots {
+		if boxName == "" || snap.BoxName == boxName {
+			cp := *snap
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (s *memStore) DeleteSnapshot(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.snapshots[id]; ok {
+		delete(s.snapshots, id)
+		return nil
+	}
+	for k, snap := range s.snapshots {
+		if snap.ImageID == id {
+			delete(s.snapshots, k)
+			return nil
+		}
+	}
+	return types.ErrSnapshotNotFound
 }
 
 func (s *memStore) LogEvent(_ context.Context, boxName string, event types.EventType, detail string) error {
@@ -140,11 +228,13 @@ type mockLifecycle struct {
 	createdOpts    []types.CreateOpts
 	ensureCalls    int
 	pauseCalls     int
+	snapshotCalls  int
 	refreshCalls   int
 	terminateCalls int
 	terminated     []*types.Box
 	terminateF     func(ctx context.Context, box *types.Box) error
 	ensureRunningF func(ctx context.Context, box *types.Box) (*types.Box, error)
+	snapshotF      func(ctx context.Context, box *types.Box) (string, error)
 	execStreamF    func(ctx context.Context, box *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error)
 	refreshStatus  types.BoxStatus
 	execCmds       [][]string
@@ -163,6 +253,12 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 		rt = types.RuntimeGVisor
 	}
 	now := time.Now().UTC()
+	tunnelURLs := map[int]string{
+		types.DefaultEncryptedPort: "https://" + opts.Name + ".modal.host",
+	}
+	for _, p := range opts.ExtraPorts {
+		tunnelURLs[p] = fmt.Sprintf("https://%s-%d.modal.host", opts.Name, p)
+	}
 	return &types.Box{
 		Name:          opts.Name,
 		SandboxID:     "sx-" + opts.Name,
@@ -171,9 +267,14 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 		GPU:           opts.GPU,
 		IdleSecs:      opts.IdleSecs,
 		EncryptedPort: types.DefaultEncryptedPort,
+		ExtraPorts:    append([]int(nil), opts.ExtraPorts...),
 		TunnelURL:     "https://" + opts.Name + ".modal.host",
+		TunnelURLs:    tunnelURLs,
 		AuthToken:     "tok-" + opts.Name,
-		Services:      opts.Services,
+		Services:      append([]string(nil), opts.Services...),
+		Secrets:       append([]string(nil), opts.Secrets...),
+		Volumes:       append([]types.VolumeMount(nil), opts.Volumes...),
+		RepoURL:       opts.RepoURL,
 		Status:        types.StatusRunning,
 		CreatedAt:     now,
 		LastActiveAt:  now,
@@ -201,6 +302,17 @@ func (m *mockLifecycle) Pause(_ context.Context, box *types.Box) (*types.Box, er
 	cp := cloneBox(box)
 	cp.Status = types.StatusPaused
 	return cp, nil
+}
+
+func (m *mockLifecycle) Snapshot(ctx context.Context, box *types.Box) (string, error) {
+	m.mu.Lock()
+	m.snapshotCalls++
+	fn := m.snapshotF
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, box)
+	}
+	return "im-snap-" + box.Name, nil
 }
 
 func (m *mockLifecycle) Terminate(ctx context.Context, box *types.Box) error {
@@ -379,7 +491,7 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 		t.Fatalf("ping failed or misaligned reply: id=%s err=%+v", string(resp.ID), resp.Error)
 	}
 
-	// 4. tools/list -> all 6 tools present
+	// 4. tools/list -> all 8 tools present
 	resp = sendStdio(t, inW, br, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      3,
@@ -399,6 +511,8 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 		"modalbox_pause",
 		"modalbox_exec",
 		"modalbox_status",
+		"modalbox_snapshot",
+		"modalbox_rm",
 	}
 	gotTools := make([]string, 0, len(listRes.Tools))
 	for _, td := range listRes.Tools {
@@ -465,7 +579,7 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 	if len(listed) != 1 {
 		t.Fatalf("expected 1 listed box, got %d", len(listed))
 	}
-	for _, field := range []string{"name", "profile", "gpu", "status", "ssh_host", "proxy_url", "last_active_at"} {
+	for _, field := range []string{"name", "profile", "gpu", "status", "ssh_host", "proxy_url", "estimated_hourly_usd", "last_active_at"} {
 		if _, ok := listed[0][field]; !ok {
 			t.Errorf("modalbox_list item missing required field %q: %+v", field, listed[0])
 		}
@@ -939,5 +1053,363 @@ func TestMCPExecStaleRunningStatusAutoWakeRetry(t *testing.T) {
 	}
 	if len(events) == 0 || events[0].Event != types.EventWoken {
 		t.Fatalf("expected EventWoken logged, got %+v", events)
+	}
+}
+
+func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
+	store := newMemStore()
+	lc := &mockLifecycle{}
+	cfg := &types.Config{
+		TailscaleDomain: "tail99.ts.net",
+		ProxyAddr:       "127.0.0.1:4321",
+		AppName:         "modalbox",
+	}
+	srv := NewServerWithOptions(store, lc, cfg, WithPublicKeyProvider(func(_ *types.Config) (string, error) {
+		return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey", nil
+	}))
+
+	// 1. Create with volumes, ports, repo, and GPU -> checks opts and enriched boxSummary.
+	res := srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{
+		"name": "mlbox",
+		"profile": "gpu",
+		"gpu": "L4",
+		"volumes": ["hf-cache:/home/dev/.cache/huggingface/", "datasets:/data"],
+		"ports": [3000, 8888, 3000, 3773],
+		"repo": "https://github.com/acme/ml-repo.git"
+	}`))
+	if res.IsError {
+		t.Fatalf("modalbox_create failed: %s", res.Content[0].Text)
+	}
+
+	var summary boxSummary
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &summary); err != nil {
+		t.Fatalf("unmarshal boxSummary: %v", err)
+	}
+	if !reflect.DeepEqual(summary.ExtraPorts, []int{3000, 8888}) {
+		t.Fatalf("ExtraPorts = %v, want [3000 8888]", summary.ExtraPorts)
+	}
+	wantPreview := map[int]string{
+		3000: "https://mlbox-3000.tail99.ts.net",
+		8888: "https://mlbox-8888.tail99.ts.net",
+	}
+	if !reflect.DeepEqual(summary.PreviewURLs, wantPreview) {
+		t.Fatalf("PreviewURLs = %v, want %v", summary.PreviewURLs, wantPreview)
+	}
+	wantVolumes := []types.VolumeMount{
+		{Name: "hf-cache", MountPath: "/home/dev/.cache/huggingface"},
+		{Name: "datasets", MountPath: "/data"},
+	}
+	if !reflect.DeepEqual(summary.Volumes, wantVolumes) {
+		t.Fatalf("Volumes = %+v, want %+v", summary.Volumes, wantVolumes)
+	}
+	if summary.RepoURL != "https://github.com/acme/ml-repo.git" {
+		t.Fatalf("RepoURL = %q, want repo url", summary.RepoURL)
+	}
+	if summary.EstimatedHourlyUSD != 0.80 {
+		t.Fatalf("EstimatedHourlyUSD = %v, want 0.80", summary.EstimatedHourlyUSD)
+	}
+
+	lc.mu.Lock()
+	gotOpts := lc.createdOpts[0]
+	lc.mu.Unlock()
+	if !reflect.DeepEqual(gotOpts.ExtraPorts, []int{3000, 8888}) || !reflect.DeepEqual(gotOpts.Volumes, wantVolumes) || gotOpts.RepoURL != "https://github.com/acme/ml-repo.git" {
+		t.Fatalf("CreateOpts mismatch: %+v", gotOpts)
+	}
+
+	// 2. Invalid volume or out-of-range port returns tool error before calling lifecycle.Create.
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"badvol","volumes":["vol:/etc"]}`))
+	if !res.IsError {
+		t.Fatal("expected error for reserved volume mount /etc")
+	}
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"badport","ports":[70000]}`))
+	if !res.IsError {
+		t.Fatal("expected error for port 70000")
+	}
+
+	// 3. `from` with direct im-... image ID.
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-img","from":"im-direct-999"}`))
+	if res.IsError {
+		t.Fatalf("create from im-... failed: %s", res.Content[0].Text)
+	}
+	lc.mu.Lock()
+	if got := lc.createdOpts[len(lc.createdOpts)-1].Image; got != "im-direct-999" {
+		lc.mu.Unlock()
+		t.Fatalf("from im-... opts.Image = %q, want im-direct-999", got)
+	}
+	lc.mu.Unlock()
+
+	// 4. `from` with saved snapshot ID in store.
+	_ = store.CreateSnapshot(context.Background(), &types.Snapshot{
+		ID:        "py312-clean",
+		ImageID:   "im-snap-py312",
+		BoxName:   "mlbox",
+		Note:      "base env",
+		CreatedAt: time.Now().UTC(),
+	})
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-snap","from":"py312-clean"}`))
+	if res.IsError {
+		t.Fatalf("create from snapshot failed: %s", res.Content[0].Text)
+	}
+	lc.mu.Lock()
+	if got := lc.createdOpts[len(lc.createdOpts)-1].Image; got != "im-snap-py312" {
+		lc.mu.Unlock()
+		t.Fatalf("from snapshot opts.Image = %q, want im-snap-py312", got)
+	}
+	snapCallsAfterSnap := lc.snapshotCalls
+	lc.mu.Unlock()
+	if snapCallsAfterSnap != 0 {
+		t.Fatalf("expected 0 lifecycle.Snapshot calls when cloning saved snapshot, got %d", snapCallsAfterSnap)
+	}
+
+	// 5. `from` with paused box that already has SnapshotImageID -> uses it without calling lifecycle.Snapshot.
+	_ = store.CreateBox(context.Background(), &types.Box{
+		Name:            "paused-src",
+		SandboxID:       "sb-paused",
+		Profile:         types.ProfileGPU,
+		GPU:             "T4",
+		Status:          types.StatusPaused,
+		SnapshotImageID: "im-paused-saved-77",
+	})
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-paused","from":"paused-src"}`))
+	if res.IsError {
+		t.Fatalf("create from paused box failed: %s", res.Content[0].Text)
+	}
+	lc.mu.Lock()
+	if got := lc.createdOpts[len(lc.createdOpts)-1].Image; got != "im-paused-saved-77" {
+		lc.mu.Unlock()
+		t.Fatalf("from paused box opts.Image = %q, want im-paused-saved-77", got)
+	}
+	snapCallsAfterPaused := lc.snapshotCalls
+	lc.mu.Unlock()
+	if snapCallsAfterPaused != 0 {
+		t.Fatalf("expected 0 lifecycle.Snapshot calls for paused box with SnapshotImageID, got %d", snapCallsAfterPaused)
+	}
+
+	// 6. `from` with running box -> calls lifecycle.Snapshot(ctx, srcBox) and uses returned image ID!
+	lc.mu.Lock()
+	lc.snapshotF = func(_ context.Context, box *types.Box) (string, error) {
+		return "im-live-clone-" + box.Name, nil
+	}
+	lc.mu.Unlock()
+
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-live","from":"mlbox"}`))
+	if res.IsError {
+		t.Fatalf("create from running box failed: %s", res.Content[0].Text)
+	}
+	lc.mu.Lock()
+	if got := lc.createdOpts[len(lc.createdOpts)-1].Image; got != "im-live-clone-mlbox" {
+		lc.mu.Unlock()
+		t.Fatalf("from live box opts.Image = %q, want im-live-clone-mlbox", got)
+	}
+	snapCallsAfterLive := lc.snapshotCalls
+	lc.mu.Unlock()
+	if snapCallsAfterLive != 1 {
+		t.Fatalf("expected 1 lifecycle.Snapshot call for running source box, got %d", snapCallsAfterLive)
+	}
+
+	// 7. `from` with unknown source -> returns clear tool error.
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-missing","from":"does-not-exist"}`))
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "does-not-exist") {
+		t.Fatalf("expected missing source error, got %+v", res)
+	}
+}
+
+func TestMCPSnapshotTool(t *testing.T) {
+	store := newMemStore()
+	_ = store.CreateBox(context.Background(), &types.Box{
+		Name:      "api",
+		SandboxID: "sx-api",
+		Profile:   types.ProfileDev,
+		Status:    types.StatusRunning,
+	})
+
+	lc := &mockLifecycle{
+		snapshotF: func(_ context.Context, box *types.Box) (string, error) {
+			return "im-modal-abc123", nil
+		},
+	}
+	srv := NewServer(store, lc, nil)
+
+	// 1. Snapshot with explicit label and note.
+	res := srv.callTool(context.Background(), "modalbox_snapshot", json.RawMessage(`{
+		"name": "api",
+		"label": "pre-migration",
+		"note": "before postgres upgrade"
+	}`))
+	if res.IsError {
+		t.Fatalf("modalbox_snapshot failed: %s", res.Content[0].Text)
+	}
+
+	var out snapshotOutput
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal snapshotOutput: %v", err)
+	}
+	if out.ID != "pre-migration" || out.ImageID != "im-modal-abc123" || out.BoxName != "api" || out.Note != "before postgres upgrade" {
+		t.Fatalf("unexpected snapshotOutput: %+v", out)
+	}
+	if !strings.Contains(out.CloneCommand, "--from pre-migration") {
+		t.Fatalf("unexpected clone_command: %q", out.CloneCommand)
+	}
+
+	persisted, err := store.GetSnapshot(context.Background(), "pre-migration")
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	if persisted.ImageID != "im-modal-abc123" || persisted.BoxName != "api" || persisted.Note != "before postgres upgrade" {
+		t.Fatalf("persisted snapshot mismatch: %+v", persisted)
+	}
+
+	events, err := store.ListEvents(context.Background(), "api", 5)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if len(events) == 0 || events[0].Event != types.EventSnapshot {
+		t.Fatalf("expected EventSnapshot logged, got %+v", events)
+	}
+
+	// 2. Duplicate label fails cleanly before taking another snapshot.
+	res = srv.callTool(context.Background(), "modalbox_snapshot", json.RawMessage(`{"name":"api","label":"pre-migration"}`))
+	if !res.IsError {
+		t.Fatal("expected error for duplicate snapshot label")
+	}
+	lc.mu.Lock()
+	callsAfterDup := lc.snapshotCalls
+	lc.mu.Unlock()
+	if callsAfterDup != 1 {
+		t.Fatalf("lifecycle.Snapshot called %d times after duplicate label, want 1", callsAfterDup)
+	}
+
+	// 3. Snapshot without label defaults ID to returned im-... image ID.
+	lc.mu.Lock()
+	lc.snapshotF = func(_ context.Context, _ *types.Box) (string, error) {
+		return "im-modal-default-456", nil
+	}
+	lc.mu.Unlock()
+
+	res = srv.callTool(context.Background(), "modalbox_snapshot", json.RawMessage(`{"name":"api"}`))
+	if res.IsError {
+		t.Fatalf("modalbox_snapshot default label failed: %s", res.Content[0].Text)
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal default snapshotOutput: %v", err)
+	}
+	if out.ID != "im-modal-default-456" || out.ImageID != "im-modal-default-456" {
+		t.Fatalf("expected ID to default to im-modal-default-456, got %+v", out)
+	}
+}
+
+func TestMCPRmTool(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("MODALBOX_DIR", stateDir)
+
+	knownHostsPath := filepath.Join(stateDir, "known_hosts")
+	initialKnownHosts := "modalbox-victim ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVictim\n" +
+		"modalbox-keep ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeep\n" +
+		"modalbox-forced ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIForced\n"
+	if err := os.WriteFile(knownHostsPath, []byte(initialKnownHosts), 0o600); err != nil {
+		t.Fatalf("write known_hosts: %v", err)
+	}
+
+	store := newMemStore()
+	_ = store.CreateBox(context.Background(), &types.Box{
+		Name:      "victim",
+		SandboxID: "sx-victim",
+		Profile:   types.ProfileDev,
+		Status:    types.StatusRunning,
+	})
+	_ = store.CreateBox(context.Background(), &types.Box{
+		Name:      "forced",
+		SandboxID: "sx-forced",
+		Profile:   types.ProfileDev,
+		Status:    types.StatusRunning,
+	})
+
+	lc := &mockLifecycle{}
+	srv := NewServer(store, lc, nil)
+
+	// 1. Missing confirm -> rejected without calling Terminate or deleting box.
+	res := srv.callTool(context.Background(), "modalbox_rm", json.RawMessage(`{"name":"victim"}`))
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "confirm: true") {
+		t.Fatalf("expected confirm required error, got %+v", res)
+	}
+
+	// 2. Explicit confirm: false -> rejected without calling Terminate or deleting box.
+	res = srv.callTool(context.Background(), "modalbox_rm", json.RawMessage(`{"name":"victim","confirm":false}`))
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "confirm: true") {
+		t.Fatalf("expected confirm: false error, got %+v", res)
+	}
+	lc.mu.Lock()
+	if lc.terminateCalls != 0 {
+		lc.mu.Unlock()
+		t.Fatalf("Terminate called %d times without confirm: true, want 0", lc.terminateCalls)
+	}
+	lc.mu.Unlock()
+
+	// 3. confirm: true succeeds, terminates sandbox, deletes from store, cleans known_hosts, logs EventRemoved.
+	res = srv.callTool(context.Background(), "modalbox_rm", json.RawMessage(`{"name":"victim","confirm":true}`))
+	if res.IsError {
+		t.Fatalf("modalbox_rm confirm:true failed: %s", res.Content[0].Text)
+	}
+	var out rmOutput
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal rmOutput: %v", err)
+	}
+	if out.Removed != "victim" || out.SandboxID != "sx-victim" {
+		t.Fatalf("unexpected rmOutput: %+v", out)
+	}
+	if _, err := store.GetBox(context.Background(), "victim"); !errors.Is(err, types.ErrBoxNotFound) {
+		t.Fatalf("expected victim removed from store, got err=%v", err)
+	}
+	events, _ := store.ListEvents(context.Background(), "victim", 5)
+	if len(events) == 0 || events[0].Event != types.EventRemoved {
+		t.Fatalf("expected EventRemoved logged for victim, got %+v", events)
+	}
+
+	khBytes, err := os.ReadFile(knownHostsPath)
+	if err != nil {
+		t.Fatalf("read known_hosts: %v", err)
+	}
+	if strings.Contains(string(khBytes), "modalbox-victim") {
+		t.Fatalf("expected modalbox-victim removed from known_hosts, got:\n%s", string(khBytes))
+	}
+	if !strings.Contains(string(khBytes), "modalbox-keep") {
+		t.Fatalf("expected modalbox-keep preserved in known_hosts, got:\n%s", string(khBytes))
+	}
+
+	// 4. Terminate failure with force: false returns error and keeps box in store.
+	lc.mu.Lock()
+	lc.terminateF = func(_ context.Context, _ *types.Box) error {
+		return errors.New("modal api unavailable")
+	}
+	lc.mu.Unlock()
+
+	res = srv.callTool(context.Background(), "modalbox_rm", json.RawMessage(`{"name":"forced","confirm":true}`))
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "modal api unavailable") {
+		t.Fatalf("expected terminate failure error, got %+v", res)
+	}
+	if _, err := store.GetBox(context.Background(), "forced"); err != nil {
+		t.Fatalf("expected forced box to remain in store when force=false, got err=%v", err)
+	}
+
+	// 5. Terminate failure with confirm: true AND force: true removes box locally and cleans known_hosts.
+	res = srv.callTool(context.Background(), "modalbox_rm", json.RawMessage(`{"name":"forced","confirm":true,"force":true}`))
+	if res.IsError {
+		t.Fatalf("modalbox_rm force:true failed: %s", res.Content[0].Text)
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal forced rmOutput: %v", err)
+	}
+	if out.Removed != "forced" || out.SandboxID != "sx-forced" {
+		t.Fatalf("unexpected forced rmOutput: %+v", out)
+	}
+	if _, err := store.GetBox(context.Background(), "forced"); !errors.Is(err, types.ErrBoxNotFound) {
+		t.Fatalf("expected forced box removed from store, got err=%v", err)
+	}
+	khBytes, _ = os.ReadFile(knownHostsPath)
+	if strings.Contains(string(khBytes), "modalbox-forced") {
+		t.Fatalf("expected modalbox-forced removed from known_hosts, got:\n%s", string(khBytes))
+	}
+	if !strings.Contains(string(khBytes), "modalbox-keep") {
+		t.Fatalf("expected modalbox-keep still preserved in known_hosts, got:\n%s", string(khBytes))
 	}
 }

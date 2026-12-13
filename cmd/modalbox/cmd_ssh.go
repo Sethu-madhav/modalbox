@@ -14,6 +14,8 @@ import (
 var errExecUnsupported = errors.New("syscall exec unsupported on this platform")
 
 func newSSHCmd() *cobra.Command {
+	var forwardAgent bool
+
 	cmd := &cobra.Command{
 		Use:   "ssh <name> [-- <cmd...>]",
 		Short: "Open an interactive SSH session or run a command on a devbox",
@@ -30,12 +32,7 @@ func newSSHCmd() *cobra.Command {
 				return fmt.Errorf("ssh binary not found on PATH: %w", err)
 			}
 
-			host := types.SSHHostPrefix + name
-			sshArgs := make([]string, 0, 1+len(args)-1)
-			sshArgs = append(sshArgs, host)
-			if len(args) > 1 {
-				sshArgs = append(sshArgs, args[1:]...)
-			}
+			sshArgs := buildSSHArgs(name, args[1:], forwardAgent)
 
 			// When attached directly to OS stdio on Unix, exec ssh directly so TTY
 			// signals (Ctrl-C, SIGWINCH, job control) are handled natively. On
@@ -65,8 +62,23 @@ func newSSHCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().BoolVarP(&forwardAgent, "forward-agent", "A", false, "Enable SSH agent forwarding (-A) for this session")
+
 	// Preserve flags intended for the remote command (e.g. `modalbox ssh api ls -la`).
 	cmd.Flags().SetInterspersed(false)
 
 	return cmd
+}
+
+func buildSSHArgs(name string, remoteArgs []string, forwardAgent bool) []string {
+	host := types.SSHHostPrefix + name
+	sshArgs := make([]string, 0, 2+len(remoteArgs))
+	if forwardAgent {
+		sshArgs = append(sshArgs, "-A")
+	}
+	sshArgs = append(sshArgs, host)
+	if len(remoteArgs) > 0 {
+		sshArgs = append(sshArgs, remoteArgs...)
+	}
+	return sshArgs
 }

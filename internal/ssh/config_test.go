@@ -49,6 +49,9 @@ func TestRenderSSHConfigBlock(t *testing.T) {
 		if strings.Contains(block, "IdentitiesOnly") {
 			t.Errorf("block should omit IdentitiesOnly when IdentityFile is empty:\n%s", block)
 		}
+		if strings.Contains(block, "ForwardAgent") {
+			t.Errorf("block should omit ForwardAgent when ForwardAgent is false:\n%s", block)
+		}
 	})
 
 	t.Run("with spaces in binary path and identity file", func(t *testing.T) {
@@ -821,4 +824,77 @@ func TestRenderSSHConfigBlockWindows(t *testing.T) {
 	if !strings.Contains(noSpace, `ProxyCommand C:\Users\alice\bin\modalbox.exe ssh-proxy %h`) {
 		t.Errorf("unexpected Windows unquoted ProxyCommand:\n%s", noSpace)
 	}
+	if strings.Contains(noSpace, "ForwardAgent") {
+		t.Errorf("Windows block should omit ForwardAgent when false:\n%s", noSpace)
+	}
+}
+
+func TestRenderSSHConfigBlockForwardAgent(t *testing.T) {
+	t.Run("unix omits ForwardAgent when false and emits when true", func(t *testing.T) {
+		without := renderSSHConfigBlockForOS(ConfigBlockOptions{
+			BinaryPath:   "/opt/homebrew/bin/modalbox",
+			ForwardAgent: false,
+		}, "darwin")
+		if strings.Contains(without, "ForwardAgent") {
+			t.Errorf("expected no ForwardAgent directive when false:\n%s", without)
+		}
+
+		with := renderSSHConfigBlockForOS(ConfigBlockOptions{
+			BinaryPath:   "/opt/homebrew/bin/modalbox",
+			IdentityFile: "~/.modalbox/id_ed25519",
+			ForwardAgent: true,
+		}, "darwin")
+		if !strings.Contains(with, "  ForwardAgent yes\n") {
+			t.Errorf("expected ForwardAgent yes inside managed block:\n%s", with)
+		}
+		beginIdx := strings.Index(with, SSHConfigBeginMarker)
+		faIdx := strings.Index(with, "  ForwardAgent yes\n")
+		endIdx := strings.Index(with, SSHConfigEndMarker)
+		if !(beginIdx >= 0 && faIdx > beginIdx && endIdx > faIdx) {
+			t.Errorf("ForwardAgent yes must appear between markers:\n%s", with)
+		}
+	})
+
+	t.Run("windows omits ForwardAgent when false and emits when true", func(t *testing.T) {
+		without := renderSSHConfigBlockForOS(ConfigBlockOptions{
+			BinaryPath:   `C:\Users\alice\bin\modalbox.exe`,
+			ForwardAgent: false,
+		}, "windows")
+		if strings.Contains(without, "ForwardAgent") {
+			t.Errorf("expected no ForwardAgent directive on Windows when false:\n%s", without)
+		}
+
+		with := renderSSHConfigBlockForOS(ConfigBlockOptions{
+			BinaryPath:   `C:\Users\alice\bin\modalbox.exe`,
+			ForwardAgent: true,
+		}, "windows")
+		if !strings.Contains(with, "  ForwardAgent yes\n") {
+			t.Errorf("expected ForwardAgent yes on Windows when true:\n%s", with)
+		}
+		if strings.Contains(with, "ControlMaster") {
+			t.Errorf("Windows block must still omit ControlMaster:\n%s", with)
+		}
+	})
+
+	t.Run("OpenSSH ssh -G recognizes ForwardAgent yes when enabled", func(t *testing.T) {
+		sshBin, err := exec.LookPath("ssh")
+		if err != nil {
+			t.Skip("ssh binary not found in PATH")
+		}
+		cfgPath := filepath.Join(t.TempDir(), "ssh_config")
+		if err := UpdateSSHConfig(cfgPath, ConfigBlockOptions{
+			BinaryPath:   "/usr/local/bin/modalbox",
+			ForwardAgent: true,
+		}); err != nil {
+			t.Fatalf("UpdateSSHConfig failed: %v", err)
+		}
+
+		out, err := exec.Command(sshBin, "-G", "-F", cfgPath, "modalbox-api").CombinedOutput()
+		if err != nil {
+			t.Fatalf("ssh -G failed: %v\noutput:\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "forwardagent yes\n") {
+			t.Errorf("ssh -G output missing forwardagent yes:\n%s", string(out))
+		}
+	})
 }

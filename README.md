@@ -4,10 +4,10 @@ A single zero-CGO static Go binary that turns auto-pausing (**$0/hr idle**) [Mod
 
 ## Highlights
 
-- **Native OpenSSH + SFTP, Zero Open Ports:** Managed `~/.ssh/config` (`Host modalbox-*`) streams binary SSH/SFTP over Modal's exec stream into on-demand `/usr/sbin/sshd -i -e` — **0 MB idle `sshd` RAM** and zero exposed SSH ports.
-- **Auto-Wake & $0 Idle:** Persistent Sandboxes (`dev`, `lite`) pause natively; `gpu` Sandboxes enable `enable_exit_snapshot` and automatically recover snapshots across both manual `pause` and 5–10m auto-idle timeouts. Cross-process file locking (`flock` / `LockFileEx`) prevents duplicate wakes when IDEs open concurrent SSH/SFTP connections.
-- **Single-Port HTTP/WSS Reverse Proxy + Multi-Mac Hub:** `modalbox serve` routes `<box>.localhost:4321`, `<box>.<tailnet>.ts.net`, and `/m/<box>/*` with transparent wake-on-request, O(1)-memory WebSocket streaming, Bearer auth injection, CSWSH/DNS-rebinding protection, and Hub-bridged SSH (`GET /api/v1/boxes/{name}/ssh`) so secondary laptops need **zero local Modal credentials**.
-- **Built-in MCP Server:** `modalbox mcp` exposes `modalbox_list`, `modalbox_create`, `modalbox_wake`, `modalbox_pause`, `modalbox_exec`, and `modalbox_status` over stdio JSON-RPC 2.0.
+- **Native OpenSSH + SFTP, Zero Open Ports:** Managed `~/.ssh/config` (`Host modalbox-*`) streams binary SSH/SFTP over Modal's exec stream into on-demand `/usr/sbin/sshd -i -e` — **0 MB idle `sshd` RAM**, zero exposed SSH ports, and optional SSH agent forwarding (`init --forward-agent` / `ssh -A`).
+- **Auto-Wake, Volumes, Snapshots & Spend Visibility:** Persistent Sandboxes (`dev`, `lite`) pause natively; `gpu` Sandboxes enable `enable_exit_snapshot` and automatically recover snapshots across pauses and 5–10m idle timeouts. Attach shared Modal Volumes (`--volume`), save reusable snapshots (`modalbox snapshot` / `up --from`), bootstrap repos and `.env` files (`--repo`, `--env-file`), track active hourly spend (`modalbox ls --refresh`), and pause everything in one command (`modalbox pause --all`).
+- **Single-Port Multi-Preview HTTP/WSS Reverse Proxy + Multi-Mac Hub:** `modalbox serve` routes `<box>.localhost:4321`, `<box>-<port>.localhost:4321`, `<box>.<tailnet>.ts.net`, and `/m/<box>[:<port>]/*` with transparent wake-on-request, extra preview ports (`--port` / `modalbox ports`), O(1)-memory WebSocket streaming, Bearer auth injection, CSWSH/DNS-rebinding protection, and Hub-bridged SSH (`GET /api/v1/boxes/{name}/ssh`) so secondary laptops need **zero local Modal credentials**.
+- **Built-in MCP Server & One-Command Client Setup:** `modalbox mcp` exposes `modalbox_list`, `modalbox_create`, `modalbox_wake`, `modalbox_pause`, `modalbox_exec`, `modalbox_status`, `modalbox_snapshot`, and `modalbox_rm` over stdio JSON-RPC 2.0. Run `modalbox setup <claude-desktop|claude-code|codex|cursor|all>` to wire local clients automatically.
 - **Universal Devbox Image:** Ubuntu 24.04 with `claude`, `codex`, `t3`, Go, Node.js 22, Python 3, `gh`, `ripgrep`, `fd`, `tmux`, and **lazy `dockerd`** (0 MB idle RAM until first `docker` command on `dev` VM boxes).
 - **Cross-Platform:** Static binaries for **macOS** (`arm64`/`amd64`), **Linux** (`amd64`/`arm64`), and **Windows** (`amd64`/`arm64`).
 
@@ -49,14 +49,18 @@ make build-all   # emits darwin/linux/windows arm64+amd64 binaries + checksums.t
 
 2. **Initialize local state & `~/.ssh/config` ($0 cost):**
    ```bash
-   modalbox init
+   modalbox init                  # add --forward-agent to enable SSH agent forwarding globally
    modalbox doctor
    ```
 
-3. **Create and connect to a devbox:**
+3. **Create, bootstrap, snapshot, and connect to a devbox:**
    ```bash
-   # Full VM devbox with lazy Docker (30m auto-idle)
-   modalbox up dev1 --profile dev
+   # Full VM devbox with lazy Docker, persistent Modal Volume, preview ports, git repo & .env
+   modalbox up dev1 --profile dev \
+     --volume hf-cache:/cache \
+     --port 3000,8000 \
+     --repo https://github.com/org/app.git \
+     --env-file ./.env.local
 
    # Lightweight gVisor devbox (lowest idle RAM, fastest boot)
    modalbox up fast --profile lite
@@ -64,13 +68,22 @@ make build-all   # emits darwin/linux/windows arm64+amd64 binaries + checksums.t
    # GPU devbox on gVisor (5-10m auto-idle, auto exit-snapshot)
    modalbox up ml --profile gpu --gpu L4
 
-   # Connect via SSH / SFTP (auto-wakes if paused)
-   modalbox ssh dev1
+   # Save a reusable snapshot and clone it into a new box (or clone directly from a box / im-...)
+   modalbox snapshot dev1 --name base-v1 --note "deps installed"
+   modalbox up dev2 --from base-v1
+
+   # Inspect live status, estimated hourly spend, and preview port URLs
+   modalbox ls --refresh
+   modalbox ports dev1
+
+   # Connect via SSH / SFTP (auto-wakes if paused; -A enables per-session agent forwarding)
+   modalbox ssh -A dev1
    modalbox ssh dev1 -- claude
    sftp modalbox-dev1
 
-   # Pause immediately ($0/hr) or delete permanently
+   # Pause one or all boxes ($0/hr idle) or delete permanently
    modalbox pause dev1
+   modalbox pause --all
    modalbox rm dev1
    ```
 
@@ -88,7 +101,17 @@ make build-all   # emits darwin/linux/windows arm64+amd64 binaries + checksums.t
 
 ## Connecting Clients
 
-Run `modalbox pair <name>` at any time for copy-paste snippets for every client below.
+Configure local AI & editor clients automatically with one command (preview with `--dry-run`, remove with `--uninstall`):
+
+```bash
+modalbox setup claude-desktop   # writes Claude Desktop MCP server entry
+modalbox setup claude-code      # registers MCP server with Claude Code CLI
+modalbox setup codex            # configures Codex MCP + SSH block
+modalbox setup cursor           # ensures Cursor Remote-SSH ~/.ssh/config block
+modalbox setup all              # configures all supported clients at once
+```
+
+Run `modalbox pair <name>` at any time for copy-paste snippets and preview port URLs for every client below.
 
 ### Claude Desktop (MCP + Code Tab SSH/SFTP)
 
@@ -105,7 +128,7 @@ Add `modalbox mcp` to `~/Library/Application Support/Claude/claude_desktop_confi
 }
 ```
 
-Once connected, you can ask Claude to create/wake/pause/exec on boxes (e.g. *"Create a sandbox named `ml` with an L4 GPU"*), and attach Claude Desktop's **Code tab** via SSH (`Host: modalbox-ml`, `User: dev`, `Workspace: /home/dev/workspace`).
+Once connected, you can ask Claude to list, create, wake, pause, exec, snapshot, or remove boxes (e.g. *"Create a sandbox named `ml` with an L4 GPU and mount volume `hf-cache:/cache`"*), and attach Claude Desktop's **Code tab** via SSH (`Host: modalbox-ml`, `User: dev`, `Workspace: /home/dev/workspace`).
 
 ### Claude Code CLI
 
@@ -150,16 +173,19 @@ modalbox ssh web
 
 | Command | Description |
 | :--- | :--- |
-| `modalbox init [--hub URL] [--hub-token TOK]` | Initialize `~/.modalbox`, SSH keypair, and `~/.ssh/config` block |
-| `modalbox up <name> [--profile dev\|lite\|gpu] [--gpu TYPE] [--idle DUR] [--t3] [--secret NAME]` | Create a devbox |
-| `modalbox ls [--json]` | List all boxes |
-| `modalbox status <name> [--json]` | Live status refresh from Modal + recent lifecycle events |
-| `modalbox ssh <name> [-- cmd...]` | Open interactive SSH or run a remote command |
+| `modalbox init [--hub URL] [--hub-token TOK] [--forward-agent]` | Initialize `~/.modalbox`, SSH keypair, and `~/.ssh/config` block |
+| `modalbox setup <claude-desktop\|claude-code\|codex\|cursor\|all> [--dry-run] [--uninstall]` | Auto-configure local AI/editor MCP and SSH integrations |
+| `modalbox up <name> [--profile dev\|lite\|gpu] [--gpu TYPE] [--idle DUR] [--t3] [--secret NAME] [--volume NAME:/PATH] [--port P,...] [--from BOX\|SNAP\|im-...] [--repo URL] [--env-file PATH]` | Create or clone a devbox |
+| `modalbox ls [--refresh] [--json]` | List boxes with `EST. RATE` spend visibility and optional live Modal refresh |
+| `modalbox status <name> [--json]` | Live status refresh from Modal, volumes/ports/repo metadata, and recent events |
+| `modalbox ports <name> [--json]` | Show primary & extra preview ports with proxy and direct Modal tunnel URLs |
+| `modalbox snapshot <box> [--name LABEL] [--note TEXT]` / `snapshot ls [box]` / `snapshot rm <id>` | Take, list, or delete saved filesystem snapshot records |
+| `modalbox ssh [-A] <name> [-- cmd...]` | Open interactive SSH (with optional `-A` agent forwarding) or run a remote command |
 | `modalbox ssh-proxy <host>` | Internal OpenSSH `ProxyCommand` transport (raw stdout only) |
-| `modalbox wake <name>` / `pause <name>` / `rm <name> [--force]` | Lifecycle management |
-| `modalbox serve [--addr HOST:PORT] [--tailscale] [--install-launchd] [--hub-token TOK]` | Single-port HTTP/WSS reverse proxy + Hub API |
-| `modalbox pair <name>` | Print client connection snippets |
-| `modalbox mcp` | Run stdio JSON-RPC 2.0 MCP server |
+| `modalbox wake <name>` / `pause <name\|--all>` / `rm <name> [--force]` | Lifecycle management (`pause --all` pauses every running box to `$0/hr`) |
+| `modalbox serve [--addr HOST:PORT] [--tailscale] [--install-launchd] [--hub-token TOK]` | Single-port HTTP/WSS reverse proxy (with `<box>-<port>` previews) + Hub API |
+| `modalbox pair <name>` | Print client connection snippets and preview URLs |
+| `modalbox mcp` | Run stdio JSON-RPC 2.0 MCP server (`list`, `create`, `wake`, `pause`, `exec`, `status`, `snapshot`, `rm`) |
 | `modalbox doctor` | Read-only environment, auth, SSH/SFTP, and hub health check |
 
 ---

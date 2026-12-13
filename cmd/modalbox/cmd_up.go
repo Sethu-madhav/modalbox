@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +27,11 @@ func newUpCmd() *cobra.Command {
 		secrets     []string
 		imageRef    string
 		runtimeName string
+		volumeSpecs []string
+		portSpecs   []string
+		fromRef     string
+		repoURL     string
+		envFile     string
 	)
 
 	cmd := &cobra.Command{
@@ -44,12 +53,40 @@ func newUpCmd() *cobra.Command {
 				return err
 			}
 
+			fromRef = strings.TrimSpace(fromRef)
+			imageRef = strings.TrimSpace(imageRef)
+			if fromRef != "" && imageRef != "" {
+				return fmt.Errorf("%w: cannot combine --from and --image", types.ErrInvalidConfig)
+			}
+
+			volumes := make([]types.VolumeMount, 0, len(volumeSpecs))
+			for _, spec := range volumeSpecs {
+				vm, err := types.ParseVolumeMount(spec)
+				if err != nil {
+					return err
+				}
+				volumes = append(volumes, vm)
+			}
+
+			extraPorts, err := parsePortSpecs(portSpecs)
+			if err != nil {
+				return err
+			}
+
 			cfg, err := types.LoadConfig()
 			if err != nil {
 				return err
 			}
 			if strings.TrimSpace(cfg.HubURL) != "" {
 				return fmt.Errorf("cannot run `modalbox up` against secondary hub client (%s): creating boxes must be run on the hub host to avoid split-brain state.db", cfg.HubURL)
+			}
+
+			var envVars map[string]string
+			if trimmedEnvFile := strings.TrimSpace(envFile); trimmedEnvFile != "" {
+				envVars, err = core.ParseEnvFile(trimmedEnvFile)
+				if err != nil {
+					return err
+				}
 			}
 
 			var services []string
@@ -63,15 +100,19 @@ func newUpCmd() *cobra.Command {
 				Runtime:          types.Runtime(strings.TrimSpace(runtimeName)),
 				GPU:              strings.TrimSpace(gpu),
 				IdleSecs:         idleSecs,
+				ExtraPorts:       extraPorts,
 				Services:         services,
 				Secrets:          secrets,
+				Volumes:          volumes,
+				RepoURL:          strings.TrimSpace(repoURL),
+				EnvVars:          envVars,
 				Image:            firstNonEmpty(imageRef, cfg.DefaultImage),
 				AppName:          cfg.AppName,
 				InitScript:       image.InitScript,
 				DockerLazyScript: image.DockerLazyScript,
 			}
 
-			// Validate profile/GPU/runtime/idle early before opening Modal resources.
+			// Validate profile/GPU/runtime/idle/volumes/ports/repo/env early before opening Modal resources.
 			resolvedOpts, _, err := core.ResolveCreateOpts(opts)
 			if err != nil {
 				return err
@@ -89,6 +130,18 @@ func newUpCmd() *cobra.Command {
 				return fmt.Errorf("%w: %s (use `modalbox wake %s` or `modalbox rm %s`)", types.ErrBoxExists, resolvedOpts.Name, resolvedOpts.Name, resolvedOpts.Name)
 			}
 
+			var fromBoxToSnapshot *types.Box
+			if fromRef != "" {
+				var fromImageID string
+				fromImageID, fromBoxToSnapshot, err = resolveFromSource(ctx, fromRef, st)
+				if err != nil {
+					return err
+				}
+				if fromImageID != "" {
+					resolvedOpts.Image = fromImageID
+				}
+			}
+
 			pubKey, _, err := ensureOrReadPublicKey(cfg)
 			if err != nil {
 				return fmt.Errorf("resolve SSH public key: %w", err)
@@ -100,6 +153,19 @@ func newUpCmd() *cobra.Command {
 				return err
 			}
 			defer lifecycle.Close()
+
+			if fromBoxToSnapshot != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Snapshotting source box %q...\n", fromBoxToSnapshot.Name)
+				snapImageID, err := lifecycle.Snapshot(ctx, fromBoxToSnapshot)
+				if err != nil {
+					return fmt.Errorf("snapshot source box %q: %w", fromBoxToSnapshot.Name, err)
+				}
+				snapImageID = strings.TrimSpace(snapImageID)
+				if snapImageID == "" {
+					return fmt.Errorf("snapshot source box %q returned empty image ID", fromBoxToSnapshot.Name)
+				}
+				resolvedOpts.Image = snapImageID
+			}
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Creating box %q (profile=%s, runtime=%s)...\n", resolvedOpts.Name, resolvedOpts.Profile, resolvedOpts.Runtime)
 
@@ -121,29 +187,12 @@ func newUpCmd() *cobra.Command {
 			if box.GPU != "" {
 				detail += " gpu=" + box.GPU
 			}
+			if fromRef != "" {
+				detail += " from=" + fromRef
+			}
 			_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
 
-			proxyURL := proxy.BoxProxyURL(box.Name, cfg)
-
-			fmt.Fprintf(out, "Box %q is ready!\n\n", box.Name)
-			fmt.Fprintf(out, "  Name:        %s\n", box.Name)
-			fmt.Fprintf(out, "  Sandbox ID:  %s\n", box.SandboxID)
-			fmt.Fprintf(out, "  Profile:     %s (%s)\n", box.Profile, box.Runtime)
-			if box.GPU != "" {
-				fmt.Fprintf(out, "  GPU:         %s\n", box.GPU)
-			}
-			fmt.Fprintf(out, "  Idle auto:   %s ($0/hr when paused)\n", formatDurationShort(box.IdleSecs))
-			if len(box.Services) > 0 {
-				fmt.Fprintf(out, "  Services:    %s\n", strings.Join(box.Services, ", "))
-			}
-			fmt.Fprintf(out, "  SSH host:    %s\n", box.SSHHost())
-			fmt.Fprintf(out, "  HTTPS/WSS:   %s\n", proxyURL)
-			if box.TunnelURL != "" {
-				fmt.Fprintf(out, "  Tunnel URL:  %s\n", box.TunnelURL)
-			}
-			fmt.Fprintf(out, "\nConnect:\n")
-			fmt.Fprintf(out, "  modalbox ssh %s\n", box.Name)
-			fmt.Fprintf(out, "  modalbox pair %s\n", box.Name)
+			renderUpSummary(out, box, cfg)
 			return nil
 		},
 	}
@@ -155,6 +204,131 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&secrets, "secret", nil, "Modal named secret to attach (repeatable)")
 	cmd.Flags().StringVar(&imageRef, "image", "", "Override container image ref or Modal image ID (im-...)")
 	cmd.Flags().StringVar(&runtimeName, "runtime", "", "Override sandbox runtime (vm or gvisor)")
+	cmd.Flags().StringArrayVar(&volumeSpecs, "volume", nil, "Mount a Modal Volume as <name>:</abs/mount/path> (repeatable)")
+	cmd.Flags().StringSliceVar(&portSpecs, "port", nil, "Expose extra encrypted preview port(s) (repeatable or comma-separated, e.g. --port 3000,8000)")
+	cmd.Flags().StringVar(&fromRef, "from", "", "Clone filesystem from an existing box name, saved snapshot ID, or Modal image ID (im-...)")
+	cmd.Flags().StringVar(&repoURL, "repo", "", "Git repository URL to clone into /home/dev/workspace")
+	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to .env file whose variables are injected into the box")
 
 	return cmd
+}
+
+func parsePortSpecs(specs []string) ([]int, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[int]struct{}, len(specs))
+	ports := make([]int, 0, len(specs))
+	for _, raw := range specs {
+		parts := strings.Split(raw, ",")
+		for _, part := range parts {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				return nil, fmt.Errorf("%w: invalid --port value %q (expected integer 1-65535)", types.ErrInvalidConfig, raw)
+			}
+			p, err := strconv.Atoi(trimmed)
+			if err != nil || p < 1 || p > 65535 {
+				return nil, fmt.Errorf("%w: invalid --port %q (must be an integer between 1 and 65535)", types.ErrInvalidConfig, trimmed)
+			}
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			ports = append(ports, p)
+		}
+	}
+	sort.Ints(ports)
+	return ports, nil
+}
+
+// resolveFromSource resolves --from (<box|snapshot|im-...>) against local state.
+// If the source is a Modal image ID, saved snapshot, or paused/stopped box with a
+// saved SnapshotImageID, imageID is returned directly. Otherwise boxToSnapshot is
+// returned so the caller can take a live snapshot via lifecycle.Snapshot.
+func resolveFromSource(ctx context.Context, from string, st types.Store) (imageID string, boxToSnapshot *types.Box, err error) {
+	from = strings.TrimSpace(from)
+	if from == "" {
+		return "", nil, nil
+	}
+	if strings.HasPrefix(from, "im-") {
+		if len(from) == len("im-") {
+			return "", nil, fmt.Errorf("%w: invalid Modal image ID %q", types.ErrInvalidConfig, from)
+		}
+		return from, nil, nil
+	}
+
+	if snap, snapErr := st.GetSnapshot(ctx, from); snapErr == nil && snap != nil {
+		imgID := strings.TrimSpace(snap.ImageID)
+		if imgID == "" {
+			return "", nil, fmt.Errorf("snapshot %q has an empty Modal image ID", snap.ID)
+		}
+		return imgID, nil, nil
+	} else if snapErr != nil && !errors.Is(snapErr, types.ErrSnapshotNotFound) {
+		return "", nil, fmt.Errorf("lookup snapshot %q: %w", from, snapErr)
+	}
+
+	boxName := types.NormalizeBoxName(from)
+	srcBox, boxErr := st.GetBox(ctx, boxName)
+	if boxErr != nil {
+		if errors.Is(boxErr, types.ErrBoxNotFound) {
+			return "", nil, fmt.Errorf("source %q not found as a saved snapshot or box", from)
+		}
+		return "", nil, fmt.Errorf("lookup source box %q: %w", boxName, boxErr)
+	}
+	if srcBox.Status != types.StatusRunning && strings.TrimSpace(srcBox.SnapshotImageID) != "" {
+		return strings.TrimSpace(srcBox.SnapshotImageID), nil, nil
+	}
+	return "", srcBox, nil
+}
+
+func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
+	proxyURL := proxy.BoxProxyURL(box.Name, cfg)
+
+	fmt.Fprintf(out, "Box %q is ready!\n\n", box.Name)
+	fmt.Fprintf(out, "  Name:        %s\n", box.Name)
+	fmt.Fprintf(out, "  Sandbox ID:  %s\n", box.SandboxID)
+	fmt.Fprintf(out, "  Profile:     %s (%s)\n", box.Profile, box.Runtime)
+	if box.GPU != "" {
+		fmt.Fprintf(out, "  GPU:         %s\n", box.GPU)
+	}
+	fmt.Fprintf(out, "  Idle auto:   %s ($0/hr when paused)\n", formatDurationShort(box.IdleSecs))
+	if len(box.Services) > 0 {
+		fmt.Fprintf(out, "  Services:    %s\n", strings.Join(box.Services, ", "))
+	}
+	if len(box.Volumes) > 0 {
+		fmt.Fprintf(out, "  Volumes:     %s\n", formatVolumeMounts(box.Volumes))
+	}
+	if box.RepoURL != "" {
+		fmt.Fprintf(out, "  Repo:        %s\n", box.RepoURL)
+	}
+	fmt.Fprintf(out, "  SSH host:    %s\n", box.SSHHost())
+	fmt.Fprintf(out, "  HTTPS/WSS:   %s\n", proxyURL)
+	if len(box.ExtraPorts) > 0 {
+		fmt.Fprintf(out, "  Previews:\n")
+		for _, p := range box.ExtraPorts {
+			fmt.Fprintf(out, "    :%d -> %s\n", p, proxy.BoxPortProxyURL(box.Name, p, cfg))
+		}
+	}
+	if box.TunnelURL != "" {
+		fmt.Fprintf(out, "  Tunnel URL:  %s\n", box.TunnelURL)
+	}
+	fmt.Fprintf(out, "\nConnect:\n")
+	fmt.Fprintf(out, "  modalbox ssh %s\n", box.Name)
+	fmt.Fprintf(out, "  modalbox pair %s\n", box.Name)
+}
+
+func formatVolumeMounts(volumes []types.VolumeMount) string {
+	parts := make([]string, 0, len(volumes))
+	for _, v := range volumes {
+		parts = append(parts, fmt.Sprintf("%s:%s", v.Name, v.MountPath))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatPortList(ports []int) string {
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		parts = append(parts, strconv.Itoa(p))
+	}
+	return strings.Join(parts, ", ")
 }

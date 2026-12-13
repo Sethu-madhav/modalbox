@@ -21,6 +21,7 @@ func newInitCmd() *cobra.Command {
 		hubURL        string
 		hubToken      string
 		sshConfigPath string
+		forwardAgent  bool
 	)
 
 	cmd := &cobra.Command{
@@ -57,6 +58,9 @@ func newInitCmd() *cobra.Command {
 			if cmd.Flags().Changed("hub-token") {
 				cfg.HubToken = strings.TrimSpace(hubToken)
 			}
+			if cmd.Flags().Changed("forward-agent") {
+				cfg.ForwardAgent = forwardAgent
+			}
 
 			privPath, _, keyCreated, err := ssh.EnsureSSHKeypair(cfg)
 			if err != nil {
@@ -90,6 +94,7 @@ func newInitCmd() *cobra.Command {
 				BinaryPath:     binPath,
 				IdentityFile:   privPath,
 				KnownHostsPath: knownHostsPath,
+				ForwardAgent:   cfg.ForwardAgent,
 			}
 			if strings.TrimSpace(os.Getenv("MODALBOX_DIR")) != "" {
 				blockOpts.ControlPath = filepath.Join(stateDir, "cm-%C")
@@ -111,6 +116,9 @@ func newInitCmd() *cobra.Command {
 				fmt.Fprintf(out, "  [OK] SSH key:     %s (existing)\n", privPath)
 			}
 			fmt.Fprintf(out, "  [OK] SSH config:  %s (managed block updated -> %s)\n", sshConfigPath, binPath)
+			if cfg.ForwardAgent {
+				fmt.Fprintf(out, "  [OK] Agent fwd:   enabled (ForwardAgent yes)\n")
+			}
 
 			if strings.TrimSpace(cfg.HubURL) != "" {
 				hub := core.NewHubClient(cfg.HubURL, cfg.HubToken)
@@ -146,6 +154,7 @@ func newInitCmd() *cobra.Command {
 	cmd.Flags().StringVar(&hubURL, "hub", "", "Remote modalbox serve hub URL (e.g. https://mac-mini.tailnet.ts.net)")
 	cmd.Flags().StringVar(&hubToken, "hub-token", "", "Bearer token for authenticating against the hub API")
 	cmd.Flags().StringVar(&sshConfigPath, "ssh-config", "", "Path to SSH config file (default ~/.ssh/config)")
+	cmd.Flags().BoolVar(&forwardAgent, "forward-agent", false, "Enable OpenSSH ForwardAgent yes in the managed modalbox SSH config block")
 
 	return cmd
 }

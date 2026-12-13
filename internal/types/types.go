@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -40,11 +42,12 @@ const (
 type EventType string
 
 const (
-	EventCreated EventType = "created"
-	EventWoken   EventType = "woken"
-	EventPaused  EventType = "paused"
-	EventError   EventType = "error"
-	EventRemoved EventType = "removed"
+	EventCreated  EventType = "created"
+	EventWoken    EventType = "woken"
+	EventPaused   EventType = "paused"
+	EventSnapshot EventType = "snapshot"
+	EventError    EventType = "error"
+	EventRemoved  EventType = "removed"
 )
 
 // Defaults and guardrails.
@@ -77,13 +80,15 @@ var SupportedGPUs = []string{
 
 // Sentinel errors shared across packages.
 var (
-	ErrBoxNotFound    = errors.New("box not found")
-	ErrBoxExists      = errors.New("box already exists")
-	ErrInvalidProfile = errors.New("invalid profile")
-	ErrInvalidConfig  = errors.New("invalid configuration")
-	ErrAuthRequired   = errors.New("modal credentials not found")
-	ErrSandboxPaused  = errors.New("sandbox is paused")
-	ErrSandboxStopped = errors.New("sandbox is stopped")
+	ErrBoxNotFound      = errors.New("box not found")
+	ErrBoxExists        = errors.New("box already exists")
+	ErrSnapshotNotFound = errors.New("snapshot not found")
+	ErrSnapshotExists   = errors.New("snapshot already exists")
+	ErrInvalidProfile   = errors.New("invalid profile")
+	ErrInvalidConfig    = errors.New("invalid configuration")
+	ErrAuthRequired     = errors.New("modal credentials not found")
+	ErrSandboxPaused    = errors.New("sandbox is paused")
+	ErrSandboxStopped   = errors.New("sandbox is stopped")
 )
 
 // ExitError reports a non-zero exit code from a remote command execution.
@@ -109,24 +114,89 @@ type Profile struct {
 	Description   string      `json:"description"`
 }
 
+// VolumeMount binds a named Modal Volume to an absolute container path.
+type VolumeMount struct {
+	Name      string `json:"name"`
+	MountPath string `json:"mount_path"`
+}
+
+// Snapshot represents a saved reusable Modal filesystem snapshot image.
+type Snapshot struct {
+	ID        string    `json:"id"`
+	ImageID   string    `json:"image_id"`
+	BoxName   string    `json:"box_name"`
+	Note      string    `json:"note,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // Box is the persisted state of a modalbox devbox stored in SQLite.
 type Box struct {
-	Name            string      `json:"name"`
-	SandboxID       string      `json:"sandbox_id"`
-	Profile         ProfileName `json:"profile"`
-	Runtime         Runtime     `json:"runtime"`
-	GPU             string      `json:"gpu"`
-	IdleSecs        int         `json:"idle_secs"`
-	SessionSecs     int         `json:"session_secs"`
-	EncryptedPort   int         `json:"encrypted_port"`
-	TunnelURL       string      `json:"tunnel_url"`
-	AuthToken       string      `json:"auth_token"`
-	Services        []string    `json:"services"`
-	Secrets         []string    `json:"secrets,omitempty"`
-	Status          BoxStatus   `json:"status"`
-	SnapshotImageID string      `json:"snapshot_image_id,omitempty"`
-	CreatedAt       time.Time   `json:"created_at"`
-	LastActiveAt    time.Time   `json:"last_active_at"`
+	Name            string         `json:"name"`
+	SandboxID       string         `json:"sandbox_id"`
+	Profile         ProfileName    `json:"profile"`
+	Runtime         Runtime        `json:"runtime"`
+	GPU             string         `json:"gpu"`
+	IdleSecs        int            `json:"idle_secs"`
+	SessionSecs     int            `json:"session_secs"`
+	EncryptedPort   int            `json:"encrypted_port"`
+	ExtraPorts      []int          `json:"extra_ports,omitempty"`
+	TunnelURL       string         `json:"tunnel_url"`
+	TunnelURLs      map[int]string `json:"tunnel_urls,omitempty"`
+	AuthToken       string         `json:"auth_token"`
+	Services        []string       `json:"services"`
+	Secrets         []string       `json:"secrets,omitempty"`
+	Volumes         []VolumeMount  `json:"volumes,omitempty"`
+	RepoURL         string         `json:"repo_url,omitempty"`
+	Status          BoxStatus      `json:"status"`
+	SnapshotImageID string         `json:"snapshot_image_id,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
+	LastActiveAt    time.Time      `json:"last_active_at"`
+}
+
+// AllPorts returns the box's primary encrypted port followed by any deduplicated,
+// ascending extra encrypted ports.
+func (b *Box) AllPorts() []int {
+	if b == nil {
+		return nil
+	}
+	return collectPorts(b.EncryptedPort, b.ExtraPorts)
+}
+
+// HasPort reports whether port is configured as an encrypted port on this box.
+func (b *Box) HasPort(port int) bool {
+	if b == nil || port <= 0 {
+		return false
+	}
+	for _, p := range b.AllPorts() {
+		if p == port {
+			return true
+		}
+	}
+	return false
+}
+
+// TunnelURLForPort returns the Modal tunnel URL for the given port. When port is
+// 0 or matches the primary encrypted port, it falls back to Box.TunnelURL.
+func (b *Box) TunnelURLForPort(port int) string {
+	if b == nil {
+		return ""
+	}
+	primary := b.EncryptedPort
+	if primary <= 0 {
+		primary = DefaultEncryptedPort
+	}
+	if port <= 0 || port == primary {
+		if b.TunnelURLs != nil {
+			if u := strings.TrimSpace(b.TunnelURLs[primary]); u != "" {
+				return u
+			}
+		}
+		return strings.TrimSpace(b.TunnelURL)
+	}
+	if b.TunnelURLs != nil {
+		return strings.TrimSpace(b.TunnelURLs[port])
+	}
+	return ""
 }
 
 // SSHHost returns the OpenSSH host alias for this box (e.g. "modalbox-api").
@@ -160,21 +230,30 @@ type Event struct {
 
 // CreateOpts configures creation of a new modalbox sandbox.
 type CreateOpts struct {
-	Name             string      `json:"name"`
-	Profile          ProfileName `json:"profile"`
-	Runtime          Runtime     `json:"runtime,omitempty"`
-	GPU              string      `json:"gpu,omitempty"`
-	IdleSecs         int         `json:"idle_secs,omitempty"`
-	SessionSecs      int         `json:"session_secs,omitempty"`
-	EncryptedPort    int         `json:"encrypted_port,omitempty"`
-	Services         []string    `json:"services,omitempty"`
-	Secrets          []string    `json:"secrets,omitempty"`
-	SSHPubKey        string      `json:"ssh_pub_key,omitempty"`
-	AuthToken        string      `json:"auth_token,omitempty"`
-	Image            string      `json:"image,omitempty"`
-	AppName          string      `json:"app_name,omitempty"`
-	InitScript       string      `json:"-"`
-	DockerLazyScript string      `json:"-"`
+	Name             string            `json:"name"`
+	Profile          ProfileName       `json:"profile"`
+	Runtime          Runtime           `json:"runtime,omitempty"`
+	GPU              string            `json:"gpu,omitempty"`
+	IdleSecs         int               `json:"idle_secs,omitempty"`
+	SessionSecs      int               `json:"session_secs,omitempty"`
+	EncryptedPort    int               `json:"encrypted_port,omitempty"`
+	ExtraPorts       []int             `json:"extra_ports,omitempty"`
+	Services         []string          `json:"services,omitempty"`
+	Secrets          []string          `json:"secrets,omitempty"`
+	Volumes          []VolumeMount     `json:"volumes,omitempty"`
+	RepoURL          string            `json:"repo_url,omitempty"`
+	EnvVars          map[string]string `json:"-"`
+	SSHPubKey        string            `json:"ssh_pub_key,omitempty"`
+	AuthToken        string            `json:"auth_token,omitempty"`
+	Image            string            `json:"image,omitempty"`
+	AppName          string            `json:"app_name,omitempty"`
+	InitScript       string            `json:"-"`
+	DockerLazyScript string            `json:"-"`
+}
+
+// AllPorts returns the primary encrypted port followed by deduplicated, sorted ExtraPorts.
+func (o CreateOpts) AllPorts() []int {
+	return collectPorts(o.EncryptedPort, o.ExtraPorts)
 }
 
 // ExecOpts configures a remote command execution inside a sandbox.
@@ -237,7 +316,7 @@ func (p *ExecPipes) WaitContext(ctx context.Context) (int, error) {
 	return 0, nil
 }
 
-// Store defines local SQLite persistence for boxes and lifecycle events.
+// Store defines local SQLite persistence for boxes, snapshots, and lifecycle events.
 type Store interface {
 	CreateBox(ctx context.Context, box *Box) error
 	GetBox(ctx context.Context, name string) (*Box, error)
@@ -245,6 +324,10 @@ type Store interface {
 	UpdateBox(ctx context.Context, box *Box) error
 	UpdateBoxStatus(ctx context.Context, name string, status BoxStatus, lastActive time.Time) error
 	DeleteBox(ctx context.Context, name string) error
+	CreateSnapshot(ctx context.Context, snap *Snapshot) error
+	GetSnapshot(ctx context.Context, idOrImageID string) (*Snapshot, error)
+	ListSnapshots(ctx context.Context, boxName string) ([]*Snapshot, error)
+	DeleteSnapshot(ctx context.Context, id string) error
 	LogEvent(ctx context.Context, boxName string, event EventType, detail string) error
 	ListEvents(ctx context.Context, boxName string, limit int) ([]*Event, error)
 	Close() error
@@ -265,6 +348,7 @@ type LifecycleClient interface {
 	Create(ctx context.Context, opts CreateOpts) (*Box, error)
 	EnsureRunning(ctx context.Context, box *Box) (*Box, error)
 	Pause(ctx context.Context, box *Box) (*Box, error)
+	Snapshot(ctx context.Context, box *Box) (string, error)
 	Terminate(ctx context.Context, box *Box) error
 	ExecStream(ctx context.Context, box *Box, cmd []string, opts *ExecOpts) (*ExecPipes, error)
 	RefreshStatus(ctx context.Context, box *Box) (BoxStatus, error)
@@ -313,4 +397,77 @@ func ValidateBoxName(name string) error {
 		return fmt.Errorf("%w: box name %q must not end with '-'", ErrInvalidConfig, name)
 	}
 	return nil
+}
+
+var volumeNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+var reservedVolumeMountPaths = map[string]struct{}{
+	"/":        {},
+	"/bin":     {},
+	"/sbin":    {},
+	"/usr":     {},
+	"/etc":     {},
+	"/lib":     {},
+	"/lib64":   {},
+	"/proc":    {},
+	"/sys":     {},
+	"/dev":     {},
+	"/run":     {},
+	"/var/run": {},
+}
+
+// ParseVolumeMount parses a "<volume-name>:</abs/mount/path>" specification.
+func ParseVolumeMount(spec string) (VolumeMount, error) {
+	trimmed := strings.TrimSpace(spec)
+	idx := strings.IndexByte(trimmed, ':')
+	if idx <= 0 || idx == len(trimmed)-1 {
+		return VolumeMount{}, fmt.Errorf("%w: volume %q must use format <name>:</mount/path>", ErrInvalidConfig, spec)
+	}
+	vm := VolumeMount{
+		Name:      strings.TrimSpace(trimmed[:idx]),
+		MountPath: strings.TrimSpace(trimmed[idx+1:]),
+	}
+	if err := ValidateVolumeMount(vm); err != nil {
+		return VolumeMount{}, err
+	}
+	vm.MountPath = path.Clean(vm.MountPath)
+	return vm, nil
+}
+
+// ValidateVolumeMount validates a Modal Volume name and Linux mount path.
+func ValidateVolumeMount(vm VolumeMount) error {
+	if !volumeNameRegexp.MatchString(vm.Name) {
+		return fmt.Errorf("%w: volume name %q must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", ErrInvalidConfig, vm.Name)
+	}
+	if !strings.HasPrefix(vm.MountPath, "/") {
+		return fmt.Errorf("%w: volume mount path %q must be an absolute container path starting with '/'", ErrInvalidConfig, vm.MountPath)
+	}
+	cleaned := path.Clean(vm.MountPath)
+	if _, forbidden := reservedVolumeMountPaths[cleaned]; forbidden {
+		return fmt.Errorf("%w: volume mount path %q conflicts with a reserved system directory", ErrInvalidConfig, cleaned)
+	}
+	return nil
+}
+
+func collectPorts(primary int, extras []int) []int {
+	if primary <= 0 {
+		primary = DefaultEncryptedPort
+	}
+	seen := map[int]struct{}{primary: {}}
+	uniqExtras := make([]int, 0, len(extras))
+	for _, p := range extras {
+		if p < 1 || p > 65535 {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		uniqExtras = append(uniqExtras, p)
+	}
+	sort.Ints(uniqExtras)
+	out := make([]int, 0, 1+len(uniqExtras))
+	out = append(out, primary)
+	out = append(out, uniqExtras...)
+	return out
 }

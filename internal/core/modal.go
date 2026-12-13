@@ -2,9 +2,12 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,6 +26,7 @@ const (
 	readyStatusCheckTimeout    = 3 * time.Second
 	tunnelsFetchTimeout        = 15 * time.Second
 	bootstrapExecTimeout       = 60 * time.Second
+	repoCloneTimeout           = 2 * time.Minute
 	exitSnapshotTimeout        = 30 * time.Second
 	modalboxInitPath           = "/usr/local/bin/modalbox-init"
 )
@@ -53,6 +57,7 @@ type sandboxCreateRequest struct {
 	AppName string
 	Image   imageSpec
 	Secrets []string
+	Volumes []types.VolumeMount
 	Params  *modal.SandboxCreateParams
 }
 
@@ -121,6 +126,20 @@ func (b *modalSDKBackend) CreateSandbox(ctx context.Context, req sandboxCreateRe
 			secrets = append(secrets, sec)
 		}
 		params.Secrets = secrets
+	}
+	if len(req.Volumes) > 0 {
+		volumes := make(map[string]*modal.Volume, len(req.Volumes))
+		for _, vm := range req.Volumes {
+			vol, err := b.client.Volumes.FromName(ctx, vm.Name, &modal.VolumeFromNameParams{
+				CreateIfMissing: true,
+				Environment:     b.environment,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("resolve modal volume %q: %w", vm.Name, err)
+			}
+			volumes[vm.MountPath] = vol
+		}
+		params.Volumes = volumes
 	}
 
 	sb, err := b.client.Sandboxes.Create(ctx, app, img, &params)
@@ -487,12 +506,12 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 
 	imgSpec := buildImageSpec(resolved.Image, resolved.InitScript, resolved.DockerLazyScript)
 	modalRuntime := modalRuntimeFromType(resolved.Runtime)
-	bootstrapEnv := buildBootstrapEnv(resolved.SSHPubKey, resolved.AuthToken, resolved.Services, resolved.EncryptedPort, resolved.Runtime)
+	bootstrapEnv := buildBootstrapEnv(resolved.SSHPubKey, resolved.AuthToken, resolved.Services, resolved.EncryptedPort, resolved.Runtime, resolved.EnvVars)
 
 	var sb sandboxHandle
 	if profile.Persistent {
 		sb, err = c.createPersistentSandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
-		if err != nil && isPersistentSandboxUnsupportedError(err) {
+		if err != nil && shouldFallbackToV1(err, len(resolved.Volumes) > 0) {
 			sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		}
 		if err != nil {
@@ -505,12 +524,22 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		}
 	}
 
-	tunnelURL, err := fetchTunnelURL(ctx, sb, resolved.EncryptedPort)
+	ports := resolved.AllPorts()
+	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports)
 	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = sb.Terminate(cleanupCtx, false)
 		cancel()
 		return nil, fmt.Errorf("fetch tunnel url for box %q: %w", resolved.Name, err)
+	}
+
+	if resolved.RepoURL != "" {
+		if err := cloneRepoExec(ctx, sb, resolved.RepoURL, resolved.EnvVars); err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, _ = sb.Terminate(cleanupCtx, false)
+			cancel()
+			return nil, fmt.Errorf("clone repository for box %q: %w", resolved.Name, err)
+		}
 	}
 
 	now := time.Now().UTC()
@@ -523,16 +552,27 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		IdleSecs:      resolved.IdleSecs,
 		SessionSecs:   resolved.SessionSecs,
 		EncryptedPort: resolved.EncryptedPort,
-		TunnelURL:     tunnelURL,
+		ExtraPorts:    append([]int(nil), resolved.ExtraPorts...),
+		TunnelURL:     tunnelURLs[resolved.EncryptedPort],
+		TunnelURLs:    tunnelURLs,
 		AuthToken:     resolved.AuthToken,
 		Services:      resolved.Services,
 		Secrets:       append([]string(nil), resolved.Secrets...),
+		Volumes:       append([]types.VolumeMount(nil), resolved.Volumes...),
+		RepoURL:       resolved.RepoURL,
 		Status:        types.StatusRunning,
 		CreatedAt:     now,
 		LastActiveAt:  now,
 	}
 	return box, nil
 }
+
+type bootstrapError struct {
+	err error
+}
+
+func (e *bootstrapError) Error() string { return e.err.Error() }
+func (e *bootstrapError) Unwrap() error { return e.err }
 
 func (c *ModalClient) createPersistentSandbox(
 	ctx context.Context,
@@ -546,12 +586,13 @@ func (c *ModalClient) createPersistentSandbox(
 	req := sandboxCreateRequest{
 		AppName: opts.AppName,
 		Image:   imgSpec,
-		Secrets: opts.Secrets,
+		Secrets: append([]string(nil), opts.Secrets...),
+		Volumes: append([]types.VolumeMount(nil), opts.Volumes...),
 		Params: &modal.SandboxCreateParams{
 			CPU:                    profile.CPUFloor,
 			MemoryMiB:              profile.MemoryFloorMB,
 			Runtime:                modalRuntime,
-			EncryptedPorts:         []int{opts.EncryptedPort},
+			EncryptedPorts:         opts.AllPorts(),
 			Command:                []string{modalboxInitPath},
 			ExperimentalPersistent: true,
 			// Required to be zero/nil by Modal Go SDK v0.12.0 createSandboxPersistent:
@@ -587,7 +628,7 @@ func (c *ModalClient) createPersistentSandbox(
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = sb.Terminate(cleanupCtx, false)
 		cancel()
-		return nil, fmt.Errorf("bootstrap persistent sandbox %s: %w", sb.ID(), err)
+		return nil, &bootstrapError{err: fmt.Errorf("bootstrap persistent sandbox %s: %w", sb.ID(), err)}
 	}
 
 	return sb, nil
@@ -605,7 +646,8 @@ func (c *ModalClient) createV1Sandbox(
 	req := sandboxCreateRequest{
 		AppName: opts.AppName,
 		Image:   imgSpec,
-		Secrets: opts.Secrets,
+		Secrets: append([]string(nil), opts.Secrets...),
+		Volumes: append([]types.VolumeMount(nil), opts.Volumes...),
 		Params: &modal.SandboxCreateParams{
 			CPU:                    profile.CPUFloor,
 			MemoryMiB:              profile.MemoryFloorMB,
@@ -613,7 +655,7 @@ func (c *ModalClient) createV1Sandbox(
 			GPU:                    opts.GPU,
 			IdleTimeout:            time.Duration(opts.IdleSecs) * time.Second,
 			Timeout:                time.Duration(opts.SessionSecs) * time.Second,
-			EncryptedPorts:         []int{opts.EncryptedPort},
+			EncryptedPorts:         opts.AllPorts(),
 			Command:                []string{modalboxInitPath},
 			Env:                    bootstrapEnv,
 			ExperimentalPersistent: false,
@@ -675,6 +717,101 @@ func runBootstrapExec(ctx context.Context, sb sandboxHandle, env map[string]stri
 		return &types.ExitError{Code: code}
 	}
 	return nil
+}
+
+func cloneRepoExec(ctx context.Context, sb sandboxHandle, repoURL string, envVars map[string]string) error {
+	targetDir := "/home/dev/workspace"
+	if name := repoDirName(repoURL); name != "" {
+		targetDir = "/home/dev/workspace/" + name
+	}
+
+	const cloneScript = `set -euo pipefail
+mkdir -p /home/dev/workspace
+if id -u dev >/dev/null 2>&1; then
+  chown dev:dev /home/dev/workspace
+  if command -v sudo >/dev/null 2>&1; then
+    exec sudo -E -u dev -H -- bash -c 'if [ -f /home/dev/.modalbox_env ]; then . /home/dev/.modalbox_env; fi; GIT_TERMINAL_PROMPT=0 exec git clone -- "$1" "$2"' _ "$1" "$2"
+  fi
+  MODALBOX_CLONE_URL="$1" MODALBOX_CLONE_DIR="$2" exec su -s /bin/bash dev -c 'if [ -f /home/dev/.modalbox_env ]; then . /home/dev/.modalbox_env; fi; GIT_TERMINAL_PROMPT=0 exec git clone -- "$MODALBOX_CLONE_URL" "$MODALBOX_CLONE_DIR"'
+fi
+GIT_TERMINAL_PROMPT=0 exec git clone -- "$1" "$2"`
+
+	var execEnv map[string]string
+	if len(envVars) > 0 {
+		execEnv = make(map[string]string, len(envVars))
+		for k, v := range envVars {
+			execEnv[k] = v
+		}
+	}
+
+	pipes, err := sb.Exec(ctx, []string{"bash", "-c", cloneScript, "_", repoURL, targetDir}, &modal.SandboxExecParams{
+		Stdout:  modal.Pipe,
+		Stderr:  modal.Pipe,
+		Env:     execEnv,
+		Timeout: repoCloneTimeout,
+	})
+	if err != nil {
+		return err
+	}
+
+	var stderrOut string
+	if pipes != nil && pipes.Stderr != nil {
+		data, _ := io.ReadAll(io.LimitReader(pipes.Stderr, 8192))
+		stderrOut = strings.TrimSpace(string(data))
+		_ = pipes.Stderr.Close()
+	}
+	if pipes != nil && pipes.Stdout != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(pipes.Stdout, 8192))
+		_ = pipes.Stdout.Close()
+	}
+
+	code, err := pipes.WaitContext(ctx)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		if stderrOut != "" {
+			return fmt.Errorf("%w: %s", &types.ExitError{Code: code}, stderrOut)
+		}
+		return &types.ExitError{Code: code}
+	}
+	return nil
+}
+
+func repoDirName(repoURL string) string {
+	trimmed := strings.TrimSpace(repoURL)
+	if trimmed == "" {
+		return ""
+	}
+	var rawPath string
+	if strings.Contains(trimmed, "://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return ""
+		}
+		rawPath = parsed.Path
+	} else if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
+		rawPath = trimmed[idx+1:]
+	} else {
+		rawPath = trimmed
+	}
+
+	rawPath = strings.TrimRight(rawPath, "/")
+	if rawPath == "" || rawPath == "/" {
+		return ""
+	}
+	base := path.Base(rawPath)
+	base = strings.TrimSuffix(base, ".git")
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == ".." || strings.HasPrefix(base, "-") {
+		return ""
+	}
+	for _, r := range base {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
+			return ""
+		}
+	}
+	return base
 }
 
 // EnsureRunning guarantees the box's sandbox is active and ready.
@@ -740,16 +877,14 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 		}
 	}
 
-	if cur.TunnelURL == "" {
-		port := cur.EncryptedPort
-		if port == 0 {
-			port = types.DefaultEncryptedPort
-		}
-		url, err := fetchTunnelURL(ctx, sb, port)
+	if needsTunnelRefresh(cur) {
+		ports := cur.AllPorts()
+		urls, err := fetchTunnelURLs(ctx, sb, ports)
 		if err != nil {
 			return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, err)
 		}
-		cur.TunnelURL = url
+		cur.TunnelURLs = urls
+		cur.TunnelURL = urls[ports[0]]
 	}
 
 	cur.Status = types.StatusRunning
@@ -772,16 +907,14 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		if err == nil {
 			exitCode, pollErr := sb.Poll(ctx)
 			if pollErr == nil && exitCode == nil {
-				if cur.TunnelURL == "" {
-					port := cur.EncryptedPort
-					if port == 0 {
-						port = types.DefaultEncryptedPort
-					}
-					url, tErr := fetchTunnelURL(ctx, sb, port)
+				if needsTunnelRefresh(cur) {
+					ports := cur.AllPorts()
+					urls, tErr := fetchTunnelURLs(ctx, sb, ports)
 					if tErr != nil {
 						return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, tErr)
 					}
-					cur.TunnelURL = url
+					cur.TunnelURLs = urls
+					cur.TunnelURL = urls[ports[0]]
 				}
 				cur.Status = types.StatusRunning
 				cur.LastActiveAt = time.Now().UTC()
@@ -824,10 +957,6 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	prevSandboxID := cur.SandboxID
-	port := cur.EncryptedPort
-	if port == 0 {
-		port = types.DefaultEncryptedPort
-	}
 	profile, profileErr := GetProfile(cur.Profile)
 	idleSecs := cur.IdleSecs
 	if idleSecs <= 0 {
@@ -854,11 +983,14 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		}
 	}
 
-	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, port, rt)
+	ports := cur.AllPorts()
+	port := ports[0]
+	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, port, rt, nil)
 	req := sandboxCreateRequest{
 		AppName: appName,
 		Image:   imageSpec{ImageID: cur.SnapshotImageID},
 		Secrets: append([]string(nil), cur.Secrets...),
+		Volumes: append([]types.VolumeMount(nil), cur.Volumes...),
 		Params: &modal.SandboxCreateParams{
 			CPU:                    profile.CPUFloor,
 			MemoryMiB:              profile.MemoryFloorMB,
@@ -866,7 +998,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 			GPU:                    cur.GPU,
 			IdleTimeout:            time.Duration(idleSecs) * time.Second,
 			Timeout:                time.Duration(sessionSecs) * time.Second,
-			EncryptedPorts:         []int{port},
+			EncryptedPorts:         ports,
 			Command:                []string{modalboxInitPath},
 			Env:                    env,
 			ExperimentalPersistent: false,
@@ -881,7 +1013,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w", cur.SnapshotImageID, err)
 	}
 
-	tunnelURL, err := fetchTunnelURL(ctx, newSB, port)
+	tunnelURLs, err := fetchTunnelURLs(ctx, newSB, ports)
 	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = newSB.Terminate(cleanupCtx, false)
@@ -890,7 +1022,8 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	cur.SandboxID = newSB.ID()
-	cur.TunnelURL = tunnelURL
+	cur.TunnelURL = tunnelURLs[port]
+	cur.TunnelURLs = tunnelURLs
 	cur.Status = types.StatusRunning
 	cur.LastActiveAt = time.Now().UTC()
 	if err := c.persistBox(ctx, cur); err != nil {
@@ -1065,6 +1198,149 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		return nil, err
 	}
 	return cur, nil
+}
+
+// Snapshot captures a reusable Modal filesystem snapshot image (im-...) for box
+// without terminating a running sandbox. For non-persistent boxes that are already
+// paused or stopped with an existing SnapshotImageID, it checks for a newer exit
+// snapshot when available and otherwise returns the existing snapshot without waking.
+func (c *ModalClient) Snapshot(ctx context.Context, box *types.Box) (string, error) {
+	if box == nil || (box.SandboxID == "" && box.SnapshotImageID == "") {
+		return "", fmt.Errorf("%w: box and sandbox_id or snapshot_image_id are required", types.ErrInvalidConfig)
+	}
+
+	unlock := c.lockBox(boxLockKey(box))
+	defer unlock()
+
+	cur := c.refreshLatestBox(ctx, box)
+
+	if !cur.IsPersistent() && cur.SandboxID == "" {
+		if cur.SnapshotImageID != "" {
+			return cur.SnapshotImageID, nil
+		}
+		return "", fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, cur.Name)
+	}
+
+	backend, err := c.ensureBackend()
+	if err != nil {
+		return "", err
+	}
+
+	if !cur.IsPersistent() {
+		return c.snapshotV1(ctx, backend, cur)
+	}
+	return c.snapshotPersistent(ctx, backend, cur)
+}
+
+func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cur *types.Box) (string, error) {
+	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	if err != nil {
+		if isNotFoundError(err) {
+			if cur.SnapshotImageID != "" {
+				return cur.SnapshotImageID, nil
+			}
+			return "", fmt.Errorf("%w: sandbox %s not found and has no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
+		}
+		return "", fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
+	}
+
+	exitCode, pollErr := sb.Poll(ctx)
+	if pollErr != nil {
+		if isNotFoundError(pollErr) {
+			if cur.SnapshotImageID != "" {
+				return cur.SnapshotImageID, nil
+			}
+			return "", fmt.Errorf("%w: sandbox %s not found and has no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
+		}
+		return "", fmt.Errorf("poll sandbox %s: %w", cur.SandboxID, pollErr)
+	}
+
+	if exitCode != nil {
+		if exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
+			trimmed := strings.TrimSpace(exitSnapID)
+			if trimmed != cur.SnapshotImageID {
+				cur.SnapshotImageID = trimmed
+				if err := c.persistBox(ctx, cur); err != nil {
+					return "", err
+				}
+				if cur.Name != "" {
+					c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+						prevSandboxID: cur.SandboxID,
+						box:           cloneBox(cur),
+					})
+				}
+			}
+			return cur.SnapshotImageID, nil
+		} else if snapErr != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if cur.SnapshotImageID != "" {
+			return cur.SnapshotImageID, nil
+		}
+		return "", fmt.Errorf("%w: sandbox %s has exited and has no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
+	}
+
+	imgID, err := sb.SnapshotFilesystem(ctx)
+	if err != nil {
+		return "", fmt.Errorf("snapshot sandbox %s: %w", cur.SandboxID, err)
+	}
+	imgID = strings.TrimSpace(imgID)
+	if imgID == "" {
+		return "", fmt.Errorf("snapshot sandbox %s returned empty image ID", cur.SandboxID)
+	}
+
+	cur.SnapshotImageID = imgID
+	if err := c.persistBox(ctx, cur); err != nil {
+		return "", err
+	}
+	if cur.Name != "" {
+		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+			prevSandboxID: cur.SandboxID,
+			box:           cloneBox(cur),
+		})
+	}
+	return imgID, nil
+}
+
+func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBackend, cur *types.Box) (string, error) {
+	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
+	if err != nil {
+		if isNotFoundError(err) {
+			return "", fmt.Errorf("%w: persistent sandbox %s not found", types.ErrSandboxStopped, cur.SandboxID)
+		}
+		return "", fmt.Errorf("load persistent sandbox %s: %w", cur.SandboxID, err)
+	}
+
+	imgID, err := sb.SnapshotFilesystem(ctx)
+	if err != nil {
+		if isSandboxPausedError(err) {
+			boxHint := cur.Name
+			if boxHint == "" {
+				boxHint = cur.SandboxID
+			}
+			return "", fmt.Errorf("%w: persistent sandbox %s is paused; wake it first (e.g. `modalbox up %s`) before taking a live snapshot", types.ErrSandboxPaused, cur.SandboxID, boxHint)
+		}
+		if isNotFoundError(err) {
+			return "", fmt.Errorf("%w: persistent sandbox %s", types.ErrSandboxStopped, cur.SandboxID)
+		}
+		return "", fmt.Errorf("snapshot persistent sandbox %s: %w", cur.SandboxID, err)
+	}
+	imgID = strings.TrimSpace(imgID)
+	if imgID == "" {
+		return "", fmt.Errorf("snapshot persistent sandbox %s returned empty image ID", cur.SandboxID)
+	}
+
+	cur.SnapshotImageID = imgID
+	if err := c.persistBox(ctx, cur); err != nil {
+		return "", err
+	}
+	if cur.Name != "" {
+		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
+			prevSandboxID: cur.SandboxID,
+			box:           cloneBox(cur),
+		})
+	}
+	return imgID, nil
 }
 
 // Terminate stops and permanently terminates the box's sandbox.
@@ -1254,16 +1530,65 @@ func (c *ModalClient) persistBox(ctx context.Context, box *types.Box) error {
 	return err
 }
 
-func fetchTunnelURL(ctx context.Context, sb sandboxHandle, port int) (string, error) {
+func fetchTunnelURLs(ctx context.Context, sb sandboxHandle, ports []int) (map[int]string, error) {
+	if len(ports) == 0 {
+		ports = []int{types.DefaultEncryptedPort}
+	}
+	primaryPort := ports[0]
+	if primaryPort <= 0 {
+		primaryPort = types.DefaultEncryptedPort
+	}
+
 	tunnels, err := sb.Tunnels(ctx, tunnelsFetchTimeout)
+	if err != nil {
+		return nil, err
+	}
+	primaryURL := strings.TrimSpace(tunnels[primaryPort])
+	if primaryURL == "" {
+		return nil, fmt.Errorf("no tunnel found for encrypted port %d", primaryPort)
+	}
+
+	out := make(map[int]string, len(ports))
+	out[primaryPort] = primaryURL
+	for _, p := range ports[1:] {
+		if p < 1 || p > 65535 {
+			continue
+		}
+		if u := strings.TrimSpace(tunnels[p]); u != "" {
+			out[p] = u
+		}
+	}
+	return out, nil
+}
+
+func fetchTunnelURL(ctx context.Context, sb sandboxHandle, port int) (string, error) {
+	if port <= 0 {
+		port = types.DefaultEncryptedPort
+	}
+	urls, err := fetchTunnelURLs(ctx, sb, []int{port})
 	if err != nil {
 		return "", err
 	}
-	url, ok := tunnels[port]
-	if !ok || strings.TrimSpace(url) == "" {
-		return "", fmt.Errorf("no tunnel found for encrypted port %d", port)
+	return urls[port], nil
+}
+
+func needsTunnelRefresh(box *types.Box) bool {
+	if box == nil {
+		return true
 	}
-	return url, nil
+	if strings.TrimSpace(box.TunnelURL) == "" {
+		return true
+	}
+	ports := box.AllPorts()
+	if len(box.TunnelURLs) < len(ports) {
+		return true
+	}
+	for _, p := range ports {
+		if strings.TrimSpace(box.TunnelURLs[p]) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func buildImageSpec(image, initScript, dockerLazyScript string) imageSpec {
@@ -1281,7 +1606,7 @@ func buildImageSpec(image, initScript, dockerLazyScript string) imageSpec {
 	}
 }
 
-func buildBootstrapEnv(sshPubKey, authToken string, services []string, port int, rt types.Runtime) map[string]string {
+func buildBootstrapEnv(sshPubKey, authToken string, services []string, port int, rt types.Runtime, envVars map[string]string) map[string]string {
 	env := map[string]string{
 		"MODALBOX_AUTH_TOKEN": authToken,
 		"MODALBOX_SERVICES":   strings.Join(services, ","),
@@ -1290,6 +1615,9 @@ func buildBootstrapEnv(sshPubKey, authToken string, services []string, port int,
 	}
 	if strings.TrimSpace(sshPubKey) != "" {
 		env["MODALBOX_SSH_PUBKEY"] = strings.TrimSpace(sshPubKey)
+	}
+	if script := EncodeUserEnvScript(envVars); script != "" {
+		env["MODALBOX_USER_ENV_B64"] = base64.StdEncoding.EncodeToString([]byte(script))
 	}
 	return env
 }
@@ -1311,6 +1639,18 @@ func cloneBox(b *types.Box) *types.Box {
 	}
 	if b.Secrets != nil {
 		cp.Secrets = append([]string(nil), b.Secrets...)
+	}
+	if b.ExtraPorts != nil {
+		cp.ExtraPorts = append([]int(nil), b.ExtraPorts...)
+	}
+	if b.Volumes != nil {
+		cp.Volumes = append([]types.VolumeMount(nil), b.Volumes...)
+	}
+	if b.TunnelURLs != nil {
+		cp.TunnelURLs = make(map[int]string, len(b.TunnelURLs))
+		for k, v := range b.TunnelURLs {
+			cp.TunnelURLs[k] = v
+		}
 	}
 	return &cp
 }
@@ -1351,6 +1691,35 @@ func isInvalidError(err error) bool {
 	return errors.As(err, &ptr)
 }
 
+func isPermissionDeniedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "permissiondenied") || strings.Contains(msg, "permission denied")
+}
+
+func isPersistentVolumesUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isInvalidError(err) || isPermissionDeniedError(err)
+}
+
+func shouldFallbackToV1(err error, hasVolumes bool) bool {
+	if err == nil {
+		return false
+	}
+	var bootErr *bootstrapError
+	if errors.As(err, &bootErr) {
+		return false
+	}
+	if isPersistentSandboxUnsupportedError(err) {
+		return true
+	}
+	return hasVolumes && isPersistentVolumesUnsupportedError(err)
+}
+
 func isPersistentSandboxUnsupportedError(err error) bool {
 	if err == nil {
 		return false
@@ -1373,7 +1742,7 @@ func isExperimentalOptionsInvalidError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	isPermissionDenied := strings.Contains(msg, "permissiondenied") || strings.Contains(msg, "permission denied")
+	isPermissionDenied := isPermissionDeniedError(err)
 	if !isInvalidError(err) && !isPermissionDenied {
 		return false
 	}

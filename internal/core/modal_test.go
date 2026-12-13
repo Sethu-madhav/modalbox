@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -148,6 +149,9 @@ func (f *fakeSandbox) SnapshotFilesystem(_ context.Context) (string, error) {
 	if f.snapshotErr != nil {
 		return "", f.snapshotErr
 	}
+	if f.persistent && f.paused {
+		return "", modal.SandboxPaused{Exception: "The current Sandbox session has stopped or is shutting down. Call ExperimentalResume and retry."}
+	}
 	if f.snapshotID == "" {
 		f.snapshotID = "im-snap-" + f.id
 	}
@@ -222,6 +226,8 @@ type fakeBackend struct {
 	failFirstExpOpt bool
 	failExpOptMsg   string
 	nextTunnelsErr  error
+	nextTunnels     map[int]string
+	nextExecHandler func(ctx context.Context, cmd []string, params *modal.SandboxExecParams) (*types.ExecPipes, error)
 	checkAppErr     error
 	closed          bool
 }
@@ -253,8 +259,14 @@ func (b *fakeBackend) CreateSandbox(ctx context.Context, req sandboxCreateReques
 	if req.Secrets != nil {
 		reqCopy.Secrets = append([]string(nil), req.Secrets...)
 	}
+	if req.Volumes != nil {
+		reqCopy.Volumes = append([]types.VolumeMount(nil), req.Volumes...)
+	}
 	if req.Params != nil {
 		pCopy := *req.Params
+		if req.Params.EncryptedPorts != nil {
+			pCopy.EncryptedPorts = append([]int(nil), req.Params.EncryptedPorts...)
+		}
 		if req.Params.ExperimentalOptions != nil {
 			pCopy.ExperimentalOptions = make(map[string]any, len(req.Params.ExperimentalOptions))
 			for k, v := range req.Params.ExperimentalOptions {
@@ -294,21 +306,41 @@ func (b *fakeBackend) CreateSandbox(ctx context.Context, req sandboxCreateReques
 		prefix = "sx-"
 	}
 	id := fmt.Sprintf("%s%03d", prefix, b.createSeq)
-	port := types.DefaultEncryptedPort
-	if len(req.Params.EncryptedPorts) > 0 {
-		port = req.Params.EncryptedPorts[0]
+	ports := req.Params.EncryptedPorts
+	if len(ports) == 0 {
+		ports = []int{types.DefaultEncryptedPort}
 	}
 
 	tunnelsErr := b.nextTunnelsErr
 	b.nextTunnelsErr = nil
 
+	var tunnels map[int]string
+	if b.nextTunnels != nil {
+		tunnels = make(map[int]string, len(b.nextTunnels))
+		for k, v := range b.nextTunnels {
+			tunnels[k] = v
+		}
+		b.nextTunnels = nil
+	} else {
+		tunnels = make(map[int]string, len(ports))
+		for i, p := range ports {
+			if i == 0 {
+				tunnels[p] = fmt.Sprintf("https://%s.modal.host", id)
+			} else {
+				tunnels[p] = fmt.Sprintf("https://%s-p%d.modal.host", id, p)
+			}
+		}
+	}
+
+	execHandler := b.nextExecHandler
+	b.nextExecHandler = nil
+
 	sb := &fakeSandbox{
-		id:         id,
-		persistent: req.Params.ExperimentalPersistent,
-		tunnels: map[int]string{
-			port: fmt.Sprintf("https://%s.modal.host", id),
-		},
-		tunnelsErr: tunnelsErr,
+		id:          id,
+		persistent:  req.Params.ExperimentalPersistent,
+		tunnels:     tunnels,
+		tunnelsErr:  tunnelsErr,
+		execHandler: execHandler,
 	}
 	b.sandboxes[id] = sb
 	return sb, nil
@@ -1402,6 +1434,10 @@ func TestDefaultImageCommandsHardening(t *testing.T) {
 		!strings.Contains(joined, "chmod 0775 /var/lock/modalbox") {
 		t.Fatalf("DefaultImageCommands missing /var/lock/modalbox dev:docker 0775 setup")
 	}
+	wantEnvHook := "[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env"
+	if !strings.Contains(joined, wantEnvHook) || !strings.Contains(joined, "/etc/profile.d/modalbox.sh") || !strings.Contains(joined, "/home/dev/.bashrc") {
+		t.Fatalf("DefaultImageCommands missing .modalbox_env shell profile/bashrc sourcing")
+	}
 }
 
 type failingUpdateStore struct {
@@ -1572,5 +1608,605 @@ func TestIsExperimentalOptionsInvalidErrorHandlesPermissionDenied(t *testing.T) 
 	}
 	if !isPersistentSandboxUnsupportedError(errors.New("rpc error: code = PermissionDenied desc = Persistent Sandboxes are not available for this workspace yet.")) {
 		t.Fatalf("expected PermissionDenied on Persistent Sandboxes to trigger V1 fallback")
+	}
+}
+
+func TestModalClientVolumesMultiPortsEnvAndRepoOnCreate(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open error = %v", err)
+	}
+	defer st.Close()
+
+	fb := newFakeBackend()
+	client, err := NewModalClient(&types.Config{AppName: "modalbox"}, WithStore(st), WithDisableFileLock(), withBackend(fb))
+	if err != nil {
+		t.Fatalf("NewModalClient error = %v", err)
+	}
+
+	vols := []types.VolumeMount{
+		{Name: "hf-cache", MountPath: "/home/dev/.cache/huggingface/"},
+		{Name: "datasets", MountPath: "/mnt/datasets"},
+	}
+	wantVols := []types.VolumeMount{
+		{Name: "hf-cache", MountPath: "/home/dev/.cache/huggingface"},
+		{Name: "datasets", MountPath: "/mnt/datasets"},
+	}
+
+	// 1. Persistent sandbox (dev) with volumes, extra ports, .env vars, and repo URL.
+	devBox, err := client.Create(ctx, types.CreateOpts{
+		Name:       "fullstack",
+		Profile:    types.ProfileDev,
+		ExtraPorts: []int{8000, 3000, 3773},
+		Volumes:    vols,
+		RepoURL:    "https://github.com/acme/webapp.git",
+		EnvVars: map[string]string{
+			"Z_VAR":  "last",
+			"A_VAR":  "it's ok",
+			"API_OK": "1",
+		},
+		SSHPubKey: "ssh-ed25519 AAAAC3Nza test@mac",
+	})
+	if err != nil {
+		t.Fatalf("Create(dev) error = %v", err)
+	}
+	if err := st.CreateBox(ctx, devBox); err != nil {
+		t.Fatalf("store.CreateBox error = %v", err)
+	}
+
+	if !reflect.DeepEqual(devBox.Volumes, wantVols) {
+		t.Fatalf("devBox.Volumes = %+v, want %+v", devBox.Volumes, wantVols)
+	}
+	if !reflect.DeepEqual(devBox.ExtraPorts, []int{3000, 8000}) {
+		t.Fatalf("devBox.ExtraPorts = %v, want [3000 8000]", devBox.ExtraPorts)
+	}
+	if devBox.RepoURL != "https://github.com/acme/webapp.git" {
+		t.Fatalf("devBox.RepoURL = %q", devBox.RepoURL)
+	}
+	if devBox.TunnelURL != "https://sx-001.modal.host" {
+		t.Fatalf("devBox.TunnelURL = %q", devBox.TunnelURL)
+	}
+	wantDevTunnels := map[int]string{
+		3773: "https://sx-001.modal.host",
+		3000: "https://sx-001-p3000.modal.host",
+		8000: "https://sx-001-p8000.modal.host",
+	}
+	if !reflect.DeepEqual(devBox.TunnelURLs, wantDevTunnels) {
+		t.Fatalf("devBox.TunnelURLs = %+v, want %+v", devBox.TunnelURLs, wantDevTunnels)
+	}
+
+	devReq := fb.createReqs[0]
+	if !reflect.DeepEqual(devReq.Volumes, wantVols) {
+		t.Fatalf("persistent create req Volumes = %+v, want %+v", devReq.Volumes, wantVols)
+	}
+	if !reflect.DeepEqual(devReq.Params.EncryptedPorts, []int{3773, 3000, 8000}) {
+		t.Fatalf("persistent create req EncryptedPorts = %v, want [3773 3000 8000]", devReq.Params.EncryptedPorts)
+	}
+
+	devSB := fb.sandboxes[devBox.SandboxID]
+	if len(devSB.execCalls) != 2 {
+		t.Fatalf("expected 2 exec calls (bootstrap + git clone), got %d", len(devSB.execCalls))
+	}
+
+	// Verify bootstrap exec received MODALBOX_USER_ENV_B64 with sorted shell-escaped exports.
+	b64 := devSB.execCalls[0].params.Env["MODALBOX_USER_ENV_B64"]
+	if b64 == "" {
+		t.Fatalf("bootstrap env missing MODALBOX_USER_ENV_B64: %+v", devSB.execCalls[0].params.Env)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatalf("base64 decode MODALBOX_USER_ENV_B64: %v", err)
+	}
+	wantDecoded := "export API_OK='1'\nexport A_VAR='it'\\''s ok'\nexport Z_VAR='last'\n"
+	if string(decoded) != wantDecoded {
+		t.Fatalf("decoded MODALBOX_USER_ENV_B64 = %q, want %q", string(decoded), wantDecoded)
+	}
+
+	// Verify git clone exec ran as dev with `--` before URL into /home/dev/workspace/webapp.
+	cloneCall := devSB.execCalls[1]
+	if len(cloneCall.cmd) != 6 || cloneCall.cmd[0] != "bash" || cloneCall.cmd[1] != "-c" {
+		t.Fatalf("unexpected clone cmd shape: %v", cloneCall.cmd)
+	}
+	if !strings.Contains(cloneCall.cmd[2], "git clone -- ") || !strings.Contains(cloneCall.cmd[2], "dev") {
+		t.Fatalf("clone script missing safe `git clone --` or dev user handling: %s", cloneCall.cmd[2])
+	}
+	if cloneCall.cmd[4] != "https://github.com/acme/webapp.git" || cloneCall.cmd[5] != "/home/dev/workspace/webapp" {
+		t.Fatalf("clone args = (%q, %q), want (repoURL, /home/dev/workspace/webapp)", cloneCall.cmd[4], cloneCall.cmd[5])
+	}
+
+	// 2. GPU (V1) sandbox: volumes, multi-ports, env, repo on Create AND preserved on V1 recreate!
+	gpuBox, err := client.Create(ctx, types.CreateOpts{
+		Name:       "trainer",
+		Profile:    types.ProfileGPU,
+		GPU:        "L4",
+		ExtraPorts: []int{8888, 6006},
+		Volumes:    vols,
+		RepoURL:    "git@github.com:acme/ml-models.git",
+		EnvVars:    map[string]string{"WANDB_MODE": "offline"},
+	})
+	if err != nil {
+		t.Fatalf("Create(gpu) error = %v", err)
+	}
+	if err := st.CreateBox(ctx, gpuBox); err != nil {
+		t.Fatalf("store.CreateBox(gpu) error = %v", err)
+	}
+
+	gpuReq := fb.createReqs[1]
+	if !reflect.DeepEqual(gpuReq.Volumes, wantVols) {
+		t.Fatalf("gpu create req Volumes = %+v, want %+v", gpuReq.Volumes, wantVols)
+	}
+	if !reflect.DeepEqual(gpuReq.Params.EncryptedPorts, []int{3773, 6006, 8888}) {
+		t.Fatalf("gpu create req EncryptedPorts = %v, want [3773 6006 8888]", gpuReq.Params.EncryptedPorts)
+	}
+	if gpuReq.Params.Env["MODALBOX_USER_ENV_B64"] == "" {
+		t.Fatalf("gpu V1 create req missing MODALBOX_USER_ENV_B64")
+	}
+	gpuSB := fb.sandboxes[gpuBox.SandboxID]
+	if len(gpuSB.execCalls) != 1 || gpuSB.execCalls[0].cmd[4] != "git@github.com:acme/ml-models.git" || gpuSB.execCalls[0].cmd[5] != "/home/dev/workspace/ml-models" {
+		t.Fatalf("gpu clone exec call mismatch: %+v", gpuSB.execCalls)
+	}
+
+	// Pause and wake GPU box -> verify recreate re-attaches Volumes & ExtraPorts and refreshes TunnelURLs!
+	pausedGPU, err := client.Pause(ctx, gpuBox)
+	if err != nil {
+		t.Fatalf("Pause(gpu) error = %v", err)
+	}
+	wokenGPU, err := client.EnsureRunning(ctx, pausedGPU)
+	if err != nil {
+		t.Fatalf("EnsureRunning(gpu) error = %v", err)
+	}
+
+	recreateReq := fb.createReqs[2]
+	if !reflect.DeepEqual(recreateReq.Volumes, wantVols) {
+		t.Fatalf("recreate req Volumes = %+v, want %+v", recreateReq.Volumes, wantVols)
+	}
+	if !reflect.DeepEqual(recreateReq.Params.EncryptedPorts, []int{3773, 6006, 8888}) {
+		t.Fatalf("recreate req EncryptedPorts = %v, want [3773 6006 8888]", recreateReq.Params.EncryptedPorts)
+	}
+	wantWokenTunnels := map[int]string{
+		3773: fmt.Sprintf("https://%s.modal.host", wokenGPU.SandboxID),
+		6006: fmt.Sprintf("https://%s-p6006.modal.host", wokenGPU.SandboxID),
+		8888: fmt.Sprintf("https://%s-p8888.modal.host", wokenGPU.SandboxID),
+	}
+	if !reflect.DeepEqual(wokenGPU.TunnelURLs, wantWokenTunnels) || wokenGPU.TunnelURL != wantWokenTunnels[3773] {
+		t.Fatalf("wokenGPU tunnels = (%q, %+v), want %+v", wokenGPU.TunnelURL, wokenGPU.TunnelURLs, wantWokenTunnels)
+	}
+	if !reflect.DeepEqual(wokenGPU.Volumes, wantVols) || !reflect.DeepEqual(wokenGPU.ExtraPorts, []int{6006, 8888}) {
+		t.Fatalf("wokenGPU metadata lost: vols=%+v ports=%v", wokenGPU.Volumes, wokenGPU.ExtraPorts)
+	}
+}
+
+func TestModalClientPersistentVolumesFallbackToV1(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "InvalidError on persistent volumes falls back to V1",
+			err:  modal.InvalidError{Exception: "Volumes are not supported on persistent Sandboxes yet."},
+		},
+		{
+			name: "PermissionDenied on persistent volumes falls back to V1",
+			err:  errors.New("rpc error: code = PermissionDenied desc = volume mounts unavailable for persistent sandboxes"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fb := newFakeBackend()
+			fb.createErrs = []error{tc.err}
+
+			client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(fb))
+			if err != nil {
+				t.Fatalf("NewModalClient error = %v", err)
+			}
+
+			box, err := client.Create(ctx, types.CreateOpts{
+				Name:    "vol-fallback",
+				Profile: types.ProfileDev,
+				Volumes: []types.VolumeMount{{Name: "cache", MountPath: "/mnt/cache"}},
+			})
+			if err != nil {
+				t.Fatalf("Create with persistent volume fallback error = %v", err)
+			}
+			if box.IsPersistent() {
+				t.Fatalf("expected V1 sb-* fallback sandbox, got %s", box.SandboxID)
+			}
+			if len(fb.createReqs) != 2 {
+				t.Fatalf("createReqs = %d, want 2", len(fb.createReqs))
+			}
+			if !fb.createReqs[0].Params.ExperimentalPersistent || fb.createReqs[1].Params.ExperimentalPersistent {
+				t.Fatalf("expected persistent attempt followed by V1 fallback")
+			}
+			if len(fb.createReqs[1].Volumes) != 1 || fb.createReqs[1].Volumes[0].Name != "cache" {
+				t.Fatalf("V1 fallback missing volumes: %+v", fb.createReqs[1].Volumes)
+			}
+			if len(box.Volumes) != 1 || box.Volumes[0].MountPath != "/mnt/cache" {
+				t.Fatalf("returned box missing volumes: %+v", box.Volumes)
+			}
+		})
+	}
+
+	t.Run("bootstrap exec failure on persistent sandbox does NOT fall back to V1", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.nextExecHandler = func(_ context.Context, _ []string, _ *modal.SandboxExecParams) (*types.ExecPipes, error) {
+			return nil, modal.InvalidError{Exception: "exec rejected"}
+		}
+		client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(fb))
+		if err != nil {
+			t.Fatalf("NewModalClient error = %v", err)
+		}
+		_, err = client.Create(ctx, types.CreateOpts{
+			Name:    "boot-fail",
+			Profile: types.ProfileDev,
+			Volumes: []types.VolumeMount{{Name: "cache", MountPath: "/mnt/cache"}},
+		})
+		if err == nil {
+			t.Fatalf("expected bootstrap error, got nil")
+		}
+		if len(fb.createReqs) != 1 {
+			t.Fatalf("createReqs = %d, want 1 (must not fall back to V1 after bootstrap failure)", len(fb.createReqs))
+		}
+		if fb.sandboxes["sx-001"].termCalls.Load() != 1 {
+			t.Fatalf("failed persistent sandbox was not terminated")
+		}
+	})
+}
+
+func TestModalClientMultiPortTunnelRefreshOnEnsureRunning(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open error = %v", err)
+	}
+	defer st.Close()
+
+	fb := newFakeBackend()
+	fb.sandboxes["sx-multi"] = &fakeSandbox{
+		id:         "sx-multi",
+		persistent: true,
+		tunnels: map[int]string{
+			3773: "https://sx-multi.modal.host",
+			3000: "https://sx-multi-p3000.modal.host",
+			8000: "https://sx-multi-p8000.modal.host",
+		},
+	}
+
+	client, err := NewModalClient(&types.Config{}, WithStore(st), WithDisableFileLock(), withBackend(fb))
+	if err != nil {
+		t.Fatalf("NewModalClient error = %v", err)
+	}
+
+	// Box is running with primary TunnelURL populated, but missing extra port 8000 in TunnelURLs.
+	box := &types.Box{
+		Name:          "multi-web",
+		SandboxID:     "sx-multi",
+		Profile:       types.ProfileDev,
+		Runtime:       types.RuntimeVM,
+		EncryptedPort: 3773,
+		ExtraPorts:    []int{3000, 8000},
+		TunnelURL:     "https://sx-multi.modal.host",
+		TunnelURLs:    map[int]string{3773: "https://sx-multi.modal.host", 3000: "https://sx-multi-p3000.modal.host"},
+		Status:        types.StatusRunning,
+	}
+	if err := st.CreateBox(ctx, box); err != nil {
+		t.Fatalf("CreateBox error = %v", err)
+	}
+
+	refreshed, err := client.EnsureRunning(ctx, cloneBox(box))
+	if err != nil {
+		t.Fatalf("EnsureRunning error = %v", err)
+	}
+	if refreshed.TunnelURLs[8000] != "https://sx-multi-p8000.modal.host" || refreshed.TunnelURL != "https://sx-multi.modal.host" {
+		t.Fatalf("EnsureRunning did not refresh missing port 8000: %+v", refreshed.TunnelURLs)
+	}
+
+	// Primary port missing tunnel URL on Create must fail and terminate orphan.
+	fb.nextTunnels = map[int]string{
+		3000: "https://only-extra.modal.host",
+	}
+	_, err = client.Create(ctx, types.CreateOpts{
+		Name:       "missing-primary",
+		Profile:    types.ProfileLite,
+		ExtraPorts: []int{3000},
+	})
+	if err == nil || !strings.Contains(err.Error(), "3773") {
+		t.Fatalf("expected error for missing primary port 3773 tunnel, got %v", err)
+	}
+	orphan := fb.sandboxes["sx-001"]
+	if orphan == nil || orphan.termCalls.Load() != 1 {
+		t.Fatalf("orphan sandbox was not terminated on missing primary tunnel")
+	}
+}
+
+func TestModalClientSnapshotLifecycleAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open error = %v", err)
+	}
+	defer st.Close()
+
+	fb := newFakeBackend()
+	client, err := NewModalClient(&types.Config{}, WithStore(st), WithDisableFileLock(), withBackend(fb))
+	if err != nil {
+		t.Fatalf("NewModalClient error = %v", err)
+	}
+
+	t.Run("running persistent sandbox snapshots live without terminating", func(t *testing.T) {
+		box, err := client.Create(ctx, types.CreateOpts{Name: "snap-dev", Profile: types.ProfileDev})
+		if err != nil {
+			t.Fatalf("Create error = %v", err)
+		}
+		if err := st.CreateBox(ctx, box); err != nil {
+			t.Fatalf("CreateBox error = %v", err)
+		}
+
+		imgID, err := client.Snapshot(ctx, box)
+		if err != nil {
+			t.Fatalf("Snapshot(running persistent) error = %v", err)
+		}
+		if !strings.HasPrefix(imgID, "im-") {
+			t.Fatalf("Snapshot image ID = %q, want im-*", imgID)
+		}
+		sb := fb.sandboxes[box.SandboxID]
+		if sb.termCalls.Load() != 0 || sb.pauseCalls.Load() != 0 || sb.snapCalls.Load() != 1 {
+			t.Fatalf("unexpected side effects on live persistent snapshot: term=%d pause=%d snap=%d",
+				sb.termCalls.Load(), sb.pauseCalls.Load(), sb.snapCalls.Load())
+		}
+		stored, err := st.GetBox(ctx, "snap-dev")
+		if err != nil || stored.SnapshotImageID != imgID || stored.Status != types.StatusRunning {
+			t.Fatalf("stored box after live snapshot = (%+v, %v)", stored, err)
+		}
+
+		// Pause persistent box -> Snapshot returns clear ErrSandboxPaused suggesting wake.
+		paused, err := client.Pause(ctx, stored)
+		if err != nil {
+			t.Fatalf("Pause error = %v", err)
+		}
+		if _, err := client.Snapshot(ctx, paused); !errors.Is(err, types.ErrSandboxPaused) {
+			t.Fatalf("Snapshot(paused persistent) error = %v, want %v", err, types.ErrSandboxPaused)
+		}
+	})
+
+	t.Run("running GPU sandbox snapshots live without terminating", func(t *testing.T) {
+		box, err := client.Create(ctx, types.CreateOpts{Name: "snap-gpu-live", Profile: types.ProfileGPU, GPU: "T4"})
+		if err != nil {
+			t.Fatalf("Create error = %v", err)
+		}
+		if err := st.CreateBox(ctx, box); err != nil {
+			t.Fatalf("CreateBox error = %v", err)
+		}
+
+		imgID, err := client.Snapshot(ctx, box)
+		if err != nil {
+			t.Fatalf("Snapshot(running gpu) error = %v", err)
+		}
+		sb := fb.sandboxes[box.SandboxID]
+		if sb.termCalls.Load() != 0 || sb.snapCalls.Load() != 1 {
+			t.Fatalf("running GPU snapshot must not terminate: term=%d snap=%d", sb.termCalls.Load(), sb.snapCalls.Load())
+		}
+		stored, err := st.GetBox(ctx, "snap-gpu-live")
+		if err != nil || stored.SnapshotImageID != imgID || stored.Status != types.StatusRunning {
+			t.Fatalf("stored GPU box mismatch: (%+v, %v)", stored, err)
+		}
+	})
+
+	t.Run("paused GPU sandbox returns existing snapshot without waking and recovers newer exit snapshot", func(t *testing.T) {
+		box, err := client.Create(ctx, types.CreateOpts{Name: "snap-gpu-paused", Profile: types.ProfileGPU, GPU: "T4"})
+		if err != nil {
+			t.Fatalf("Create error = %v", err)
+		}
+		if err := st.CreateBox(ctx, box); err != nil {
+			t.Fatalf("CreateBox error = %v", err)
+		}
+		paused, err := client.Pause(ctx, box)
+		if err != nil {
+			t.Fatalf("Pause error = %v", err)
+		}
+		reqsBefore := len(fb.createReqs)
+
+		// No exit snapshot -> returns existing SnapshotImageID cleanly without waking.
+		imgID, err := client.Snapshot(ctx, paused)
+		if err != nil {
+			t.Fatalf("Snapshot(paused gpu) error = %v", err)
+		}
+		if imgID != paused.SnapshotImageID {
+			t.Fatalf("Snapshot(paused gpu) = %q, want %q", imgID, paused.SnapshotImageID)
+		}
+		if len(fb.createReqs) != reqsBefore {
+			t.Fatalf("Snapshot unexpectedly woke paused GPU box (createReqs %d -> %d)", reqsBefore, len(fb.createReqs))
+		}
+
+		// Newer exit snapshot exists on exited sandbox -> recovers and persists without waking.
+		fb.sandboxes[paused.SandboxID].exitSnapshotID = "im-exit-newer-99"
+		imgID2, err := client.Snapshot(ctx, paused)
+		if err != nil {
+			t.Fatalf("Snapshot(paused gpu with newer exit snap) error = %v", err)
+		}
+		if imgID2 != "im-exit-newer-99" {
+			t.Fatalf("Snapshot = %q, want im-exit-newer-99", imgID2)
+		}
+		stored, err := st.GetBox(ctx, "snap-gpu-paused")
+		if err != nil || stored.SnapshotImageID != "im-exit-newer-99" {
+			t.Fatalf("store not updated with newer exit snapshot: (%+v, %v)", stored, err)
+		}
+
+		// GC'd sandbox (NotFound) with existing snapshot returns existing snapshot without waking.
+		delete(fb.sandboxes, paused.SandboxID)
+		imgID3, err := client.Snapshot(ctx, stored)
+		if err != nil || imgID3 != "im-exit-newer-99" {
+			t.Fatalf("Snapshot(NotFound with snapshot) = (%q, %v), want im-exit-newer-99", imgID3, err)
+		}
+		if len(fb.createReqs) != reqsBefore {
+			t.Fatalf("Snapshot woke box when sandbox was NotFound")
+		}
+	})
+
+	t.Run("stopped GPU sandbox with no snapshot returns ErrSandboxStopped", func(t *testing.T) {
+		fb.sandboxes["sb-nosnap"] = &fakeSandbox{id: "sb-nosnap", terminated: true, exitCode: 0}
+		box := &types.Box{Name: "nosnap", SandboxID: "sb-nosnap", Profile: types.ProfileGPU, Status: types.StatusStopped}
+		if _, err := client.Snapshot(ctx, box); !errors.Is(err, types.ErrSandboxStopped) {
+			t.Fatalf("Snapshot(stopped no snapshot) error = %v, want %v", err, types.ErrSandboxStopped)
+		}
+	})
+
+	t.Run("concurrent Snapshot calls are race-safe", func(t *testing.T) {
+		box, err := client.Create(ctx, types.CreateOpts{Name: "snap-race", Profile: types.ProfileLite})
+		if err != nil {
+			t.Fatalf("Create error = %v", err)
+		}
+		if err := st.CreateBox(ctx, box); err != nil {
+			t.Fatalf("CreateBox error = %v", err)
+		}
+
+		const n = 8
+		var wg sync.WaitGroup
+		ids := make([]string, n)
+		errs := make([]error, n)
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ids[idx], errs[idx] = client.Snapshot(ctx, cloneBox(box))
+			}(i)
+		}
+		wg.Wait()
+		for i := 0; i < n; i++ {
+			if errs[i] != nil || !strings.HasPrefix(ids[i], "im-") {
+				t.Fatalf("concurrent Snapshot[%d] = (%q, %v)", i, ids[i], errs[i])
+			}
+		}
+	})
+}
+
+func TestModalClientRepoCloneFailureTerminatesOrphan(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("persistent sandbox clone failure terminates orphan and surfaces stderr", func(t *testing.T) {
+		fb := newFakeBackend()
+		callCount := 0
+		fb.nextExecHandler = func(_ context.Context, cmd []string, _ *modal.SandboxExecParams) (*types.ExecPipes, error) {
+			callCount++
+			if callCount == 1 {
+				// Bootstrap exec succeeds.
+				return &types.ExecPipes{
+					Stdin:  nopWriteCloser{},
+					Stdout: io.NopCloser(strings.NewReader("")),
+					Stderr: io.NopCloser(strings.NewReader("")),
+					WaitContextFunc: func(context.Context) (int, error) {
+						return 0, nil
+					},
+				}, nil
+			}
+			// Repo clone fails with exit 128.
+			return &types.ExecPipes{
+				Stdin:  nopWriteCloser{},
+				Stdout: io.NopCloser(strings.NewReader("")),
+				Stderr: io.NopCloser(strings.NewReader("fatal: repository not found")),
+				WaitContextFunc: func(context.Context) (int, error) {
+					return 128, nil
+				},
+			}, nil
+		}
+
+		client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(fb))
+		if err != nil {
+			t.Fatalf("NewModalClient error = %v", err)
+		}
+		_, err = client.Create(ctx, types.CreateOpts{
+			Name:    "clone-fail",
+			Profile: types.ProfileDev,
+			RepoURL: "https://github.com/acme/private-missing.git",
+		})
+		if err == nil || !strings.Contains(err.Error(), "repository not found") {
+			t.Fatalf("Create(clone fail) error = %v, want stderr message", err)
+		}
+		sb := fb.sandboxes["sx-001"]
+		if sb == nil || sb.termCalls.Load() != 1 || !sb.terminated {
+			t.Fatalf("orphan sandbox was not terminated on repo clone failure: %+v", sb)
+		}
+	})
+
+	t.Run("V1 GPU sandbox clone failure terminates orphan cleanly", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.nextExecHandler = func(_ context.Context, _ []string, _ *modal.SandboxExecParams) (*types.ExecPipes, error) {
+			return &types.ExecPipes{
+				Stdin:  nopWriteCloser{},
+				Stdout: io.NopCloser(strings.NewReader("")),
+				Stderr: io.NopCloser(strings.NewReader("fatal: authentication failed")),
+				WaitContextFunc: func(context.Context) (int, error) {
+					return 128, nil
+				},
+			}, nil
+		}
+
+		client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(fb))
+		if err != nil {
+			t.Fatalf("NewModalClient error = %v", err)
+		}
+		_, err = client.Create(ctx, types.CreateOpts{
+			Name:    "gpu-clone-fail",
+			Profile: types.ProfileGPU,
+			GPU:     "T4",
+			RepoURL: "https://github.com/acme/private.git",
+		})
+		if err == nil || !strings.Contains(err.Error(), "authentication failed") {
+			t.Fatalf("Create(gpu clone fail) error = %v, want stderr message", err)
+		}
+		sb := fb.sandboxes["sb-001"]
+		if sb == nil || sb.termCalls.Load() != 1 || !sb.terminated {
+			t.Fatalf("orphan GPU sandbox was not terminated on repo clone failure: %+v", sb)
+		}
+		if _, hasUserEnv := fb.createReqs[0].Params.Env["MODALBOX_USER_ENV_B64"]; hasUserEnv {
+			t.Fatalf("MODALBOX_USER_ENV_B64 should be omitted when EnvVars is empty")
+		}
+	})
+
+	t.Run("repoDirName extracts clean directory names and falls back safely", func(t *testing.T) {
+		tests := []struct {
+			url  string
+			want string
+		}{
+			{"https://github.com/org/my-repo.git", "my-repo"},
+			{"https://github.com/org/my-repo/", "my-repo"},
+			{"https://github.com/org/my-repo.git?ref=main", "my-repo"},
+			{"git@github.com:org/sub_repo.git", "sub_repo"},
+			{"ssh://git@github.com/org/app.v2.git", "app.v2"},
+			{"https://github.com", ""},
+			{"https://github.com/", ""},
+			{"https://github.com/org/-bad", ""},
+			{"https://github.com/org/..", ""},
+		}
+		for _, tc := range tests {
+			if got := repoDirName(tc.url); got != tc.want {
+				t.Errorf("repoDirName(%q) = %q, want %q", tc.url, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestCloneBoxDeepCopiesSlicesAndMaps(t *testing.T) {
+	orig := &types.Box{
+		Name:       "deep",
+		Services:   []string{"t3"},
+		Secrets:    []string{"sec1"},
+		ExtraPorts: []int{3000, 8000},
+		Volumes:    []types.VolumeMount{{Name: "v1", MountPath: "/data"}},
+		TunnelURLs: map[int]string{3773: "https://a", 3000: "https://b"},
+	}
+	cp := cloneBox(orig)
+	cp.Services[0] = "changed"
+	cp.Secrets[0] = "changed"
+	cp.ExtraPorts[0] = 9999
+	cp.Volumes[0].Name = "changed"
+	cp.TunnelURLs[3000] = "https://mutated"
+
+	if orig.Services[0] != "t3" || orig.Secrets[0] != "sec1" || orig.ExtraPorts[0] != 3000 ||
+		orig.Volumes[0].Name != "v1" || orig.TunnelURLs[3000] != "https://b" {
+		t.Fatalf("cloneBox shared mutable state with original: %+v", orig)
 	}
 }

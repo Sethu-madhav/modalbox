@@ -114,11 +114,18 @@ RUN mkdir -p /run/sshd /etc/ssh/sshd_config.d \
     && ssh-keygen -A \
     && /usr/sbin/sshd -t
 
-# Ensure SSH login shells inherit /usr/local/bin, Go, and user local bin on PATH.
+# Ensure SSH login shells and non-login SSH commands inherit PATH and injected .env variables.
 RUN printf '%s\n' \
     'export PATH="/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH}"' \
+    '[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env' \
     > /etc/profile.d/modalbox.sh \
-    && chmod 0644 /etc/profile.d/modalbox.sh
+    && chmod 0644 /etc/profile.d/modalbox.sh \
+    && { printf '%s\n' \
+        'export PATH="/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH}"' \
+        '[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env'; \
+        [ -f /home/dev/.bashrc ] && cat /home/dev/.bashrc || true; } > /home/dev/.bashrc.tmp \
+    && mv /home/dev/.bashrc.tmp /home/dev/.bashrc \
+    && chown dev:dev /home/dev/.bashrc
 
 # Install coding agent CLIs into /usr/local/bin and prepare persistent home config directories.
 RUN npm install -g --prefix /usr/local @anthropic-ai/claude-code @openai/codex \

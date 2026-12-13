@@ -39,6 +39,7 @@ ENV_SERVICES="${MODALBOX_SERVICES:-}"
 ENV_PORT="${MODALBOX_PORT:-}"
 ENV_RUNTIME="${MODALBOX_RUNTIME:-}"
 ENV_SSH_PUBKEY="${MODALBOX_SSH_PUBKEY:-}"
+ENV_USER_ENV_B64="${MODALBOX_USER_ENV_B64:-}"
 
 load_config() {
     if [ -f "$CONFIG_ENV" ]; then
@@ -129,6 +130,52 @@ ensure_workspace_dirs() {
             chown "${DEV_USER}:${DEV_USER}" "$dir"
         fi
     done
+}
+
+setup_user_env() {
+    if [ -z "$ENV_USER_ENV_B64" ]; then
+        return 0
+    fi
+    local env_file="${DEV_HOME}/.modalbox_env"
+    local tmp_file="${env_file}.tmp.$$"
+    mkdir -p "$DEV_HOME"
+    if ! ( umask 077 && printf '%s' "$ENV_USER_ENV_B64" | base64 -d >"$tmp_file" ); then
+        rm -f "$tmp_file"
+        echo "modalbox-init: failed to decode MODALBOX_USER_ENV_B64" >&2
+        return 1
+    fi
+    chmod 0600 "$tmp_file"
+    if id -u "$DEV_USER" >/dev/null 2>&1; then
+        chown "${DEV_USER}:${DEV_USER}" "$tmp_file"
+    fi
+    mv -f "$tmp_file" "$env_file"
+
+    local env_hook='[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env'
+    local bashrc="${DEV_HOME}/.bashrc"
+    if [ -f "$bashrc" ]; then
+        if ! grep -qF '.modalbox_env' "$bashrc" 2>/dev/null; then
+            local tmp_rc="${bashrc}.tmp.$$"
+            { printf '%s\n' "$env_hook"; cat "$bashrc"; } >"$tmp_rc"
+            if id -u "$DEV_USER" >/dev/null 2>&1; then
+                chown "${DEV_USER}:${DEV_USER}" "$tmp_rc"
+            fi
+            mv -f "$tmp_rc" "$bashrc"
+        fi
+    elif [ -d "$DEV_HOME" ]; then
+        printf '%s\n' "$env_hook" >"$bashrc"
+        if id -u "$DEV_USER" >/dev/null 2>&1; then
+            chown "${DEV_USER}:${DEV_USER}" "$bashrc"
+        fi
+    fi
+    if [ -d /etc/profile.d ] && [ -w /etc/profile.d ]; then
+        local prof="/etc/profile.d/modalbox.sh"
+        if [ ! -f "$prof" ] || ! grep -qF '.modalbox_env' "$prof" 2>/dev/null; then
+            printf '%s\n' "$env_hook" >>"$prof"
+            chmod 0644 "$prof" 2>/dev/null || true
+        fi
+    fi
+
+    unset ENV_USER_ENV_B64 MODALBOX_USER_ENV_B64
 }
 
 service_enabled() {
@@ -645,7 +692,7 @@ start_t3_service() {
         if ! pid_alive "$t3_pid_file"; then
             if id -u "$DEV_USER" >/dev/null 2>&1 && command -v su >/dev/null 2>&1; then
                 nohup su -s /bin/bash "$DEV_USER" -c \
-                    "cd '${DEV_HOME}/workspace' && HOST=127.0.0.1 PORT='${internal_port}' exec t3 serve --host 127.0.0.1 --port '${internal_port}'" \
+                    "if [ -f '${DEV_HOME}/.modalbox_env' ]; then . '${DEV_HOME}/.modalbox_env'; fi; cd '${DEV_HOME}/workspace' && HOST=127.0.0.1 PORT='${internal_port}' exec t3 serve --host 127.0.0.1 --port '${internal_port}'" \
                     </dev/null >>/var/log/modalbox-t3.log 2>&1 &
             else
                 HOST=127.0.0.1 PORT="${internal_port}" \
@@ -686,6 +733,7 @@ start_enabled_services() {
 
 setup_ssh
 ensure_workspace_dirs
+setup_user_env
 
 if [ "$BOOTSTRAP_MODE" -eq 1 ]; then
     init_pid=""

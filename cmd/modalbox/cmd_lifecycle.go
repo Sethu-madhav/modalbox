@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -86,21 +88,35 @@ func newWakeCmd() *cobra.Command {
 }
 
 func newPauseCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "pause <name>",
-		Short: "Pause a running devbox ($0/hr idle)",
-		Args:  cobra.ExactArgs(1),
+	var pauseAll bool
+
+	cmd := &cobra.Command{
+		Use:   "pause [<name> | --all]",
+		Short: "Pause a running devbox or all running devboxes ($0/hr idle)",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			out := cmd.OutOrStdout()
+			errOut := cmd.ErrOrStderr()
 
-			name := types.NormalizeBoxName(args[0])
-			if err := types.ValidateBoxName(name); err != nil {
-				return err
+			if pauseAll && len(args) > 0 {
+				return fmt.Errorf("%w: cannot specify both a box name and --all", types.ErrInvalidConfig)
+			}
+			if !pauseAll && len(args) == 0 {
+				return fmt.Errorf("%w: specify a box name or pass --all", types.ErrInvalidConfig)
 			}
 
 			cfg, err := types.LoadConfig()
 			if err != nil {
+				return err
+			}
+
+			if pauseAll {
+				return runPauseAll(ctx, cfg, out, errOut)
+			}
+
+			name := types.NormalizeBoxName(args[0])
+			if err := types.ValidateBoxName(name); err != nil {
 				return err
 			}
 
@@ -132,26 +148,10 @@ func newPauseCmd() *cobra.Command {
 				}
 				defer lifecycle.Close()
 
-				updated, err = lifecycle.Pause(ctx, box)
+				updated, err = pauseLocalBox(ctx, box, st, lifecycle)
 				if err != nil {
-					_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
 					return err
 				}
-				if updated == nil {
-					updated = box
-				}
-				if updated.Status == "" {
-					updated.Status = types.StatusPaused
-				}
-
-				if err := st.UpdateBox(ctx, updated); err != nil {
-					return fmt.Errorf("update box state: %w", err)
-				}
-				detail := fmt.Sprintf("sandbox=%s", updated.SandboxID)
-				if updated.SnapshotImageID != "" {
-					detail += " snapshot=" + updated.SnapshotImageID
-				}
-				_ = st.LogEvent(ctx, updated.Name, types.EventPaused, detail)
 			}
 
 			fmt.Fprintf(out, "Paused box %q ($0/hr idle).\n", updated.Name)
@@ -161,6 +161,127 @@ func newPauseCmd() *cobra.Command {
 			return nil
 		},
 	}
+
+	cmd.Flags().BoolVarP(&pauseAll, "all", "a", false, "Pause all running devboxes")
+
+	return cmd
+}
+
+func pauseLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) (*types.Box, error) {
+	updated, err := lifecycle.Pause(ctx, box)
+	if err != nil {
+		if st != nil {
+			_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
+		}
+		return nil, err
+	}
+	if updated == nil {
+		updated = box
+	}
+	if updated.Status == "" {
+		updated.Status = types.StatusPaused
+	}
+	if st != nil {
+		if err := st.UpdateBox(ctx, updated); err != nil {
+			return nil, fmt.Errorf("update box state: %w", err)
+		}
+		detail := fmt.Sprintf("sandbox=%s", updated.SandboxID)
+		if updated.SnapshotImageID != "" {
+			detail += " snapshot=" + updated.SnapshotImageID
+		}
+		_ = st.LogEvent(ctx, updated.Name, types.EventPaused, detail)
+	}
+	return updated, nil
+}
+
+func runPauseAll(ctx context.Context, cfg *types.Config, out, errOut io.Writer) error {
+	if hub := newHubClient(cfg); hub != nil {
+		boxes, err := hub.ListBoxes(ctx)
+		if err != nil {
+			return err
+		}
+		return pauseAllBoxes(ctx, boxes, func(ctx context.Context, b *types.Box) (*types.Box, error) {
+			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
+			return hub.PauseBox(ctx, b.Name)
+		}, out, errOut)
+	}
+
+	st, err := openLocalStore()
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	boxes, err := st.ListBoxes(ctx)
+	if err != nil {
+		return err
+	}
+
+	running := filterRunningBoxes(boxes)
+	if len(running) == 0 {
+		fmt.Fprintln(out, "All boxes are already paused ($0/hr idle).")
+		return nil
+	}
+
+	lifecycle, err := newLifecycleClient(cfg, st)
+	if err != nil {
+		return err
+	}
+	defer lifecycle.Close()
+
+	return pauseAllBoxes(ctx, running, func(ctx context.Context, b *types.Box) (*types.Box, error) {
+		_ = ssh.CloseControlMaster(ctx, b.SSHHost())
+		return pauseLocalBox(ctx, b, st, lifecycle)
+	}, out, errOut)
+}
+
+func filterRunningBoxes(boxes []*types.Box) []*types.Box {
+	running := make([]*types.Box, 0, len(boxes))
+	for _, b := range boxes {
+		if b != nil && b.Status == types.StatusRunning {
+			running = append(running, b)
+		}
+	}
+	return running
+}
+
+func pauseAllBoxes(
+	ctx context.Context,
+	boxes []*types.Box,
+	pauseFn func(ctx context.Context, box *types.Box) (*types.Box, error),
+	out, errOut io.Writer,
+) error {
+	running := filterRunningBoxes(boxes)
+	if len(running) == 0 {
+		fmt.Fprintln(out, "All boxes are already paused ($0/hr idle).")
+		return nil
+	}
+
+	var (
+		pausedCount int
+		errs        []error
+	)
+	for _, b := range running {
+		updated, err := pauseFn(ctx, b)
+		if err != nil {
+			fmt.Fprintf(errOut, "Error pausing box %q: %v\n", b.Name, err)
+			errs = append(errs, fmt.Errorf("pause %s: %w", b.Name, err))
+			continue
+		}
+		if updated == nil {
+			updated = b
+		}
+		pausedCount++
+		fmt.Fprintf(out, "Paused box %q ($0/hr idle).\n", updated.Name)
+		if updated.SnapshotImageID != "" {
+			fmt.Fprintf(out, "  Snapshot: %s\n", updated.SnapshotImageID)
+		}
+	}
+
+	if pausedCount > 0 {
+		fmt.Fprintf(out, "Paused %d box(es) ($0/hr idle).\n", pausedCount)
+	}
+	return errors.Join(errs...)
 }
 
 func newRmCmd() *cobra.Command {

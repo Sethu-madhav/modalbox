@@ -4,8 +4,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/url"
+	"path"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"modalbox/internal/types"
 )
@@ -189,6 +193,30 @@ func ResolveCreateOpts(opts types.CreateOpts) (types.CreateOpts, types.Profile, 
 		return types.CreateOpts{}, types.Profile{}, fmt.Errorf("%w: encrypted port %d must be between 1 and 65535", types.ErrInvalidConfig, resolved.EncryptedPort)
 	}
 
+	extraPorts, err := normalizeExtraPorts(resolved.EncryptedPort, resolved.ExtraPorts)
+	if err != nil {
+		return types.CreateOpts{}, types.Profile{}, err
+	}
+	resolved.ExtraPorts = extraPorts
+
+	volumes, err := normalizeVolumes(resolved.Volumes)
+	if err != nil {
+		return types.CreateOpts{}, types.Profile{}, err
+	}
+	resolved.Volumes = volumes
+
+	repoURL, err := validateRepoURL(resolved.RepoURL)
+	if err != nil {
+		return types.CreateOpts{}, types.Profile{}, err
+	}
+	resolved.RepoURL = repoURL
+
+	envVars, err := validateEnvVars(resolved.EnvVars)
+	if err != nil {
+		return types.CreateOpts{}, types.Profile{}, err
+	}
+	resolved.EnvVars = envVars
+
 	resolved.AppName = strings.TrimSpace(resolved.AppName)
 	if resolved.AppName == "" {
 		resolved.AppName = types.DefaultAppName
@@ -209,6 +237,97 @@ func ResolveCreateOpts(opts types.CreateOpts) (types.CreateOpts, types.Profile, 
 	resolved.SSHPubKey = strings.TrimSpace(resolved.SSHPubKey)
 
 	return resolved, profile, nil
+}
+
+func normalizeVolumes(mounts []types.VolumeMount) ([]types.VolumeMount, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+	seenPaths := make(map[string]string, len(mounts))
+	out := make([]types.VolumeMount, 0, len(mounts))
+	for _, m := range mounts {
+		vm := types.VolumeMount{
+			Name:      strings.TrimSpace(m.Name),
+			MountPath: strings.TrimSpace(m.MountPath),
+		}
+		if err := types.ValidateVolumeMount(vm); err != nil {
+			return nil, err
+		}
+		vm.MountPath = path.Clean(vm.MountPath)
+		if existingName, dup := seenPaths[vm.MountPath]; dup {
+			if existingName == vm.Name {
+				continue
+			}
+			return nil, fmt.Errorf("%w: duplicate volume mount path %q (volumes %q and %q)", types.ErrInvalidConfig, vm.MountPath, existingName, vm.Name)
+		}
+		seenPaths[vm.MountPath] = vm.Name
+		out = append(out, vm)
+	}
+	return out, nil
+}
+
+func normalizeExtraPorts(primary int, extras []int) ([]int, error) {
+	if len(extras) == 0 {
+		return nil, nil
+	}
+	seen := make(map[int]struct{}, len(extras))
+	out := make([]int, 0, len(extras))
+	for _, p := range extras {
+		if p < 1 || p > 65535 {
+			return nil, fmt.Errorf("%w: extra port %d must be between 1 and 65535", types.ErrInvalidConfig, p)
+		}
+		if p == primary {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	sort.Ints(out)
+	return out, nil
+}
+
+func validateRepoURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", fmt.Errorf("%w: repo URL must not contain newlines or NUL bytes", types.ErrInvalidConfig)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("%w: repo URL %q must not start with '-'", types.ErrInvalidConfig, trimmed)
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: repo URL %q must not contain whitespace or control characters", types.ErrInvalidConfig, trimmed)
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "ssh://"):
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("%w: invalid repo URL %q", types.ErrInvalidConfig, trimmed)
+		}
+	case strings.HasPrefix(trimmed, "git@"):
+		rest := strings.TrimPrefix(trimmed, "git@")
+		colon := strings.IndexByte(rest, ':')
+		if colon <= 0 || colon == len(rest)-1 {
+			return "", fmt.Errorf("%w: invalid git@ repo URL %q (expected git@host:path)", types.ErrInvalidConfig, trimmed)
+		}
+	default:
+		return "", fmt.Errorf("%w: repo URL %q must use https://, http://, ssh://, or git@ scheme", types.ErrInvalidConfig, trimmed)
+	}
+	return trimmed, nil
 }
 
 func generateAuthToken() (string, error) {
