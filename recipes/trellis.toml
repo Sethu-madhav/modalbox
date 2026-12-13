@@ -1,0 +1,128 @@
+# TRELLIS.2 (microsoft/TRELLIS.2, the 4B image-to-3D model upstream released
+# in late 2025; TRELLIS v1 is no longer developed): Gradio app on port 7860
+# and a batch image -> GLB script. Weights are cached on the trellis-weights
+# Volume.
+#
+# Sources (read 2026-12-13): github.com/microsoft/TRELLIS.2 README, setup.sh
+# and example.py at commit 75fbf01; the TRELLIS.2-4B pipeline.json on Hugging
+# Face; issues #22, #38, #111, #188 and PR #156 there. Modal has no TRELLIS
+# example. setup.sh itself is not used: it exits when nvidia-smi is missing
+# (as in an image build) and its --new-env needs conda, so its pip steps are
+# reproduced below.
+#
+# Requirements: a gated Hugging Face model needs a token. Create a Modal
+# secret named huggingface-secret holding HF_TOKEN, from an account that has
+# been granted facebook/dinov3-vitl16-pretrain-lvd1689m (manual approval) and
+# briaai/RMBG-2.0.
+#
+# Licences: TRELLIS.2 code and weights are MIT. Not everything it loads is:
+#  - nvdiffrast (used by GLB export, o_voxel.postprocess.to_glb) and nvdiffrec
+#    (previews in the app) are NVIDIA Source Code Licences: non-commercial.
+#  - briaai/RMBG-2.0 (background removal, loaded by default) is CC BY-NC 4.0.
+#  - facebook/dinov3-vitl16-pretrain-lvd1689m is the DINOv3 License (gated,
+#    attribution required, use restrictions).
+# Treat this recipe as non-commercial unless those components are replaced.
+#
+# GPU: upstream needs 24 GB and tests on A100 and H100; the default
+# 1024_cascade pipeline has run out of memory on a 23 GB A10G (issue #188).
+# bf16 needs Ampere or newer, so T4 and V100 do not work.
+
+name = "trellis"
+description = "TRELLIS.2-4B image-to-3D (A100 first): Gradio app on port 7860 and image->GLB batch; weights on the trellis-weights Volume"
+status = "untested"
+status_note = "Not yet brought up on Modal. Written 2026-12-13 against TRELLIS.2 commit 75fbf01; the CUDA extensions are compiled at image build without a GPU, which upstream does not document."
+
+[box]
+profile = "gpu"
+gpu = ["A100", "H100"]
+idle = "10m"
+ports = [7860]
+secrets = ["huggingface-secret"]
+volumes = ["trellis-weights:/weights"]
+
+[env]
+HF_HOME = "/weights/hf"
+FLEX_GEMM_AUTOTUNE_CACHE_PATH = "/weights/flex_gemm/autotune_cache.json"
+ATTN_BACKEND = "flash_attn"
+OPENCV_IO_ENABLE_OPENEXR = "1"
+PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
+GRADIO_SERVER_NAME = "0.0.0.0"
+GRADIO_SERVER_PORT = "7860"
+
+[image]
+# CUDA 12.4 devel to match torch 2.6.0+cu124 (mismatched CUDA breaks the
+# extension builds, issue #111). Ubuntu 22.04 gives Python 3.10, as upstream.
+base = "nvidia/cuda:12.4.1-devel-ubuntu22.04"
+commands = [
+  "RUN apt-get update && apt-get install -y --no-install-recommends libjpeg-dev libgl1 libglib2.0-0 libegl1 && rm -rf /var/lib/apt/lists/*",
+  # No GPU at image build: name the architectures to compile for
+  # (A100 8.0, A10G 8.6, L4/L40S 8.9, H100 9.0).
+  '''ENV TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0" CUDA_HOME=/usr/local/cuda''',
+  "RUN git clone -b main --recursive https://github.com/microsoft/TRELLIS.2.git /home/dev/TRELLIS.2 && cd /home/dev/TRELLIS.2 && git checkout 75fbf0183001ed9876c8dbb35de6b68552ee08bd && git submodule update --init --recursive",
+  '''RUN python3 -m venv /home/dev/TRELLIS.2/.venv && /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir --upgrade pip wheel "setuptools<81"''',
+  "RUN /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124",
+  # setup.sh --basic, with transformers pinned below 5 (PR #156) and the
+  # optional pillow-simd left out.
+  '''RUN /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh "transformers<5" gradio==6.0.1 tensorboard pandas lpips zstandard kornia timm git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8''',
+  # setup.sh --flash-attn, as the official prebuilt wheel instead of a build.
+  "RUN /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.3/flash_attn-2.7.3+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl",
+  # setup.sh --nvdiffrast --nvdiffrec --cumesh --flexgemm --o-voxel (CUDA builds).
+  "RUN git clone -b v0.4.0 https://github.com/NVlabs/nvdiffrast.git /tmp/ext/nvdiffrast && /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir --no-build-isolation /tmp/ext/nvdiffrast && rm -rf /tmp/ext",
+  "RUN git clone https://github.com/JeffreyXiang/nvdiffrec.git /tmp/ext/nvdiffrec && cd /tmp/ext/nvdiffrec && git checkout b296927cc7fd01c2ac1087c8065c4d7248f72da4 && /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir --no-build-isolation /tmp/ext/nvdiffrec && rm -rf /tmp/ext",
+  "RUN git clone --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/ext/CuMesh && cd /tmp/ext/CuMesh && git checkout 12289e1062f0603f2f0d0771b02e1395d247f26f && git submodule update --init --recursive && /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir --no-build-isolation /tmp/ext/CuMesh && rm -rf /tmp/ext",
+  "RUN git clone --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/ext/FlexGEMM && cd /tmp/ext/FlexGEMM && git checkout 6dd94a859c26ee8246888502eada3dd8ad85532e && git submodule update --init --recursive && /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir --no-build-isolation /tmp/ext/FlexGEMM && rm -rf /tmp/ext",
+  "RUN cp -r /home/dev/TRELLIS.2/o-voxel /tmp/o-voxel && /home/dev/TRELLIS.2/.venv/bin/pip install --no-cache-dir --no-build-isolation /tmp/o-voxel && rm -rf /tmp/o-voxel",
+  "RUN chown -R dev:dev /home/dev/TRELLIS.2",
+]
+
+[setup]
+timeout = "60m"
+commands = [
+  '''sudo mkdir -p /weights/hf /weights/flex_gemm && (sudo chown dev:dev /weights /weights/hf /weights/flex_gemm || sudo chmod a+rwx /weights /weights/hf /weights/flex_gemm)''',
+  '''/home/dev/TRELLIS.2/.venv/bin/python -c "import torch; assert torch.cuda.is_available(), 'CUDA is not available to torch'; print('GPU:', torch.cuda.get_device_name(0))"''',
+  '''test -n "${HF_TOKEN:-}" || { echo "HF_TOKEN is not set: add a Modal secret named huggingface-secret with HF_TOKEN (see the recipe header)" >&2; exit 1; }''',
+  # About 17 GB on first run; files already on the Volume are skipped.
+  '''/home/dev/TRELLIS.2/.venv/bin/python -c "from huggingface_hub import snapshot_download as d; d('microsoft/TRELLIS.2-4B'); d('microsoft/TRELLIS-image-large', allow_patterns=['ckpts/ss_dec_conv3d_16l8_fp16*', 'pipeline.json']); d('facebook/dinov3-vitl16-pretrain-lvd1689m'); d('briaai/RMBG-2.0'); print('weights ready')"''',
+  # Load the pipeline once, offline, to prove the cache and extensions work.
+  '''cd /home/dev/TRELLIS.2 && HF_HUB_OFFLINE=1 .venv/bin/python -c "import o_voxel, cumesh, flex_gemm, nvdiffrast.torch; from trellis2.pipelines import Trellis2ImageTo3DPipeline as P; p = P.from_pretrained('microsoft/TRELLIS.2-4B'); p.cuda(); print('pipeline loaded')"''',
+]
+
+[service]
+workdir = "/home/dev/TRELLIS.2"
+port = 7860
+# Offline: the weights are on the Volume, and the service runs without the
+# HF_TOKEN secret (it is started by modalbox-init in a fresh login shell).
+command = "HF_HUB_OFFLINE=1 exec .venv/bin/python app.py"
+
+[batch]
+# ~/batch-in/*.png|jpg|webp -> output_dir/<name>.glb (README minimal example,
+# without the video preview).
+workdir = "/home/dev/TRELLIS.2"
+output_dir = "/home/dev/batch-out"
+command = '''
+set -euo pipefail
+mkdir -p /home/dev/batch-out
+HF_HUB_OFFLINE=1 .venv/bin/python - <<'PY'
+import glob, os, sys
+from PIL import Image
+import o_voxel
+from trellis2.pipelines import Trellis2ImageTo3DPipeline
+files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
+if not files:
+    sys.exit("no images in /home/dev/batch-in")
+pipeline = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
+pipeline.cuda()
+for f in files:
+    mesh = pipeline.run(Image.open(f))[0]
+    mesh.simplify(16777216)
+    glb = o_voxel.postprocess.to_glb(
+        vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
+        coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
+        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]], decimation_target=1000000,
+        texture_size=4096, remesh=True, remesh_band=1, remesh_project=0, verbose=True,
+    )
+    out = os.path.join("/home/dev/batch-out", os.path.splitext(os.path.basename(f))[0] + ".glb")
+    glb.export(out, extension_webp=True)
+    print(out, flush=True)
+PY
+'''

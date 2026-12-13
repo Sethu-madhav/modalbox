@@ -1,0 +1,117 @@
+# ComfyUI: node-based diffusion UI, served on a preview port, with every
+# model on a Modal Volume so downloads survive `modalbox rm` and are shared by
+# every box made from this recipe.
+#
+# Sources (read 2026-12-13): github.com/Comfy-Org/ComfyUI README and
+# docs/installation.md (v0.48.0), comfy/cli_args.py, extra_model_paths.yaml.example,
+# server.py (/prompt, /history, /view); the ComfyUI example Modal published
+# until March 2026 (modal-examples 06_gpu_and_ml/comfyui/comfyapp.py).
+#
+# Licences: ComfyUI is GPL-3.0. Each model has its own licence. The starter
+# model below, FLUX.1 [schnell] fp8 (Comfy-Org/Flux-1-Schnell), is Apache-2.0.
+# FLUX.1 [dev] is non-commercial and gated; SDXL is CreativeML OpenRAIL++-M.
+#
+# No authentication: anyone who has the box's preview URL for port 8188 can
+# use this ComfyUI. Do not share that URL.
+
+name = "comfyui"
+description = "ComfyUI v0.48.0 web UI on port 8188 (L4 first), models on the comfyui-models Volume at /models"
+status = "untested"
+status_note = "Not yet brought up on Modal. Written 2026-12-13 from ComfyUI v0.48.0 docs; torch comes from the cu130 index unpinned, so the first image build fixes its version."
+
+[box]
+profile = "gpu"
+gpu = ["L4", "A100"]
+idle = "10m"
+ports = [8188]
+volumes = ["comfyui-models:/models"]
+
+[env]
+HF_HOME = "/models/hf"
+HF_XET_HIGH_PERFORMANCE = "1"
+
+[image]
+base = "ubuntu:24.04" # Python 3.12, inside ComfyUI's recommended 3.12-3.14 range
+commands = [
+  "RUN git clone --depth 1 --branch v0.48.0 https://github.com/Comfy-Org/ComfyUI.git /home/dev/ComfyUI",
+  "RUN python3 -m venv /home/dev/ComfyUI/.venv && /home/dev/ComfyUI/.venv/bin/pip install --no-cache-dir --upgrade pip",
+  # ComfyUI docs: torch 2.7+ and cu130 or newer for NVIDIA 20-series and later.
+  "RUN /home/dev/ComfyUI/.venv/bin/pip install --no-cache-dir torch torchvision torchaudio --extra-index-url https://download.pytorch.org/whl/cu130",
+  "RUN /home/dev/ComfyUI/.venv/bin/pip install --no-cache-dir -r /home/dev/ComfyUI/requirements.txt huggingface_hub",
+  # Read models from the Volume; is_default makes it the download target too.
+  '''RUN printf '%s\n' 'modalbox_volume:' '    base_path: /models' '    is_default: true' '    checkpoints: checkpoints/' '    loras: loras/' '    vae: vae/' '    text_encoders: text_encoders/' '    diffusion_models: diffusion_models/' '    controlnet: controlnet/' '    upscale_models: upscale_models/' '    embeddings: embeddings/' '    clip_vision: clip_vision/' > /home/dev/ComfyUI/extra_model_paths.yaml''',
+  "RUN chown -R dev:dev /home/dev/ComfyUI",
+]
+
+[setup]
+timeout = "60m"
+commands = [
+  # Volume mounts are root-owned; give dev the model folders.
+  '''sudo mkdir -p /models/hf /models/checkpoints /models/loras /models/vae /models/text_encoders /models/diffusion_models /models/controlnet /models/upscale_models /models/embeddings /models/clip_vision && (sudo chown dev:dev /models /models/* || sudo chmod a+rwx /models /models/*)''',
+  # Fail early, before the large download, if the GPU is not usable.
+  '''/home/dev/ComfyUI/.venv/bin/python -c "import torch; assert torch.cuda.is_available(), 'CUDA is not available to torch'; print('GPU:', torch.cuda.get_device_name(0), 'torch', torch.__version__)"''',
+  # Starter model, about 17 GB; skipped when already on the Volume.
+  '''/home/dev/ComfyUI/.venv/bin/python -c "from huggingface_hub import hf_hub_download; print(hf_hub_download('Comfy-Org/Flux-1-Schnell', 'flux1-schnell-fp8.safetensors', local_dir='/models/checkpoints'))"''',
+]
+
+[service]
+workdir = "/home/dev/ComfyUI"
+port = 8188
+command = "exec .venv/bin/python main.py --listen 0.0.0.0 --port 8188 --disable-auto-launch"
+
+[batch]
+# Queues every API-format workflow (Workflow > Export (API)) in
+# ~/batch-in/*.json on the running service, or on a private server on port
+# 8189 when the service is not up, and saves the images into output_dir.
+workdir = "/home/dev/ComfyUI"
+output_dir = "/home/dev/batch-out"
+command = '''
+set -euo pipefail
+mkdir -p /home/dev/batch-out
+base=http://127.0.0.1:8188
+if ! curl -fsS -o /dev/null "$base/system_stats"; then
+  base=http://127.0.0.1:8189
+  .venv/bin/python main.py --listen 127.0.0.1 --port 8189 --disable-auto-launch >/home/dev/batch-out/comfyui-server.log 2>&1 &
+  server=$!
+  trap 'kill "$server" 2>/dev/null || true' EXIT
+fi
+COMFY_URL="$base" .venv/bin/python - <<'PY'
+import glob, json, os, sys, time, urllib.parse, urllib.request, uuid
+base = os.environ["COMFY_URL"]
+out = "/home/dev/batch-out"
+for _ in range(600):
+    try:
+        urllib.request.urlopen(base + "/system_stats", timeout=2)
+        break
+    except Exception:
+        time.sleep(1)
+else:
+    sys.exit("ComfyUI did not start; see /home/dev/batch-out/comfyui-server.log")
+files = sorted(glob.glob("/home/dev/batch-in/*.json"))
+if not files:
+    sys.exit("no API-format workflows in /home/dev/batch-in")
+client = str(uuid.uuid4())
+failed = 0
+for f in files:
+    body = json.dumps({"prompt": json.load(open(f)), "client_id": client}).encode()
+    req = urllib.request.Request(base + "/prompt", data=body, headers={"Content-Type": "application/json"})
+    pid = json.load(urllib.request.urlopen(req))["prompt_id"]
+    while True:
+        hist = json.load(urllib.request.urlopen(base + "/history/" + pid))
+        if pid in hist and hist[pid].get("status", {}).get("completed") is not None:
+            break
+        time.sleep(1)
+    entry = hist[pid]
+    state = entry.get("status", {}).get("status_str", "unknown")
+    print(os.path.basename(f), state, flush=True)
+    if state != "success":
+        failed += 1
+    for node in entry.get("outputs", {}).values():
+        for img in node.get("images", []):
+            q = urllib.parse.urlencode({k: img.get(k, "") for k in ("filename", "subfolder", "type")})
+            data = urllib.request.urlopen(base + "/view?" + q).read()
+            name = os.path.splitext(os.path.basename(f))[0] + "-" + img["filename"]
+            open(os.path.join(out, name), "wb").write(data)
+sys.exit(1 if failed else 0)
+PY
+'''

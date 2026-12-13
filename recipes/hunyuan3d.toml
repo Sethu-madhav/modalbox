@@ -1,0 +1,124 @@
+# Hunyuan3D-2.1 (Tencent-Hunyuan/Hunyuan3D-2.1): image to textured (PBR) 3D
+# mesh. 2.1 is the newest open-weight release; Hunyuan3D 2.5 and 3.x are only
+# offered through Tencent's API. Gradio app on port 8080 and a batch
+# image -> GLB script; weights cached on the hunyuan3d-weights Volume.
+#
+# Sources (read 2026-12-13): github.com/Tencent-Hunyuan/Hunyuan3D-2.1 README,
+# requirements.txt, docker/Dockerfile, gradio_app.py and demo.py at commit
+# 82920d6 (2025-10-17); hy3dshape/hy3dshape/utils/utils.py (HY3DGEN_MODELS);
+# PR #215 and issues #158, #224. Modal has no Hunyuan3D example.
+#
+# Deviations from upstream, because upstream's install does not work as
+# written: requirements.txt pins bpy==4.0, which is no longer on PyPI and has
+# no Python 3.10 wheel, so this uses Python 3.11 (via uv) and bpy==4.2.0; the
+# Tencent/Aliyun mirror indexes, deepspeed (training only, makes pip backtrack
+# for a long time) and cupy-cuda12x (unused) are dropped; setuptools<81 is
+# added for pytorch-lightning; compile_mesh_painter.sh is replaced by its
+# c++ line with the extension suffix taken from the venv's Python.
+#
+# Licence: TENCENT HUNYUAN 3D 2.1 COMMUNITY LICENSE, covering code and weights.
+# It does not apply in the European Union, the United Kingdom or South Korea,
+# where use is unlicensed. Products with more than 1 million monthly active
+# users need a separate licence from Tencent, outputs may not be used to
+# improve other AI models, and an acceptable use policy applies. Some source
+# file headers still say "non-commercial"; the LICENSE file is the community
+# licence. Read https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/blob/main/LICENSE
+# before using this.
+#
+# GPU: the README gives 10 GB for shape, 21 GB for texture and 29 GB for both;
+# the Gradio app keeps both pipelines loaded.
+
+name = "hunyuan3d"
+description = "Hunyuan3D-2.1 image-to-3D with PBR textures (A100 first): Gradio app on port 8080 and image->GLB batch; weights on the hunyuan3d-weights Volume"
+status = "untested"
+status_note = "Not yet brought up on Modal. Written 2026-12-13 against commit 82920d6; Python 3.11 with bpy 4.2.0 replaces upstream's uninstallable bpy==4.0 and has not been run."
+
+[box]
+profile = "gpu"
+gpu = ["A100", "H100"]
+idle = "10m"
+ports = [8080]
+volumes = ["hunyuan3d-weights:/weights"]
+
+[env]
+HF_HOME = "/weights/hf"
+HY3DGEN_MODELS = "/weights/hy3dgen"
+U2NET_HOME = "/weights/u2net"
+PYOPENGL_PLATFORM = "egl"
+
+[image]
+# Upstream's Dockerfile base.
+base = "nvidia/cuda:12.4.1-devel-ubuntu22.04"
+commands = [
+  "RUN apt-get update && apt-get install -y --no-install-recommends pkg-config cmake libegl1 libegl1-mesa-dev libgl1 libgl1-mesa-dev libglx0 libgles2 libglvnd-dev libglib2.0-0 libxrender1 libxi6 libxkbcommon-x11-0 libsm6 libxext6 libeigen3-dev && rm -rf /var/lib/apt/lists/*",
+  '''RUN curl -fsSL https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx''',
+  # No GPU at image build: name the architectures to compile for.
+  '''ENV TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0" CUDA_HOME=/usr/local/cuda UV_PYTHON_INSTALL_DIR=/opt/uv-python''',
+  "RUN git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git /home/dev/Hunyuan3D-2.1 && cd /home/dev/Hunyuan3D-2.1 && git checkout 82920d643c0dc2f7bfd7255f45f62d386edfe60c",
+  '''RUN cd /home/dev/Hunyuan3D-2.1 && uv venv --python 3.11 .venv && uv pip install --python .venv/bin/python torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124''',
+  '''RUN cd /home/dev/Hunyuan3D-2.1 && sed -e '/^--extra-index-url/d' -e '/^deepspeed/d' -e '/^cupy-cuda12x/d' -e 's/^bpy==4.0$/bpy==4.2.0/' requirements.txt > /tmp/hy3d-requirements.txt && echo "setuptools<81" >> /tmp/hy3d-requirements.txt && uv pip install --python .venv/bin/python -r /tmp/hy3d-requirements.txt && rm /tmp/hy3d-requirements.txt''',
+  # The only CUDA extension (needs nvcc; built against the installed torch).
+  '''RUN cd /home/dev/Hunyuan3D-2.1/hy3dpaint/custom_rasterizer && CUDA_NVCC_FLAGS="-allow-unsupported-compiler" uv pip install --python /home/dev/Hunyuan3D-2.1/.venv/bin/python --no-build-isolation -e .''',
+  '''RUN cd /home/dev/Hunyuan3D-2.1/hy3dpaint/DifferentiableRenderer && PY=/home/dev/Hunyuan3D-2.1/.venv/bin/python && c++ -O3 -Wall -shared -std=c++11 -fPIC $($PY -m pybind11 --includes) mesh_inpaint_processor.cpp -o mesh_inpaint_processor$($PY -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")''',
+  "RUN mkdir -p /home/dev/Hunyuan3D-2.1/hy3dpaint/ckpt && curl -fL --retry 3 -o /home/dev/Hunyuan3D-2.1/hy3dpaint/ckpt/RealESRGAN_x4plus.pth https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+  "RUN chown -R dev:dev /home/dev/Hunyuan3D-2.1",
+]
+
+[setup]
+timeout = "60m"
+commands = [
+  '''sudo mkdir -p /weights/hf /weights/hy3dgen /weights/u2net && (sudo chown dev:dev /weights /weights/hf /weights/hy3dgen /weights/u2net || sudo chmod a+rwx /weights /weights/hf /weights/hy3dgen /weights/u2net)''',
+  '''/home/dev/Hunyuan3D-2.1/.venv/bin/python -c "import torch; assert torch.cuda.is_available(), 'CUDA is not available to torch'; print('GPU:', torch.cuda.get_device_name(0)); import bpy, custom_rasterizer; print('bpy', bpy.app.version_string)"''',
+  # About 19 GB on first run: the shape model where hy3dshape looks for it
+  # ($HY3DGEN_MODELS/<repo>/<subfolder>), the paint model and DINOv2 in the
+  # Hugging Face cache. Files already on the Volume are skipped.
+  '''/home/dev/Hunyuan3D-2.1/.venv/bin/python -c "import os; from huggingface_hub import snapshot_download as d; d('tencent/Hunyuan3D-2.1', allow_patterns=['hunyuan3d-dit-v2-1/*'], local_dir=os.path.join(os.environ['HY3DGEN_MODELS'], 'tencent/Hunyuan3D-2.1')); d('tencent/Hunyuan3D-2.1', allow_patterns=['hunyuan3d-paintpbr-v2-1/*']); d('facebook/dinov2-giant'); print('weights ready')"''',
+]
+
+[service]
+workdir = "/home/dev/Hunyuan3D-2.1"
+port = 8080
+command = "exec .venv/bin/python gradio_app.py --model_path tencent/Hunyuan3D-2.1 --subfolder hunyuan3d-dit-v2-1 --texgen_model_path tencent/Hunyuan3D-2.1 --host 0.0.0.0 --port 8080"
+
+[batch]
+# ~/batch-in/*.png|jpg|webp -> output_dir/<name>.glb (untextured shape) and
+# <name>_textured.glb, following upstream demo.py.
+workdir = "/home/dev/Hunyuan3D-2.1"
+output_dir = "/home/dev/batch-out"
+command = '''
+set -euo pipefail
+mkdir -p /home/dev/batch-out
+.venv/bin/python - <<'PY'
+import glob, os, sys
+sys.path.insert(0, "./hy3dshape")
+sys.path.insert(0, "./hy3dpaint")
+try:
+    from torchvision_fix import apply_fix
+    apply_fix()
+except ImportError:
+    pass
+from PIL import Image
+from hy3dshape.rembg import BackgroundRemover
+from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+from textureGenPipeline import Hunyuan3DPaintPipeline, Hunyuan3DPaintConfig
+files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
+if not files:
+    sys.exit("no images in /home/dev/batch-in")
+shape = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
+conf = Hunyuan3DPaintConfig(6, 512)  # max_num_view 6-9, resolution 512 or 768
+conf.realesrgan_ckpt_path = "hy3dpaint/ckpt/RealESRGAN_x4plus.pth"
+conf.multiview_cfg_path = "hy3dpaint/cfgs/hunyuan-paint-pbr.yaml"
+conf.custom_pipeline = "hy3dpaint/hunyuanpaintpbr"
+paint = Hunyuan3DPaintPipeline(conf)
+rembg = BackgroundRemover()
+for f in files:
+    image = Image.open(f)
+    if image.mode == "RGB":
+        image = rembg(image)
+    base = os.path.join("/home/dev/batch-out", os.path.splitext(os.path.basename(f))[0])
+    mesh = shape(image=image)[0]
+    mesh.export(base + ".glb")
+    paint(mesh_path=base + ".glb", image_path=f, output_mesh_path=base + "_textured.glb")
+    print(base + "_textured.glb", flush=True)
+PY
+'''
