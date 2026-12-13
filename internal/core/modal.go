@@ -533,7 +533,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		return nil, fmt.Errorf("fetch tunnel url for box %q: %w", resolved.Name, err)
 	}
 
-	if resolved.RepoURL != "" {
+	if resolved.RepoURL != "" && !resolved.SkipRepoClone {
 		if err := cloneRepoExec(ctx, sb, resolved.RepoURL, resolved.EnvVars); err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_, _ = sb.Terminate(cleanupCtx, false)
@@ -719,11 +719,21 @@ func runBootstrapExec(ctx context.Context, sb sandboxHandle, env map[string]stri
 	return nil
 }
 
-func cloneRepoExec(ctx context.Context, sb sandboxHandle, repoURL string, envVars map[string]string) error {
-	targetDir := "/home/dev/workspace"
+// WorkspaceDir is the dev user's workspace directory inside every box.
+const WorkspaceDir = "/home/dev/workspace"
+
+// RepoCloneDir returns the directory inside the box that `--repo repoURL` is
+// cloned into at create time: WorkspaceDir/<repo name>, or WorkspaceDir itself
+// when no safe directory name can be derived from the URL.
+func RepoCloneDir(repoURL string) string {
 	if name := repoDirName(repoURL); name != "" {
-		targetDir = "/home/dev/workspace/" + name
+		return WorkspaceDir + "/" + name
 	}
+	return WorkspaceDir
+}
+
+func cloneRepoExec(ctx context.Context, sb sandboxHandle, repoURL string, envVars map[string]string) error {
+	targetDir := RepoCloneDir(repoURL)
 
 	const cloneScript = `set -euo pipefail
 mkdir -p /home/dev/workspace
