@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/timing"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -24,6 +25,10 @@ const (
 	stderrDrainGrace = 50 * time.Millisecond
 	execWaitTimeout  = 5 * time.Second
 )
+
+// errStdinTeardown is the reason remote stdin is aborted when the session is
+// torn down (remote stdout ended or the context was cancelled).
+var errStdinTeardown = errors.New("ssh proxy: session ended")
 
 // shutdownWaitTimeout bounds how long streamExecPipes waits for pipes.WaitContext
 // after remote stdout hits EOF. Configurable via package var for fast unit tests.
@@ -338,12 +343,12 @@ func streamExecPipes(
 		return fmt.Errorf("invalid exec stream pipes")
 	}
 
-	var closeStdinOnce sync.Once
-	closeRemoteStdin := func() {
-		closeStdinOnce.Do(func() {
-			_ = pipes.Stdin.Close()
-		})
-	}
+	// Each Write to Modal exec stdin is one awaited TaskExecStdinWrite RPC, so
+	// writing every 32 KiB read on its own caps uploads at 32 KiB per round
+	// trip. remoteStdin keeps one write in flight and batches whatever arrives
+	// meanwhile into the next one. It owns pipes.Stdin from here on, so stdin
+	// Write and Close are never called concurrently.
+	remoteStdin := stream.WrapExecStdin(pipes.Stdin)
 
 	var closeStdoutOnce sync.Once
 	closeRemoteStdout := func() {
@@ -367,7 +372,7 @@ func streamExecPipes(
 	go func() {
 		defer close(watcherDone)
 		<-streamCtx.Done()
-		closeRemoteStdin()
+		remoteStdin.Abort(errStdinTeardown)
 		closeRemoteStdout()
 		closeRemoteStderr()
 	}()
@@ -389,12 +394,12 @@ func streamExecPipes(
 		close(stderrDone)
 	}
 
-	// Copy local stdin -> remote pipes.Stdin using a 32KiB binary buffer and
-	// half-close pipes.Stdin immediately upon EOF.
+	// Copy local stdin -> remote stdin and, on local EOF, half-close it once
+	// everything read so far has been delivered.
 	go func() {
-		defer closeRemoteStdin()
 		buf := make([]byte, copyBufSize)
-		_ = copyBinary(pipes.Stdin, stdin, buf)
+		_ = copyBinary(remoteStdin, stdin, buf)
+		_ = remoteStdin.Close()
 	}()
 
 	// Copy remote pipes.Stdout -> local stdout using a 32KiB binary buffer.
@@ -413,9 +418,6 @@ func streamExecPipes(
 	// Wait for remote stdout to finish draining (or unblock via context cancel).
 	stdoutErr := <-stdoutErrCh
 
-	// Signal remote stdin closed now that stdout has ended.
-	closeRemoteStdin()
-
 	// Wait for remote process exit with a bounded shutdown timeout so a dropped
 	// network link cannot hang ssh-proxy indefinitely after stdout EOF.
 	waitTimeout := shutdownWaitTimeout
@@ -424,6 +426,15 @@ func streamExecPipes(
 	}
 	waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
 	defer cancelWait()
+
+	// Remote stdout has ended, so sshd reads nothing more: drop any stdin still
+	// buffered and close remote stdin. As before, the close is sent before
+	// waiting for the exit status, within the same bounded window.
+	remoteStdin.Abort(errStdinTeardown)
+	select {
+	case <-remoteStdin.Done():
+	case <-waitCtx.Done():
+	}
 
 	type waitResult struct {
 		code int

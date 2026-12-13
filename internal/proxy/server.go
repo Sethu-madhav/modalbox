@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -27,6 +28,10 @@ const (
 	maxBufferedBodyBytes = 10 << 20 // 10 MiB
 	sshTeardownTimeout   = 5 * time.Second
 )
+
+// errSSHTeardown is the reason exec stdin is aborted when a hub SSH session
+// is torn down.
+var errSSHTeardown = errors.New("hub ssh: session ended")
 
 var copyBufPool = sync.Pool{
 	New: func() any {
@@ -598,13 +603,33 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 		return
 	}
 
-	var closeStdinOnce sync.Once
-	closeStdin := func() {
-		closeStdinOnce.Do(func() {
-			if pipes.Stdin != nil {
-				_ = pipes.Stdin.Close()
-			}
-		})
+	// Each Write to Modal exec stdin is one awaited RPC; batch the WebSocket
+	// frames that arrive while one is in flight (see stream.CoalescingWriter).
+	// remoteStdin owns pipes.Stdin from here on.
+	var remoteStdin stream.StdinPipe
+	if pipes.Stdin != nil {
+		remoteStdin = stream.WrapExecStdin(pipes.Stdin)
+	}
+	// finishStdin half-closes after delivering what the client sent;
+	// abortStdin is for teardown and does not wait for a write in flight.
+	finishStdin := func() {
+		if remoteStdin != nil {
+			_ = remoteStdin.Close()
+		}
+	}
+	abortStdin := func() {
+		if remoteStdin != nil {
+			remoteStdin.Abort(errSSHTeardown)
+		}
+	}
+	waitStdinClosed := func(ctx context.Context) {
+		if remoteStdin == nil {
+			return
+		}
+		select {
+		case <-remoteStdin.Done():
+		case <-ctx.Done():
+		}
 	}
 	var closeStdoutOnce sync.Once
 	closeStdout := func() {
@@ -627,10 +652,11 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 		InsecureSkipVerify: true,
 	})
 	if err != nil {
-		closeStdin()
+		abortStdin()
 		closeStdout()
 		closeStderr()
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), sshTeardownTimeout)
+		waitStdinClosed(waitCtx)
 		_, _ = pipes.WaitContext(waitCtx)
 		waitCancel()
 		return
@@ -654,7 +680,7 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 
 	stdinDone := make(chan error, 1)
 	go func() {
-		defer closeStdin()
+		defer finishStdin()
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
 		buf := *bufPtr
@@ -670,11 +696,11 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 				stdinDone <- fmt.Errorf("unexpected websocket message type: %v", msgType)
 				return
 			}
-			if pipes.Stdin == nil {
+			if remoteStdin == nil {
 				_, _ = io.CopyBuffer(io.Discard, reader, buf)
 				continue
 			}
-			if _, err := io.CopyBuffer(pipes.Stdin, reader, buf); err != nil {
+			if _, err := io.CopyBuffer(remoteStdin, reader, buf); err != nil {
 				stdinDone <- err
 				return
 			}
@@ -732,13 +758,14 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 		if err != nil {
 			_ = conn.CloseNow()
 		}
-		closeStdin()
+		abortStdin()
 		cancelStream()
 		<-stdinDone
 
 	case <-stdinDone:
-		// pipes.Stdin was already closed cleanly (half-close). Give remote sshd
-		// a bounded window to flush stdout and exit on stdin EOF.
+		// The client half-closed; finishStdin delivers what is buffered and
+		// then closes remote stdin. Give remote sshd a bounded window to flush
+		// stdout and exit on stdin EOF.
 		tCtx := ensureWaitCtx()
 		select {
 		case <-stdoutDone:
@@ -757,20 +784,21 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 	case <-ctx.Done():
 		cancelStream()
 		_ = conn.CloseNow()
-		closeStdin()
+		abortStdin()
 		closeStdout()
 		<-stdinDone
 		<-stdoutDone
 	}
 
 	tCtx := ensureWaitCtx()
-	closeStdin()
+	abortStdin()
 	closeStdout()
 	closeStderr()
 	select {
 	case <-stderrDone:
 	case <-tCtx.Done():
 	}
+	waitStdinClosed(tCtx)
 	_, _ = pipes.WaitContext(tCtx)
 }
 
