@@ -1207,6 +1207,30 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 		t.Fatalf("expected 1 lifecycle.Snapshot call for running source box, got %d", snapCallsAfterLive)
 	}
 
+	// 6b. `from` with a paused persistent (sx-*) box ignores its stored SnapshotImageID,
+	// which native pause never refreshes, and takes a live snapshot instead.
+	_ = store.CreateBox(context.Background(), &types.Box{
+		Name:            "paused-persistent",
+		SandboxID:       "sx-paused",
+		Profile:         types.ProfileDev,
+		Status:          types.StatusPaused,
+		SnapshotImageID: "im-stale-old",
+	})
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-persistent","from":"paused-persistent"}`))
+	if res.IsError {
+		t.Fatalf("create from paused persistent box failed: %s", res.Content[0].Text)
+	}
+	lc.mu.Lock()
+	if got := lc.createdOpts[len(lc.createdOpts)-1].Image; got != "im-live-clone-paused-persistent" {
+		lc.mu.Unlock()
+		t.Fatalf("from paused persistent box opts.Image = %q, want a live snapshot, not the stale stored image", got)
+	}
+	snapCallsAfterPersistent := lc.snapshotCalls
+	lc.mu.Unlock()
+	if snapCallsAfterPersistent != 2 {
+		t.Fatalf("expected a second lifecycle.Snapshot call for the paused persistent source, got %d total", snapCallsAfterPersistent)
+	}
+
 	// 7. `from` with unknown source -> returns clear tool error.
 	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-missing","from":"does-not-exist"}`))
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "does-not-exist") {

@@ -9,6 +9,7 @@ A single zero-CGO static Go binary that turns auto-pausing (**$0/hr idle**) [Mod
 
 - **Native OpenSSH + SFTP, Zero Open Ports:** Managed `~/.ssh/config` (`Host modalbox-*`) streams binary SSH/SFTP over Modal's exec stream into on-demand `/usr/sbin/sshd -i -e` — **0 MB idle `sshd` RAM**, zero exposed SSH ports, and optional SSH agent forwarding (`init --forward-agent` / `ssh -A`).
 - **Auto-Wake, Volumes, Snapshots & Spend Visibility:** Persistent Sandboxes (`dev`, `lite`) pause natively; `gpu` Sandboxes enable `enable_exit_snapshot` and automatically recover snapshots across pauses and 5–10m idle timeouts. Attach shared Modal Volumes (`--volume`), save reusable snapshots (`modalbox snapshot` / `up --from`), bootstrap repos and `.env` files (`--repo`, `--env-file`), track active hourly spend (`modalbox ls --refresh`), and pause everything in one command (`modalbox pause --all`).
+- **Fork for Parallel Agents:** `modalbox fork dev1 -n 5 --collect ./forks -- claude -p "..."` snapshots a box once, starts five clones from it, runs the command in all of them at the same time, saves what each one changed as a git patch, and pauses them at **$0/hr**.
 - **Single-Port Multi-Preview HTTP/WSS Reverse Proxy + Multi-Mac Hub:** `modalbox serve` routes `<box>.localhost:4321`, `<box>-<port>.localhost:4321`, `<box>.<tailnet>.ts.net`, and `/m/<box>[:<port>]/*` with transparent wake-on-request, extra preview ports (`--port` / `modalbox ports`), O(1)-memory WebSocket streaming, Bearer auth injection, CSWSH/DNS-rebinding protection, and Hub-bridged SSH (`GET /api/v1/boxes/{name}/ssh`) so secondary laptops need **zero local Modal credentials**.
 - **Built-in MCP Server & One-Command Client Setup:** `modalbox mcp` exposes `modalbox_list`, `modalbox_create`, `modalbox_wake`, `modalbox_pause`, `modalbox_exec`, `modalbox_status`, `modalbox_snapshot`, and `modalbox_rm` over stdio JSON-RPC 2.0. Run `modalbox setup <claude-desktop|claude-code|codex|cursor|all>` to wire local clients automatically.
 - **Universal Devbox Image:** Ubuntu 24.04 with `claude`, `codex`, `t3`, Go, Node.js 22, Python 3, `gh`, `ripgrep`, `fd`, `tmux`, and **lazy `dockerd`** (0 MB idle RAM until first `docker` command on `dev` VM boxes).
@@ -113,6 +114,37 @@ On Windows, run `.\scripts\install.ps1` from the checkout.
 | `dev` | `vm` | Burst above floor (`0.5` CPU / `512 MiB`) | `30m` (`1800s`) | Native Persistent Sandbox (`sx-*`) + lazy `dockerd` |
 | `lite` | `gvisor` | Burst above floor (`0.25` CPU / `256 MiB`) | `30m` (`1800s`) | Native Persistent Sandbox (`sx-*`) |
 | `gpu` | `gvisor` | `--gpu` required (`T4`, `L4`, `A10G`, `A100`, `H100`, `H200`, `B200`) | `10m` (enforced `5m`–`10m`) | `enable_exit_snapshot` + `SnapshotFilesystem` on pause (`gpu` + `vm` is rejected) |
+
+---
+
+## Fork a Box
+
+`modalbox fork` snapshots one box **once**, creates N clones from that snapshot in parallel, optionally runs the same command in every clone at the same time, saves what each clone changed as a git patch, and then parks the clones at $0. It is built for running several coding agents from the same starting state.
+
+```bash
+modalbox fork dev1 -n 5 --collect ./forks --timeout 45m -- claude -p "fix the flaky test in pkg/queue"
+```
+
+That snapshots `dev1`, starts `dev1-f1` … `dev1-f5`, and runs Claude Code in each clone's repo checkout. Output streams as it arrives, with every line prefixed by its clone (`[dev1-f3] ...`). When the commands finish it writes `./forks/dev1-f1.patch` … for each clone that changed something, prints a summary table (name, sandbox, status, exit code, duration, patch), and pauses all five clones. Apply the one you like with `git apply forks/dev1-f3.patch`, or open that clone with `modalbox ssh dev1-f3`.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-n`, `--count N` | `2` | Number of clones (1–16; every clone is a billed sandbox while it runs) |
+| `--name BASE` | source box name | Clone name base: `<BASE>-f<i>` |
+| `--parallel P` | `4` | Maximum concurrent creates |
+| `--collect DIR` | off | Write `DIR/<clone>.patch` with everything the command changed: commits, edits, and new untracked files (ignored files excluded). Uncommitted work the source box already had is left out, so the patch applies on top of the source box as it was when forked. Requires a command. |
+| `--after pause\|keep\|rm` | `pause` with a command, `keep` without | What to do with the clones afterwards. `rm` terminates them and deletes them from local state. |
+| `--timeout DUR` | none | Per-clone time limit for the command (e.g. `30m`) |
+| `--json` | off | Print the summary as JSON on stdout; live output and progress go to stderr |
+
+- **Names:** clones are `<base>-f1`, `<base>-f2`, …. Names that already exist are skipped, so repeated forks never collide.
+- **What a clone inherits:** the source's profile, runtime, GPU, idle and session timeouts, preview ports, services, secrets, volumes, and repo URL. Each clone gets its own auth token and your SSH key. The repository is not cloned again; it is already in the snapshot.
+- **Paused sources:** a paused GPU box is forked from its pause snapshot without waking it. A paused `dev` or `lite` box must be woken first (`modalbox wake <box>`), because its stored snapshot may be older than its disk.
+- **The command** runs as `dev` with `~/.modalbox_env` loaded, in the repo directory under `/home/dev/workspace` (or the workspace itself when the box has no repo). Arguments are passed through exactly as typed. Each clone sees `MODALBOX_FORK_INDEX`, `MODALBOX_FORK_COUNT`, `MODALBOX_FORK_NAME`, and `MODALBOX_FORK_SOURCE`.
+- **Ctrl-C** stops waiting, still applies `--after`, and prints a `modalbox rm --force` line for any clone that may still be running.
+- **Exit status** is 0 only if every clone was created, every command exited 0, and collection and `--after` succeeded.
+
+Without a command, `fork` behaves like N × `modalbox up --from <box>` and leaves the clones running.
 
 ---
 
@@ -234,6 +266,7 @@ The hub credential never reaches a box: `X-Modalbox-Auth` and the session cookie
 | `modalbox init [--hub URL] [--hub-token TOK] [--forward-agent]` | Initialize `~/.modalbox`, SSH keypair, and `~/.ssh/config` block |
 | `modalbox setup <claude-desktop\|claude-code\|codex\|cursor\|all> [--dry-run] [--uninstall]` | Auto-configure local AI/editor MCP and SSH integrations |
 | `modalbox up <name> [--profile dev\|lite\|gpu] [--gpu TYPE] [--idle DUR] [--t3] [--secret NAME] [--volume NAME:/PATH] [--port P,...] [--from BOX\|SNAP\|im-...] [--repo URL] [--env-file PATH]` | Create or clone a devbox |
+| `modalbox fork <box> [-n N] [--name BASE] [--parallel P] [--collect DIR] [--after pause\|keep\|rm] [--timeout DUR] [--json] [-- cmd...]` | Snapshot a box once, fan out N clones in parallel, optionally run a command in each and collect per-clone patches |
 | `modalbox ls [--refresh] [--json]` | List boxes with `EST. RATE` spend visibility and optional live Modal refresh |
 | `modalbox status <name> [--json]` | Live status refresh from Modal, volumes/ports/repo metadata, and recent events |
 | `modalbox ports <name> [--json]` | Show primary & extra preview ports with proxy and direct Modal tunnel URLs |

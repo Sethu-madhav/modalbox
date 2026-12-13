@@ -249,6 +249,10 @@ type CreateOpts struct {
 	AppName          string            `json:"app_name,omitempty"`
 	InitScript       string            `json:"-"`
 	DockerLazyScript string            `json:"-"`
+	// SkipRepoClone keeps RepoURL as stored box metadata without cloning it at
+	// create time. Set when Image is a snapshot that already contains the
+	// cloned repository (e.g. `modalbox fork`).
+	SkipRepoClone bool `json:"-"`
 }
 
 // AllPorts returns the primary encrypted port followed by deduplicated, sorted ExtraPorts.

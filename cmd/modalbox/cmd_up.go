@@ -156,13 +156,9 @@ func newUpCmd() *cobra.Command {
 
 			if fromBoxToSnapshot != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Snapshotting source box %q...\n", fromBoxToSnapshot.Name)
-				snapImageID, err := lifecycle.Snapshot(ctx, fromBoxToSnapshot)
+				snapImageID, err := snapshotSourceBox(ctx, lifecycle, fromBoxToSnapshot)
 				if err != nil {
-					return fmt.Errorf("snapshot source box %q: %w", fromBoxToSnapshot.Name, err)
-				}
-				snapImageID = strings.TrimSpace(snapImageID)
-				if snapImageID == "" {
-					return fmt.Errorf("snapshot source box %q returned empty image ID", fromBoxToSnapshot.Name)
+					return err
 				}
 				resolvedOpts.Image = snapImageID
 			}
@@ -174,15 +170,6 @@ func newUpCmd() *cobra.Command {
 				return err
 			}
 
-			if err := st.CreateBox(ctx, box); err != nil {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil {
-					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to terminate sandbox %s after state save error: %v\n", box.SandboxID, termErr)
-				}
-				cancel()
-				return fmt.Errorf("save box state: %w", err)
-			}
-
 			detail := fmt.Sprintf("profile=%s runtime=%s sandbox=%s", box.Profile, box.Runtime, box.SandboxID)
 			if box.GPU != "" {
 				detail += " gpu=" + box.GPU
@@ -190,7 +177,9 @@ func newUpCmd() *cobra.Command {
 			if fromRef != "" {
 				detail += " from=" + fromRef
 			}
-			_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
+			if err := persistCreatedBox(ctx, st, lifecycle, box, detail, cmd.ErrOrStderr()); err != nil {
+				return err
+			}
 
 			renderUpSummary(out, box, cfg)
 			return nil
@@ -275,10 +264,54 @@ func resolveFromSource(ctx context.Context, from string, st types.Store) (imageI
 		}
 		return "", nil, fmt.Errorf("lookup source box %q: %w", boxName, boxErr)
 	}
-	if srcBox.Status != types.StatusRunning && strings.TrimSpace(srcBox.SnapshotImageID) != "" {
-		return strings.TrimSpace(srcBox.SnapshotImageID), nil, nil
+	if imgID := storedSnapshotImage(srcBox); imgID != "" {
+		return imgID, nil, nil
 	}
 	return "", srcBox, nil
+}
+
+// storedSnapshotImage returns the snapshot image a non-running box already has
+// on record (e.g. a paused GPU/V1 box, whose pause snapshots the filesystem),
+// so cloning from it does not need to wake it. It returns "" when a live
+// snapshot is required. Persistent (sx-*) boxes always need a live snapshot:
+// native pause never refreshes SnapshotImageID, so any stored image there is
+// left over from an earlier `snapshot`/`--from` and may be stale.
+func storedSnapshotImage(box *types.Box) string {
+	if box == nil || box.Status == types.StatusRunning || box.IsPersistent() {
+		return ""
+	}
+	return strings.TrimSpace(box.SnapshotImageID)
+}
+
+// snapshotSourceBox takes a live filesystem snapshot of box for cloning and
+// returns its Modal image ID.
+func snapshotSourceBox(ctx context.Context, lifecycle types.LifecycleClient, box *types.Box) (string, error) {
+	imageID, err := lifecycle.Snapshot(ctx, box)
+	if err != nil {
+		return "", fmt.Errorf("snapshot source box %q: %w", box.Name, err)
+	}
+	imageID = strings.TrimSpace(imageID)
+	if imageID == "" {
+		return "", fmt.Errorf("snapshot source box %q returned empty image ID", box.Name)
+	}
+	return imageID, nil
+}
+
+// persistCreatedBox saves a freshly created box and logs its created event. If
+// the box cannot be saved, its sandbox is terminated (with a fresh bounded
+// context, so a cancelled caller context cannot skip the cleanup) so nothing
+// keeps billing without a local record.
+func persistCreatedBox(ctx context.Context, st types.Store, lifecycle types.LifecycleClient, box *types.Box, detail string, errOut io.Writer) error {
+	if err := st.CreateBox(ctx, box); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil {
+			fmt.Fprintf(errOut, "Warning: failed to terminate sandbox %s after state save error: %v\n", box.SandboxID, termErr)
+		}
+		cancel()
+		return fmt.Errorf("save box state: %w", err)
+	}
+	_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
+	return nil
 }
 
 func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {

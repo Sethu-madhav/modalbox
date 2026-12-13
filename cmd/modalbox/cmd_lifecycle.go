@@ -339,32 +339,21 @@ func newRmCmd() *cobra.Command {
 			// Close any lingering local SSH ControlMaster mux socket before terminating.
 			_ = ssh.CloseControlMaster(ctx, box.SSHHost())
 
-			lifecycle, lcErr := newLifecycleClient(cfg, st)
+			var lifecycle types.LifecycleClient
+			modalClient, lcErr := newLifecycleClient(cfg, st)
 			if lcErr != nil {
 				if !force {
 					return lcErr
 				}
 				fmt.Fprintf(errOut, "Warning: could not initialize Modal client (%v); removing local record due to --force\n", lcErr)
 			} else {
-				defer lifecycle.Close()
-				if termErr := lifecycle.Terminate(ctx, box); termErr != nil {
-					if force || isAlreadyGoneError(termErr) {
-						if !isAlreadyGoneError(termErr) {
-							fmt.Fprintf(errOut, "Warning: remote terminate failed (%v); removing local record due to --force\n", termErr)
-						}
-					} else {
-						return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, termErr)
-					}
-				}
+				defer modalClient.Close()
+				lifecycle = modalClient
 			}
 
-			if err := st.DeleteBox(ctx, box.Name); err != nil {
+			if err := removeLocalBox(ctx, box, st, lifecycle, force, errOut); err != nil {
 				return err
 			}
-			if knownHostsPath, khErr := types.KnownHostsPath(); khErr == nil {
-				_ = ssh.RemoveKnownHost(knownHostsPath, box.SSHHost())
-			}
-			_ = st.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("sandbox=%s", box.SandboxID))
 
 			fmt.Fprintf(out, "Removed box %q.\n", box.Name)
 			return nil
@@ -374,6 +363,33 @@ func newRmCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation and remove local state even if remote sandbox is already gone")
 
 	return cmd
+}
+
+// removeLocalBox terminates box's sandbox (when lifecycle is non-nil), deletes
+// its local record and SSH known_hosts entry, and logs EventRemoved. With
+// force, a failed remote terminate is reported as a warning on errOut and the
+// local record is removed anyway (the `rm --force` behaviour).
+func removeLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient, force bool, errOut io.Writer) error {
+	if lifecycle != nil {
+		if termErr := lifecycle.Terminate(ctx, box); termErr != nil {
+			if force || isAlreadyGoneError(termErr) {
+				if !isAlreadyGoneError(termErr) {
+					fmt.Fprintf(errOut, "Warning: remote terminate of %q failed (%v); removing local record due to --force\n", box.Name, termErr)
+				}
+			} else {
+				return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, termErr)
+			}
+		}
+	}
+
+	if err := st.DeleteBox(ctx, box.Name); err != nil {
+		return err
+	}
+	if knownHostsPath, khErr := types.KnownHostsPath(); khErr == nil {
+		_ = ssh.RemoveKnownHost(knownHostsPath, box.SSHHost())
+	}
+	_ = st.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("sandbox=%s", box.SandboxID))
+	return nil
 }
 
 func isAlreadyGoneError(err error) bool {
