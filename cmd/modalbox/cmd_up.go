@@ -15,6 +15,7 @@ import (
 	"github.com/Sethu-madhav/modalbox/image"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
+	"github.com/Sethu-madhav/modalbox/internal/recipe"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -32,13 +33,18 @@ func newUpCmd() *cobra.Command {
 		fromRef     string
 		repoURL     string
 		envFile     string
+		recipeRef   string
+		skipSetup   bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "up <name>",
 		Short: "Create and start a new Modalbox devbox",
-		Long:  "Creates a new Modal sandbox using the selected profile (dev, lite, or gpu), configures SSH access and optional services, and persists it in the local state database.",
-		Args:  cobra.ExactArgs(1),
+		Long: "Creates a new Modal sandbox using the selected profile (dev, lite, or gpu), configures SSH access and optional services, and persists it in the local state database.\n\n" +
+			"--recipe NAME|PATH brings a workload up in one command: a built-in recipe name (see `modalbox recipe ls`) or a recipe file path (use ./name for a file in the current directory). " +
+			"The recipe's image layers are built on Modal on top of the modalbox layer, its setup commands run once as dev after the box starts, and its service (if any) is started by the box's init and again after every wake. " +
+			"If setup fails the box is paused ($0/hr) and kept so you can inspect it, and up exits non-zero.\n\n" + recipePrecedenceHelp,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			out := cmd.OutOrStdout()
@@ -46,6 +52,16 @@ func newUpCmd() *cobra.Command {
 			name := types.NormalizeBoxName(args[0])
 			if err := types.ValidateBoxName(name); err != nil {
 				return err
+			}
+
+			var rec *recipe.Recipe
+			if strings.TrimSpace(recipeRef) != "" {
+				var err error
+				if rec, err = recipe.Load(recipeRef); err != nil {
+					return err
+				}
+			} else if skipSetup {
+				return fmt.Errorf("%w: --skip-setup requires --recipe", types.ErrInvalidConfig)
 			}
 
 			idleSecs, err := parseIdleDuration(idleStr)
@@ -112,6 +128,14 @@ func newUpCmd() *cobra.Command {
 				DockerLazyScript: image.DockerLazyScript,
 			}
 
+			gpuChoices := []string{opts.GPU}
+			if rec != nil {
+				gpuChoices = applyRecipe(&opts, rec, cmd.Flags().Changed)
+				if err := validateGPUChoices(opts, gpuChoices); err != nil {
+					return fmt.Errorf("recipe %s: %w", rec.Name, err)
+				}
+			}
+
 			// Validate profile/GPU/runtime/idle/volumes/ports/repo/env early before opening Modal resources.
 			resolvedOpts, _, err := core.ResolveCreateOpts(opts)
 			if err != nil {
@@ -163,9 +187,17 @@ func newUpCmd() *cobra.Command {
 				resolvedOpts.Image = snapImageID
 			}
 
+			if rec != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Recipe %q (%s): %s\n", rec.Name, rec.Status, rec.StatusNote)
+				if resolvedOpts.ImageBuild.IsSet() {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Building the recipe image on Modal if it is not cached (the first build can take a long time; build logs are in the Modal dashboard)...\n")
+				} else if imageRef != "" || fromRef != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Using --image/--from instead of the recipe's image.\n")
+				}
+			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "Creating box %q (profile=%s, runtime=%s)...\n", resolvedOpts.Name, resolvedOpts.Profile, resolvedOpts.Runtime)
 
-			box, err := lifecycle.Create(ctx, resolvedOpts)
+			box, err := createWithGPUChoices(ctx, lifecycle, resolvedOpts, gpuChoices, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
@@ -177,11 +209,23 @@ func newUpCmd() *cobra.Command {
 			if fromRef != "" {
 				detail += " from=" + fromRef
 			}
+			if rec != nil {
+				detail += " recipe=" + rec.Name
+			}
 			if err := persistCreatedBox(ctx, st, lifecycle, box, detail, cmd.ErrOrStderr()); err != nil {
 				return err
 			}
 
+			if rec != nil {
+				if err := provisionRecipe(ctx, lifecycle, st, box, rec, skipSetup, cmd.ErrOrStderr()); err != nil {
+					return err
+				}
+			}
+
 			renderUpSummary(out, box, cfg)
+			if rec != nil {
+				renderRecipeSummary(out, box, rec, cfg, skipSetup)
+			}
 			return nil
 		},
 	}
@@ -198,6 +242,8 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&fromRef, "from", "", "Clone filesystem from an existing box name, saved snapshot ID, or Modal image ID (im-...)")
 	cmd.Flags().StringVar(&repoURL, "repo", "", "Git repository URL to clone into /home/dev/workspace")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to .env file whose variables are injected into the box")
+	cmd.Flags().StringVar(&recipeRef, "recipe", "", "Bring a workload up from a recipe: a built-in name (modalbox recipe ls) or a file path; flags override the recipe (see --help)")
+	cmd.Flags().BoolVar(&skipSetup, "skip-setup", false, "With --recipe: do not run the recipe's setup commands (its service is still installed)")
 
 	return cmd
 }
