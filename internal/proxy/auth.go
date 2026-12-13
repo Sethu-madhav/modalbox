@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -172,10 +173,58 @@ func (s *Server) hasSessionCookie(r *http.Request) bool {
 	return ok
 }
 
+// presentsHeaderCredential reports whether r attempts header authentication at
+// all: a non-empty Authorization: Bearer value or X-Modalbox-Auth value,
+// whether or not it is correct.
+func presentsHeaderCredential(r *http.Request) bool {
+	for _, auth := range r.Header.Values("Authorization") {
+		if _, isBearer := bearerValue(auth); isBearer {
+			return true
+		}
+	}
+	for _, v := range r.Header.Values("X-Modalbox-Auth") {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// presentsSessionCookie reports whether r carries a non-empty modalbox_session
+// cookie, whether or not it is valid.
+func presentsSessionCookie(r *http.Request) bool {
+	for _, c := range r.Cookies() {
+		if c.Name == SessionCookieName && c.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// expireSessionCookie tells the browser to drop its modalbox_session cookie.
+// Used when a remote box request carried an invalid one (e.g. after the hub
+// token was rotated), so a stale cookie is not resent, and counted as a failed
+// attempt, on every request.
+func expireSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   requestIsHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 // authorizeHubRequest gates /api/v1/* (except health). The API accepts header
 // credentials only, never the session cookie, so it cannot be driven by
 // cross-site browser requests. It writes the error response and returns false
 // when the request is refused.
+//
+// Remote requests that present a header credential go through the shared
+// failed-attempt limiter: a blocked client gets 429 without its credential
+// being evaluated, and a wrong credential counts as one failure.
 func (s *Server) authorizeHubRequest(w http.ResponseWriter, r *http.Request, local bool) bool {
 	if local {
 		if s.hubToken == "" || s.hasHeaderCredential(r) {
@@ -188,9 +237,19 @@ func (s *Server) authorizeHubRequest(w http.ResponseWriter, r *http.Request, loc
 		writeJSONError(w, http.StatusForbidden, remoteAccessNeedsTokenMsg)
 		return false
 	}
+	if !presentsHeaderCredential(r) {
+		writeUnauthorized(w)
+		return false
+	}
+	key := clientKey(r)
+	if d := s.authLimiter.blockedFor(key); d > 0 {
+		writeTooManyAuthFailures(w, d)
+		return false
+	}
 	if s.hasHeaderCredential(r) {
 		return true
 	}
+	s.authLimiter.recordFailure(key)
 	writeUnauthorized(w)
 	return false
 }
@@ -198,6 +257,10 @@ func (s *Server) authorizeHubRequest(w http.ResponseWriter, r *http.Request, loc
 // authorizeBoxRequest gates box proxy routes. Local requests need no
 // credentials. Remote requests need the hub token via header or a valid
 // session cookie; unauthenticated browser navigations are sent to the login page.
+//
+// Remote requests that present a header credential or a session cookie go
+// through the shared failed-attempt limiter (see authorizeHubRequest). A
+// request presenting nothing is not a guess and is neither counted nor blocked.
 func (s *Server) authorizeBoxRequest(w http.ResponseWriter, r *http.Request, local bool) bool {
 	if local {
 		return true
@@ -206,8 +269,22 @@ func (s *Server) authorizeBoxRequest(w http.ResponseWriter, r *http.Request, loc
 		writeJSONError(w, http.StatusForbidden, remoteAccessNeedsTokenMsg)
 		return false
 	}
-	if s.hasHeaderCredential(r) || s.hasSessionCookie(r) {
-		return true
+	presentedCookie := presentsSessionCookie(r)
+	if presentedCookie || presentsHeaderCredential(r) {
+		key := clientKey(r)
+		if d := s.authLimiter.blockedFor(key); d > 0 {
+			// Do not expire the cookie here: blocked requests are not
+			// evaluated, and clearing it would reveal that it was invalid.
+			writeTooManyAuthFailures(w, d)
+			return false
+		}
+		if s.hasHeaderCredential(r) || s.hasSessionCookie(r) {
+			return true
+		}
+		s.authLimiter.recordFailure(key)
+		if presentedCookie {
+			expireSessionCookie(w, r)
+		}
 	}
 	if wantsLoginRedirect(r) {
 		target := LoginPath + "?next=" + url.QueryEscape(r.URL.RequestURI())
@@ -322,12 +399,17 @@ func renderLoginPage(w http.ResponseWriter, status int, next, errMsg string) {
 }
 
 // handleLogin serves GET/POST /__modalbox/login.
+//
+// Remote POSTs go through the shared failed-attempt limiter: a blocked client
+// gets 429 without its token being compared, and a wrong token counts as one
+// failure. Local requests are never limited; GET/HEAD always render.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if s.hubToken == "" {
 		writeJSONError(w, http.StatusForbidden, remoteAccessNeedsTokenMsg)
 		return
 	}
+	local := isLocalRequest(r)
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -340,7 +422,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		next := sanitizeNext(r.PostForm.Get("next"))
+		var key string
+		if !local {
+			key = clientKey(r)
+			if d := s.authLimiter.blockedFor(key); d > 0 {
+				secs := retryAfterSeconds(d)
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				renderLoginPage(w, http.StatusTooManyRequests, next,
+					"Too many failed attempts. Try again in "+pluralSeconds(secs)+".")
+				return
+			}
+		}
 		if !tokensEqual(strings.TrimSpace(r.PostForm.Get("token")), s.hubToken) {
+			if !local {
+				s.authLimiter.recordFailure(key)
+			}
 			renderLoginPage(w, http.StatusUnauthorized, next, "Invalid token.")
 			return
 		}

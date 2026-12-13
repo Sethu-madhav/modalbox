@@ -91,6 +91,9 @@ type Server struct {
 	store              types.Store
 	lifecycle          types.LifecycleClient
 	httpClient         *http.Client
+	// authLimiter throttles failed hub-token attempts from remote clients
+	// across the login form, header credentials and the session cookie.
+	authLimiter *authLimiter
 }
 
 // NewServer constructs a new reverse proxy and hub API server.
@@ -134,6 +137,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		store:              cfg.Store,
 		lifecycle:          cfg.Lifecycle,
 		httpClient:         httpClient,
+		authLimiter:        newAuthLimiter(authFailureLimit, authFailureWindow, authLimiterMaxEntries, time.Now),
 	}, nil
 }
 

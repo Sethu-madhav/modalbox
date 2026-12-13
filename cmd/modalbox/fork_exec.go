@@ -32,29 +32,6 @@ const (
 	forkErrInterrupted = "interrupted"
 )
 
-// forkDevOuterScript runs as whatever user Modal execs as (root in the
-// modalbox image) and re-execs the inner script as the dev user, the same way
-// core's cloneRepoExec does. Positional args: $1 inner script, $2 workdir,
-// $3... argv. argv is passed through "$@" untouched: never joined or re-split.
-const forkDevOuterScript = `set -eu
-inner="$1"
-shift
-if [ "$(id -u)" = "0" ] && id -u dev >/dev/null 2>&1; then
-  if command -v sudo >/dev/null 2>&1; then
-    exec sudo -E -u dev -H -- /bin/bash -c "$inner" modalbox-fork "$@"
-  fi
-  exec su -s /bin/bash -c "$inner" -- dev modalbox-fork "$@"
-fi
-exec /bin/bash -c "$inner" modalbox-fork "$@"`
-
-// forkDevInnerScript runs as dev: same PATH and env file as an SSH login
-// (see /etc/profile.d/modalbox.sh in the image), cd to $1, exec $2....
-const forkDevInnerScript = `export PATH="/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH:-/usr/bin:/bin}"
-if [ -f /home/dev/.modalbox_env ]; then . /home/dev/.modalbox_env; fi
-cd -- "$1" || { echo "modalbox fork: cannot change directory to $1" >&2; exit 127; }
-shift
-exec "$@"`
-
 // forkPrepareScript picks the working directory ($1 if it is a directory,
 // else $2) and, if it is inside a git work tree, records the base commit (the
 // empty tree for a repository without commits). When $3 is "tree" it also
@@ -101,13 +78,6 @@ if [ "$mode" = "stat" ]; then
 else
   git diff --cached --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --binary "$base" --
 fi`
-
-// forkDevArgv wraps argv so it runs as dev in workdir with the box env loaded.
-func forkDevArgv(workdir string, argv []string) []string {
-	out := make([]string, 0, 6+len(argv))
-	out = append(out, "/bin/bash", "-c", forkDevOuterScript, "modalbox-fork", forkDevInnerScript, workdir)
-	return append(out, argv...)
-}
 
 // forkConsole serializes all local output so lines from concurrent clones and
 // progress messages never interleave mid-line.
@@ -251,7 +221,7 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 
 	console.progressf("[%s] running in %s", c.Name, workdir)
 	start := time.Now()
-	code, started, err := forkStreamCommand(ctx, lc, c.box, forkDevArgv(workdir, opts.Command), env, opts.Timeout, stdoutW, stderrW)
+	code, started, err := forkStreamCommand(ctx, lc, c.box, core.DevArgv(workdir, opts.Command), env, opts.Timeout, stdoutW, stderrW)
 	c.ran = started
 	c.DurationMS = time.Since(start).Milliseconds()
 	switch {
@@ -306,7 +276,7 @@ func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 	if snapshotTree {
 		mode = "tree"
 	}
-	argv := forkDevArgv("/", []string{"/bin/bash", "-c", forkPrepareScript, "modalbox-fork-prepare", repoDir, core.WorkspaceDir, mode})
+	argv := core.DevArgv("/", []string{"/bin/bash", "-c", forkPrepareScript, "modalbox-fork-prepare", repoDir, core.WorkspaceDir, mode})
 	code, stderr, err := forkExecCapture(ctx, lc, box, argv, nil, forkPrepareTimeout, &out)
 	if err != nil {
 		return "", "", "", err
@@ -351,7 +321,7 @@ func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 	}()
 
 	counter := &countingWriter{w: tmp}
-	argv := forkDevArgv(workdir, []string{"/bin/bash", "-c", forkCollectScript, "modalbox-fork-collect", base, "patch"})
+	argv := core.DevArgv(workdir, []string{"/bin/bash", "-c", forkCollectScript, "modalbox-fork-collect", base, "patch"})
 	code, stderr, execErr := forkExecCapture(ctx, lc, box, argv, nil, forkCollectTimeout, counter)
 	closeErr := tmp.Close()
 	switch {
@@ -378,7 +348,7 @@ func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 
 	var statOut limitedBuffer
 	statOut.limit = 4096
-	statArgv := forkDevArgv(workdir, []string{"/bin/bash", "-c", forkCollectScript, "modalbox-fork-collect", base, "stat"})
+	statArgv := core.DevArgv(workdir, []string{"/bin/bash", "-c", forkCollectScript, "modalbox-fork-collect", base, "stat"})
 	if code, _, err := forkExecCapture(ctx, lc, box, statArgv, nil, forkCollectTimeout, &statOut); err == nil && code == 0 {
 		stat = strings.TrimSpace(statOut.String())
 	}

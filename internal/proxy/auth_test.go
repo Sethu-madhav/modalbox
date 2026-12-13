@@ -303,6 +303,11 @@ func TestRemoteCredentialTypes(t *testing.T) {
 		"http://hub.my-tailnet.ts.net/m/app:3000/",
 	}
 	for _, target := range boxTargets {
+		// All requests come from one client; start each target with a fresh
+		// failed-attempt limiter so the wrong credentials below (6 counted
+		// per target) stay under authFailureLimit. Limiting is covered in
+		// ratelimit_test.go.
+		srv.authLimiter = newAuthLimiter(authFailureLimit, authFailureWindow, authLimiterMaxEntries, time.Now)
 		for _, c := range creds {
 			req := remoteRequest(http.MethodGet, target)
 			c.apply(req)
