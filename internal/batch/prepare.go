@@ -84,6 +84,20 @@ func (o *Options) needsPrepare() bool {
 	return o.recipe != nil && !o.SkipSetup && len(o.recipe.Setup.Commands) > 0
 }
 
+// CheckPrepare validates o for Prepare without contacting Modal.
+func (o *Options) CheckPrepare() error {
+	if strings.TrimSpace(o.Recipe) == "" {
+		return invalid("no recipe given")
+	}
+	if err := o.normalizeMachine(); err != nil {
+		return err
+	}
+	if !o.needsPrepare() {
+		return invalid("recipe %s has no setup commands, so there is nothing to prepare; `modalbox run --recipe` starts straight from its image", o.recipe.Name)
+	}
+	return nil
+}
+
 // Prepare makes sure opts.Recipe's setup is saved as a snapshot in local
 // state: it returns the saved one, or creates one sandbox, runs setup in it,
 // snapshots it, and removes it. Of opts it uses RunID, Recipe, Rebuild, From,
@@ -94,14 +108,8 @@ func (o *Options) needsPrepare() bool {
 // Prepared, when the snapshot could not be recorded or the sandbox could not
 // be removed.
 func Prepare(ctx context.Context, deps Deps, opts Options) (*Prepared, error) {
-	if strings.TrimSpace(opts.Recipe) == "" {
-		return nil, invalid("no recipe given")
-	}
-	if err := opts.normalizeMachine(); err != nil {
+	if err := opts.CheckPrepare(); err != nil {
 		return nil, err
-	}
-	if !opts.needsPrepare() {
-		return nil, invalid("recipe %s has no setup commands, so there is nothing to prepare; `modalbox run --recipe` starts straight from its image", opts.recipe.Name)
 	}
 	deps.fillDefaults()
 	runID := strings.TrimSpace(opts.RunID)
@@ -294,6 +302,9 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 		p.CleanupError = fmt.Sprintf("box %s, which prepared recipe %s, could not be removed and may still be billing (%s); remove it with `modalbox rm --force %s`", m.Name, r.Name, m.AfterError, m.Name)
 	}
 	if workErr != nil {
+		if m.Created() {
+			console.Progressf("Cost of the failed preparation: %s.", fanout.EstimateCost([]*fanout.Member{m}, time.Now()))
+		}
 		switch {
 		case ctx.Err() != nil:
 			workErr = errors.New(fanout.ErrInterrupted)

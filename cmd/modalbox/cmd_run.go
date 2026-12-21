@@ -50,7 +50,7 @@ func newRunCmd() *cobra.Command {
 			"snapshot. Snapshots are recorded in this machine's local state, so another machine prepares its own; one is used for 29 days, " +
 			"because Modal deletes filesystem snapshots after 30. Editing what shapes the snapshot (image, setup, service, env, Volumes, Secrets) " +
 			"prepares a new one; editing [batch], the GPU list, ports or idle does not. `modalbox recipe prepare` does only this step. " +
-			"The recipe's service is not started in the sandboxes of a run.\n\n" +
+			"modalbox does not start the recipe's service in the sandboxes of a run.\n\n" +
 			"Results belong in MODALBOX_OUTPUT (--output, or the recipe's batch.output_dir). modalbox empties that directory before work " +
 			"starts, so it must be on the sandbox's own disk, never on a Volume.\n\n" +
 			"At the end the summary has a list-price cost estimate and the `modalbox cost` command that shows what Modal billed for this run.\n\n" +

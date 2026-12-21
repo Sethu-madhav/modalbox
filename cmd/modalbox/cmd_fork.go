@@ -41,14 +41,18 @@ const (
 
 func newForkCmd() *cobra.Command {
 	var opts forkOptions
+	var tagSpecs []string
 
 	cmd := &cobra.Command{
-		Use:   "fork <box> [-n N] [--name BASE] [--parallel P] [--collect DIR] [--after pause|keep|rm] [--timeout DUR] [--json] [-- command args...]",
+		Use:   "fork <box> [-n N] [--name BASE] [--parallel P] [--collect DIR] [--after pause|keep|rm] [--timeout DUR] [--tag K=V] [--json] [-- command args...]",
 		Short: "Snapshot a box once and fan out N clones, optionally running a command in each",
 		Long: "Takes one filesystem snapshot of <box>, creates N clones from it in parallel (named <base>-f1, <base>-f2, ...), " +
 			"optionally runs the same command in every clone at the same time (as user dev, in the cloned repo directory), " +
 			"collects what each clone changed as a git patch with --collect, and then pauses (default with a command), keeps, " +
-			"or removes the clones.",
+			"or removes the clones.\n\n" +
+			"Every clone is tagged modalbox_run=<run id> and inherits the source box's own tags. The summary has a list-price cost " +
+			"estimate and the `modalbox cost` command that shows what Modal billed for the clones (persistent sx- sandboxes cannot " +
+			"carry tags and are missing there).",
 		Example: "  modalbox fork dev1 -n 5 --collect ./forks -- claude -p \"fix the flaky test in pkg/queue\"\n" +
 			"  modalbox fork dev1 -n 3 --name exp            # 3 running clones exp-f1..exp-f3, like 3x `up --from dev1`",
 		Args: cobra.ArbitraryArgs,
@@ -66,6 +70,11 @@ func newForkCmd() *cobra.Command {
 			}
 			opts.Source = positional[0]
 			opts.Command = command
+			tags, err := core.ParseTagAssignments(tagSpecs)
+			if err != nil {
+				return err
+			}
+			opts.Tags = tags
 			if err := opts.normalize(); err != nil {
 				return err
 			}
@@ -125,6 +134,7 @@ func newForkCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.CollectDir, "collect", "", "Write each clone's changes as DIR/<clone>.patch (requires a command)")
 	cmd.Flags().StringVar(&opts.After, "after", "", "What to do with clones afterwards: pause, keep, or rm (default: pause with a command, keep without)")
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 0, "Per-clone time limit for the command (e.g. 30m; default: none)")
+	cmd.Flags().StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp+". Overrides an inherited tag with the same key")
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
 
 	return cmd
@@ -141,6 +151,8 @@ type forkOptions struct {
 	Timeout    time.Duration
 	JSON       bool
 	Command    []string
+	// Tags are added to the source box's tags on every clone.
+	Tags map[string]string
 }
 
 func (o *forkOptions) normalize() error {
@@ -155,6 +167,11 @@ func (o *forkOptions) normalize() error {
 	}
 	if o.Timeout < 0 {
 		return fmt.Errorf("%w: --timeout must not be negative", types.ErrInvalidConfig)
+	}
+	for k := range o.Tags {
+		if strings.EqualFold(strings.TrimSpace(k), fanout.TagRun) {
+			return fmt.Errorf("%w: tag %q is set by modalbox itself", types.ErrInvalidConfig, k)
+		}
 	}
 	hasCommand := len(o.Command) > 0
 	if strings.TrimSpace(o.CollectDir) != "" && !hasCommand {
@@ -193,6 +210,9 @@ type forkDeps struct {
 	// Remove terminates a clone and deletes it from the store (default: removeLocalBox).
 	Remove       func(ctx context.Context, box *types.Box, errOut io.Writer) error
 	AfterTimeout time.Duration
+	// NewRunID generates the run id clones are tagged with (default
+	// fanout.NewRunID).
+	NewRunID func() (string, error)
 }
 
 func (d *forkDeps) fillDefaults() {
@@ -211,6 +231,9 @@ func (d *forkDeps) fillDefaults() {
 		d.Remove = func(ctx context.Context, b *types.Box, errOut io.Writer) error {
 			return removeLocalBox(ctx, b, d.Store, d.Lifecycle, false, errOut)
 		}
+	}
+	if d.NewRunID == nil {
+		d.NewRunID = fanout.NewRunID
 	}
 	if d.AfterTimeout <= 0 {
 		d.AfterTimeout = forkAfterTimeout
@@ -238,39 +261,48 @@ type forkClone struct {
 // MarshalJSON keeps the clone's JSON fields in the order fork has always
 // printed them.
 func (c *forkClone) MarshalJSON() ([]byte, error) {
+	now := time.Now()
 	return json.Marshal(struct {
-		Index        int    `json:"index"`
-		Name         string `json:"name"`
-		SandboxID    string `json:"sandbox_id,omitempty"`
-		Status       string `json:"status"`
-		CreateError  string `json:"create_error,omitempty"`
-		Workdir      string `json:"workdir,omitempty"`
-		BaseCommit   string `json:"base_commit,omitempty"`
-		ExitCode     *int   `json:"exit_code,omitempty"`
-		CommandError string `json:"command_error,omitempty"`
-		DurationMS   int64  `json:"duration_ms,omitempty"`
-		Patch        string `json:"patch,omitempty"`
-		PatchStat    string `json:"patch_stat,omitempty"`
-		CollectNote  string `json:"collect_note,omitempty"`
-		CollectError string `json:"collect_error,omitempty"`
-		AfterError   string `json:"after_error,omitempty"`
+		Index        int     `json:"index"`
+		Name         string  `json:"name"`
+		SandboxID    string  `json:"sandbox_id,omitempty"`
+		Status       string  `json:"status"`
+		CreateError  string  `json:"create_error,omitempty"`
+		Workdir      string  `json:"workdir,omitempty"`
+		BaseCommit   string  `json:"base_commit,omitempty"`
+		ExitCode     *int    `json:"exit_code,omitempty"`
+		CommandError string  `json:"command_error,omitempty"`
+		DurationMS   int64   `json:"duration_ms,omitempty"`
+		Patch        string  `json:"patch,omitempty"`
+		PatchStat    string  `json:"patch_stat,omitempty"`
+		CollectNote  string  `json:"collect_note,omitempty"`
+		CollectError string  `json:"collect_error,omitempty"`
+		AfterError   string  `json:"after_error,omitempty"`
+		RunningSecs  float64 `json:"running_secs"`
+		EstUSD       float64 `json:"est_usd"`
 	}{
 		c.Index, c.Name, c.SandboxID, c.Status, c.CreateError, c.Workdir, c.BaseCommit, c.ExitCode,
 		c.CommandError, c.DurationMS, c.Patch, c.PatchStat, c.CollectNote, c.CollectError, c.AfterError,
+		c.RunningTime(now).Seconds(), c.EstimatedUSD(now),
 	})
 }
 
 // forkResult is the summary rendered as a table or JSON.
 type forkResult struct {
-	Source          string       `json:"source"`
-	SnapshotImageID string       `json:"snapshot_image_id"`
-	Command         []string     `json:"command,omitempty"`
-	After           string       `json:"after"`
-	CollectDir      string       `json:"collect_dir,omitempty"`
-	EstHourlyUSD    float64      `json:"est_hourly_usd"`
-	Interrupted     bool         `json:"interrupted"`
-	OK              bool         `json:"ok"`
-	Clones          []*forkClone `json:"clones"`
+	RunID             string              `json:"run_id"`
+	Source            string              `json:"source"`
+	SnapshotImageID   string              `json:"snapshot_image_id"`
+	Command           []string            `json:"command,omitempty"`
+	After             string              `json:"after"`
+	CollectDir        string              `json:"collect_dir,omitempty"`
+	Tags              map[string]string   `json:"tags"`
+	EstHourlyUSD      float64             `json:"est_hourly_usd"`
+	Estimate          fanout.CostEstimate `json:"cost_estimate"`
+	BilledCostCommand string              `json:"billed_cost_command"`
+	BilledCostNote    string              `json:"billed_cost_note"`
+	Interrupted       bool                `json:"interrupted"`
+	OK                bool                `json:"ok"`
+	Clones            []*forkClone        `json:"clones"`
 }
 
 // runFork snapshots opts.Source once, creates opts.Count clones from that
@@ -305,11 +337,19 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 		return err
 	}
 
+	runID, err := deps.NewRunID()
+	if err != nil {
+		return fmt.Errorf("generate run id: %w", err)
+	}
+	tags := forkTags(src.Tags, opts.Tags, runID)
+
 	clones := make([]*forkClone, 0, len(slots))
 	members := make([]*fanout.Member, 0, len(slots))
 	var hourly float64
 	for _, slot := range slots {
-		resolved, _, err := core.ResolveCreateOpts(forkCreateOpts(src, deps.BaseOpts, slot.name))
+		create := forkCreateOpts(src, deps.BaseOpts, slot.name)
+		create.Tags = tags
+		resolved, _, err := core.ResolveCreateOpts(create)
 		if err != nil {
 			return fmt.Errorf("clone %q: %w", slot.name, err)
 		}
@@ -329,8 +369,8 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 	if len(opts.Command) > 0 {
 		mode = "command: " + strings.Join(opts.Command, " ")
 	}
-	console.Progressf("Plan: fork %q into %d clone(s) [%s] profile=%s parallel=%d after=%s (%s); est. ~$%.2f/hr combined while running",
-		src.Name, len(clones), strings.Join(names, ", "), clones[0].Opts.Profile, opts.Parallel, opts.After, mode, hourly)
+	console.Progressf("Plan: fork %q into %d clone(s) [%s] profile=%s parallel=%d after=%s run=%s (%s); est. ~$%.2f/hr combined while running",
+		src.Name, len(clones), strings.Join(names, ", "), clones[0].Opts.Profile, opts.Parallel, opts.After, runID, mode, hourly)
 
 	imageID, err := forkSourceImage(ctx, st, lc, src, len(clones), console)
 	if err != nil {
@@ -341,13 +381,16 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 	}
 
 	res := &forkResult{
-		Source:          src.Name,
-		SnapshotImageID: imageID,
-		Command:         opts.Command,
-		After:           opts.After,
-		CollectDir:      opts.CollectDir,
-		EstHourlyUSD:    hourly,
-		Clones:          clones,
+		RunID:             runID,
+		Tags:              tags,
+		BilledCostCommand: fanout.BilledCostCommand(fanout.TagRun, runID),
+		Source:            src.Name,
+		SnapshotImageID:   imageID,
+		Command:           opts.Command,
+		After:             opts.After,
+		CollectDir:        opts.CollectDir,
+		EstHourlyUSD:      hourly,
+		Clones:            clones,
 	}
 
 	fleet := &fanout.Fleet{
@@ -388,12 +431,12 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 
 	problems := forkProblems(res)
 	res.OK = len(problems) == 0
+	res.Estimate = fanout.EstimateCost(members, time.Now())
+	res.BilledCostNote = fanout.BilledCostNote(members)
 	fleet.ReportLeftovers(res.Interrupted, opts.After)
 
 	if opts.JSON {
-		enc := json.NewEncoder(deps.Out)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(res); err != nil {
+		if err := printJSON(deps.Out, res); err != nil {
 			return err
 		}
 	} else {
@@ -404,6 +447,19 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 		return fmt.Errorf("fork finished with %d problem(s): %s", len(problems), strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// forkTags are the tags of every clone: the source box's own, overridden by
+// given, and this fork's run id instead of the one that created the source.
+func forkTags(source, given map[string]string, runID string) map[string]string {
+	tags := make(map[string]string, len(source)+len(given)+1)
+	for _, m := range []map[string]string{source, given} {
+		for k, v := range m {
+			tags[strings.TrimSpace(k)] = v
+		}
+	}
+	tags[fanout.TagRun] = runID
+	return tags
 }
 
 type forkSlot struct {
@@ -518,6 +574,7 @@ func renderForkSummary(w io.Writer, res *forkResult) {
 			c.Name, dashIfEmpty(c.SandboxID), c.Status, forkExitColumn(c, len(res.Command) > 0), forkDurationColumn(c), forkPatchColumn(c))
 	}
 	_ = tw.Flush()
+	defer renderCost(w, res.Estimate, res.BilledCostCommand, res.BilledCostNote)
 
 	if res.CollectDir == "" {
 		return

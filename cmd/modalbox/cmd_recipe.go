@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,18 +10,20 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Sethu-madhav/modalbox/internal/batch"
+	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
 )
 
 func newRecipeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "recipe",
-		Short: "List, print, and check workload recipes for `modalbox up --recipe`",
+		Short: "List, print, check, and prepare workload recipes for `modalbox up` and `modalbox run`",
 		Long: "Recipes are TOML files describing a workload: box shape (profile, GPU preference list, idle, ports, Volumes, Secrets, env), " +
 			"image layers built on top of the modalbox layer, setup commands run once as dev, an optional service started by the box's init, " +
-			"and a default batch command. Built-in recipes are embedded in the binary; `modalbox recipe show NAME > my.toml` is a starting point for your own.",
+			"and a default batch command for `modalbox run --recipe`. Built-in recipes are embedded in the binary; `modalbox recipe show NAME > my.toml` is a starting point for your own.",
 	}
-	cmd.AddCommand(newRecipeLsCmd(), newRecipeShowCmd(), newRecipeCheckCmd())
+	cmd.AddCommand(newRecipeLsCmd(), newRecipeShowCmd(), newRecipeCheckCmd(), newRecipePrepareCmd())
 	return cmd
 }
 
@@ -83,6 +86,75 @@ func newRecipeCheckCmd() *cobra.Command {
 	}
 }
 
+func newRecipePrepareCmd() *cobra.Command {
+	var opts batch.Options
+	cmd := &cobra.Command{
+		Use:   "prepare <name|path>",
+		Short: "Run a recipe's setup once and save the result as a snapshot for `modalbox run --recipe`",
+		Long: "Creates one sandbox, runs the recipe's setup in it, saves a snapshot, and removes the sandbox. `modalbox run --recipe` does " +
+			"this by itself when there is no usable snapshot; use this command to do it ahead of time or to replace a snapshot (--rebuild). " +
+			"The command says what it will cost at most before it creates anything, and does nothing if a usable snapshot exists.\n\n" +
+			"The snapshot is recorded in this machine's local state, so another machine prepares its own. It is used for 29 days, because " +
+			"Modal deletes filesystem snapshots after 30. `modalbox run` finds it when the recipe and the options below are the same: a " +
+			"different --profile, --image, --from, --volume, or a different value for one of the recipe's [env] keys means a separate " +
+			"snapshot; --gpu, --secret, --tag and other --env-file keys do not.\n\n" +
+			"If setup fails, nothing is saved and the sandbox is removed. To look into a failure, `modalbox up NAME --recipe X` keeps the box, paused.",
+		Args: cobra.ExactArgs(1),
+	}
+	var tagSpecs []string
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		opts.Recipe = args[0]
+		tags, err := core.ParseTagAssignments(tagSpecs)
+		if err != nil {
+			return err
+		}
+		opts.Tags = tags
+		if err := opts.CheckPrepare(); err != nil {
+			return err
+		}
+		deps, closeDeps, err := openBatchDeps(cmd, "recipe prepare")
+		if err != nil {
+			return err
+		}
+		defer closeDeps()
+		return runRecipePrepare(cmd.Context(), deps, opts)
+	}
+	f := cmd.Flags()
+	f.BoolVar(&opts.Rebuild, "rebuild", false, "Prepare again even if a usable snapshot exists, and replace it")
+	f.StringVarP(&opts.Profile, "profile", "p", "", "Machine profile instead of the recipe's: dev, lite, or gpu")
+	f.StringVar(&opts.GPU, "gpu", "", gpuFlagHelp+"; replaces the recipe's list")
+	f.StringVar(&opts.Image, "image", "", "Container image ref or Modal image ID (im-...) to run setup on, instead of the recipe's image")
+	f.StringVar(&opts.From, "from", "", "Saved snapshot, paused box, or Modal image ID (im-...) to run setup on, instead of the recipe's image")
+	f.StringArrayVar(&opts.Volumes, "volume", nil, "Mount a Modal Volume as <name>:</abs/path> (repeatable); replaces the recipe's volume at the same path")
+	f.StringArrayVar(&opts.Secrets, "secret", nil, "Modal named secret to attach during setup (repeatable)")
+	f.StringVar(&opts.EnvFile, "env-file", "", "Path to a .env file whose variables setup sees; they are removed again before the snapshot")
+	f.StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp)
+	f.BoolVar(&opts.JSON, "json", false, "Print the result as JSON on stdout (setup output and progress go to stderr)")
+	return cmd
+}
+
+func runRecipePrepare(ctx context.Context, deps runDeps, opts runOptions) error {
+	p, err := batch.Prepare(ctx, deps, opts)
+	if p == nil {
+		return err
+	}
+	if opts.JSON {
+		if jerr := printJSON(deps.Out, p); jerr != nil {
+			return jerr
+		}
+		return err
+	}
+	if p.SaveError != "" {
+		return err
+	}
+	fmt.Fprintf(deps.Out, "Recipe %s is prepared: snapshot %s (%s), used until %s.\n", p.Name, p.SnapshotID, p.ImageID, p.UsableUntil.Local().Format("2006-01-02"))
+	fmt.Fprintf(deps.Out, "Use it: modalbox run --recipe %s\n", opts.Recipe)
+	if p.Estimate != nil {
+		renderCost(deps.Out, *p.Estimate, p.BilledCostCommand, p.BilledCostNote)
+	}
+	return err
+}
+
 type recipeListEntry struct {
 	Name        string   `json:"name"`
 	Status      string   `json:"status"`
@@ -121,6 +193,6 @@ func renderRecipeList(w io.Writer, rs []*recipe.Recipe, asJSON bool) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	fmt.Fprintln(w, "\nUse: modalbox up <box> --recipe <name>    Print one: modalbox recipe show <name>")
+	fmt.Fprintln(w, "\nUse: modalbox up <box> --recipe <name>, or modalbox run --recipe <name>    Print one: modalbox recipe show <name>")
 	return nil
 }
