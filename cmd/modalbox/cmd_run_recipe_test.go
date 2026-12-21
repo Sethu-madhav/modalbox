@@ -198,7 +198,7 @@ func TestRunRecipePreparesOnceThenReuses(t *testing.T) {
 	}
 	plan := h.errOut.String()
 	costAt, createAt := strings.Index(plan, "This costs extra"), strings.Index(plan, "creating to prepare")
-	if costAt < 0 || createAt < costAt || !strings.Contains(plan, "at most 30m: at most ~$") {
+	if costAt < 0 || createAt < costAt || !strings.Contains(plan, "at most 30m: up to ~$") {
 		t.Errorf("cost must be announced before the prepare sandbox is created:\n%s", plan)
 	}
 	if !strings.Contains(h.out.String(), "modalbox cost --filter modalbox_run=first") || !strings.Contains(h.out.String(), "not what Modal billed") {
@@ -288,7 +288,7 @@ func TestRunRecipeExpiredSnapshotIsReplaced(t *testing.T) {
 	if err := h.st.DeleteSnapshot(ctx, snap.ID); err != nil {
 		t.Fatal(err)
 	}
-	snap.CreatedAt = time.Now().Add(-29*24*time.Hour - time.Minute)
+	snap.CreatedAt = time.Now().Add(-31 * 24 * time.Hour)
 	if err := h.st.CreateSnapshot(ctx, snap); err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +304,56 @@ func TestRunRecipeExpiredSnapshotIsReplaced(t *testing.T) {
 	if err := h.run(t, nil); err != nil {
 		t.Fatal(err)
 	}
-	if s := h.snapshots(t); len(s) != 1 || s[0].ImageID != "im-prepxx" || !strings.Contains(h.errOut.String(), "too old") {
+	if s := h.snapshots(t); len(s) != 1 || s[0].ImageID != "im-prepxx" || !strings.Contains(h.errOut.String(), "has expired on Modal") {
 		t.Errorf("snapshots = %+v\n%s", s, h.errOut)
+	}
+}
+
+// Snapshots that core records as never expiring are used however old they are,
+// and one replaced by --rebuild stays listed so its image can be deleted.
+func TestRunRecipeKeptSnapshotAndRebuild(t *testing.T) {
+	h := newRecipeRunHarness(t)
+	ctx := context.Background()
+	images := h.st.(types.SnapshotImageStore)
+	for _, id := range []string{"im-prepx", "im-prepxx"} {
+		if err := images.RecordSnapshotImage(ctx, &types.ImageInfo{ImageID: id, Kind: types.ImageKindSaved, NoExpiry: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.run(t, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := h.snapshots(t)[0]
+	if err := h.st.DeleteSnapshot(ctx, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	snap.CreatedAt = time.Now().Add(-400 * 24 * time.Hour)
+	if err := h.st.CreateSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.run(t, nil); err != nil || h.rl.setups != 1 {
+		t.Fatalf("err=%v setups=%d", err, h.rl.setups)
+	}
+
+	h.out.Reset()
+	if err := runRecipePrepare(ctx, h.deps(), runOptions{Recipe: h.path, Rebuild: true}); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]string{}
+	for _, s := range h.snapshots(t) {
+		byID[s.ID] = s.ImageID
+	}
+	replaced := ""
+	for id := range byID {
+		if strings.HasPrefix(id, snap.ID+"-replaced-") {
+			replaced = id
+		}
+	}
+	if len(byID) != 2 || byID[snap.ID] != "im-prepxx" || byID[replaced] != "im-prepx" || !strings.Contains(h.errOut.String(), "modalbox snapshot rm "+replaced) {
+		t.Errorf("snapshots = %v\n%s", byID, h.errOut)
+	}
+	if strings.Contains(h.out.String(), "prepared again after") {
+		t.Errorf("snapshot without expiry reported as expiring:\n%s", h.out)
 	}
 }
 
@@ -435,7 +483,7 @@ func TestRunRecipeJSONAndPrepareCommand(t *testing.T) {
 		t.Fatalf("not JSON: %v\n%s", err, h.out)
 	}
 	if p.Cached || p.ImageID != "im-prepx" || p.Estimate == nil || p.BilledCostCommand != "modalbox cost --filter modalbox_run=prep1" ||
-		p.UsableUntil.Sub(p.CreatedAt) != 29*24*time.Hour {
+		p.UsableUntil == nil || p.UsableUntil.Sub(p.CreatedAt).Round(time.Minute) != 29*24*time.Hour {
 		t.Errorf("prepared = %+v", p)
 	}
 	h.requireNothingLeft(t)

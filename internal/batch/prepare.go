@@ -18,13 +18,9 @@ import (
 )
 
 const (
-	// snapshotMaxAge is how long a saved recipe snapshot is used. Modal
-	// deletes a filesystem snapshot 30 days after it was taken unless the
-	// snapshot call asks for something else (SandboxSnapshotFilesystemParams
-	// in SDK v0.12.0), so a day less than that never starts a run from an
-	// image that is about to disappear. Raise it together with the lifetime
-	// that core requests.
-	snapshotMaxAge = 29 * 24 * time.Hour
+	// expiryMargin is how long before a snapshot image expires it is no longer
+	// used, so a run never starts from one that is about to disappear.
+	expiryMargin = 24 * time.Hour
 
 	// prepareSlack is added to the setup timeout to give the hard lifetime of
 	// the sandbox that prepares a recipe: time to write files and snapshot.
@@ -59,8 +55,9 @@ type Prepared struct {
 	// Cached is true when the snapshot already existed.
 	Cached    bool      `json:"cached"`
 	CreatedAt time.Time `json:"created_at"`
-	// UsableUntil is when modalbox will prepare the recipe again.
-	UsableUntil time.Time `json:"usable_until"`
+	// UsableUntil is when modalbox will prepare the recipe again because the
+	// image is about to expire; nil when it does not expire.
+	UsableUntil *time.Time `json:"usable_until,omitempty"`
 	// DurationMS and Estimate describe the sandbox that prepared the recipe;
 	// zero and nil when Cached.
 	DurationMS int64                `json:"duration_ms,omitempty"`
@@ -223,12 +220,12 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	}
 	why := "there is no saved snapshot of it on this machine"
 	if err == nil && saved != nil && strings.TrimSpace(saved.ImageID) != "" {
-		usableUntil := saved.CreatedAt.Add(snapshotMaxAge)
+		usableUntil := usableUntil(saved)
 		switch {
 		case opts.Rebuild:
 			why = "--rebuild was given"
-		case time.Now().After(usableUntil):
-			why = fmt.Sprintf("its saved snapshot from %s is too old (Modal deletes filesystem snapshots after 30 days)", saved.CreatedAt.Format("2006-01-02"))
+		case usableUntil != nil && time.Now().After(*usableUntil):
+			why = fmt.Sprintf("its saved snapshot from %s has expired on Modal or is about to", saved.CreatedAt.Format("2006-01-02"))
 		default:
 			p.ImageID, p.Cached, p.CreatedAt, p.UsableUntil = saved.ImageID, true, saved.CreatedAt, usableUntil
 			console.Progressf("Using the saved snapshot %s of recipe %q (%s, prepared %s); setup is not run again.", p.SnapshotID, r.Name, p.ImageID, saved.CreatedAt.Format("2006-01-02 15:04 MST"))
@@ -261,8 +258,8 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	if resolved.ImageBuild.IsSet() {
 		console.Progressf("  - Modal builds the recipe's image if it is not cached. That can take a long time and is not in the estimate below.")
 	}
-	console.Progressf("  - One sandbox (%s, box %s) then runs setup for at most %s: at most ~$%.2f at the list price of $%.2f/hr.", machine, c.Name, shortDuration(r.SetupTimeout), rate*r.SetupTimeout.Hours(), rate)
-	console.Progressf("  - It is snapshotted and removed. Later runs on this machine start from the snapshot for %d days.", int(snapshotMaxAge.Hours()/24))
+	console.Progressf("  - One sandbox (%s, box %s) then runs setup for at most %s: up to ~$%.2f at the list price of $%.2f/hr, plus CPU/memory used above the profile floor.", machine, c.Name, shortDuration(r.SetupTimeout), rate*r.SetupTimeout.Hours(), rate)
+	console.Progressf("  - It is snapshotted and removed. Later runs on this machine start from the snapshot.")
 
 	start := time.Now()
 	m := fanout.NewMember(0, c.Name, resolved)
@@ -291,11 +288,17 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	if workErr == nil {
 		// Save before teardown and despite Ctrl-C: the setup is paid for.
 		p.CreatedAt = time.Now().UTC()
-		p.UsableUntil = p.CreatedAt.Add(snapshotMaxAge)
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 		if err := saveSnapshot(sctx, st, p, c.Name, saved); err != nil {
 			p.SaveError = fmt.Sprintf("recipe %s was prepared, but its snapshot %s could not be saved in local state, so the next run prepares it again: %v", r.Name, p.ImageID, err)
 			console.Progressf("Warning: %s", p.SaveError)
+		} else if rec, err := st.GetSnapshot(sctx, p.SnapshotID); err == nil {
+			p.UsableUntil = usableUntil(rec)
+		}
+		if saved != nil && p.SaveError == "" {
+			if kept := keepReplaced(sctx, st, saved); kept != "" {
+				console.Progressf("The replaced snapshot %s is still on Modal, now listed as %s. Delete it with `modalbox snapshot rm %s`.", saved.ImageID, kept, kept)
+			}
 		}
 		cancel()
 	}
@@ -385,6 +388,38 @@ func setUpAndSnapshot(ctx context.Context, deps Deps, console *fanout.Console, o
 		return "", err
 	}
 	return imageID, nil
+}
+
+// usableUntil is when a saved snapshot stops being used, nil for never. An
+// image whose expiry is not on record is assumed to have Modal's default.
+func usableUntil(s *types.Snapshot) *time.Time {
+	expires := s.CreatedAt.Add(types.ModalDefaultImageTTL)
+	if info := s.ImageInfo; info != nil {
+		if info.NoExpiry {
+			return nil
+		}
+		if !info.ExpiresAt.IsZero() {
+			expires = info.ExpiresAt
+		}
+	}
+	until := expires.Add(-expiryMargin)
+	return &until
+}
+
+// keepReplaced records the snapshot that was just replaced under another ID,
+// so its image, which may never expire, can still be found and deleted. It
+// returns the ID, or "" if the image has expired or could not be recorded.
+func keepReplaced(ctx context.Context, st types.Store, old *types.Snapshot) string {
+	if until := usableUntil(old); until != nil && time.Now().After(until.Add(expiryMargin)) {
+		return ""
+	}
+	replaced := *old
+	replaced.ID = fmt.Sprintf("%s-replaced-%d", old.ID, old.CreatedAt.Unix())
+	replaced.Note = "replaced by a newer " + old.ID
+	if err := st.CreateSnapshot(ctx, &replaced); err != nil {
+		return ""
+	}
+	return replaced.ID
 }
 
 // saveSnapshot records p, replacing old (the outdated record with the same

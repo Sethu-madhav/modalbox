@@ -34,7 +34,7 @@ func NewRunID() (string, error) {
 }
 
 // CostNote labels every CostEstimate.
-const CostNote = "List-price estimate from how long each sandbox existed as seen from this machine; not what Modal billed."
+const CostNote = "List-price estimate from how long each sandbox existed as seen from this machine; not what Modal billed. Leaves out CPU and memory used above the profile floor."
 
 // CostEstimate is a list-price estimate for a set of sandboxes.
 type CostEstimate struct {
@@ -90,7 +90,7 @@ func (e CostEstimate) String() string {
 	if e.UpperBound {
 		prefix = "up to ~"
 	}
-	s := fmt.Sprintf("%s%s at list price for %s of sandbox time (an estimate, not what Modal billed)",
+	s := fmt.Sprintf("%s%s at list price for %s of sandbox time (an estimate, not what Modal billed; leaves out CPU/memory above the profile floor)",
 		prefix, FormatUSD(e.USD), FormatDuration(time.Duration(e.SandboxSeconds*float64(time.Second))))
 	if e.StillRunning > 0 {
 		s += fmt.Sprintf("; %s still running and adding to it", Plural(e.StillRunning, "sandbox is", "sandboxes are"))

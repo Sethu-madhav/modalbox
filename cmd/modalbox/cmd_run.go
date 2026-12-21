@@ -47,8 +47,8 @@ func newRunCmd() *cobra.Command {
 			"With --recipe NAME|PATH the machine, image, Volumes, Secrets and env come from the recipe, and so does the command when " +
 			"none is given after `--`: the recipe's [batch] section. The recipe's setup runs once: the first run creates one extra sandbox, " +
 			"runs setup in it, saves a snapshot and removes it, and says what that costs before it starts. Later runs start from the " +
-			"snapshot. Snapshots are recorded in this machine's local state, so another machine prepares its own; one is used for 29 days, " +
-			"because Modal deletes filesystem snapshots after 30. Editing what shapes the snapshot (image, setup, service, env, Volumes, Secrets) " +
+			"snapshot. Snapshots are recorded in this machine's local state, so another machine prepares its own, and they stay on Modal " +
+			"until removed (`modalbox snapshot ls`, `modalbox snapshot rm`). Editing what shapes the snapshot (image, setup, service, env, Volumes, Secrets) " +
 			"prepares a new one; editing [batch], the GPU list, ports or idle does not. `modalbox recipe prepare` does only this step. " +
 			"modalbox does not start the recipe's service in the sandboxes of a run.\n\n" +
 			"Results belong in MODALBOX_OUTPUT (--output, or the recipe's batch.output_dir). modalbox empties that directory before work " +

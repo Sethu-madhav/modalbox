@@ -94,8 +94,8 @@ func newRecipePrepareCmd() *cobra.Command {
 		Long: "Creates one sandbox, runs the recipe's setup in it, saves a snapshot, and removes the sandbox. `modalbox run --recipe` does " +
 			"this by itself when there is no usable snapshot; use this command to do it ahead of time or to replace a snapshot (--rebuild). " +
 			"The command says what it will cost at most before it creates anything, and does nothing if a usable snapshot exists.\n\n" +
-			"The snapshot is recorded in this machine's local state, so another machine prepares its own. It is used for 29 days, because " +
-			"Modal deletes filesystem snapshots after 30. `modalbox run` finds it when the recipe and the options below are the same: a " +
+			"The snapshot is recorded in this machine's local state, so another machine prepares its own. It stays on Modal until you " +
+			"delete it with `modalbox snapshot rm`; a replaced one is kept under another ID until then. `modalbox run` finds it when the recipe and the options below are the same: a " +
 			"different --profile, --image, --from, --volume, or a different value for one of the recipe's [env] keys means a separate " +
 			"snapshot; --gpu, --secret, --tag and other --env-file keys do not.\n\n" +
 			"If setup fails, nothing is saved and the sandbox is removed. To look into a failure, `modalbox up NAME --recipe X` keeps the box, paused.",
@@ -147,7 +147,10 @@ func runRecipePrepare(ctx context.Context, deps runDeps, opts runOptions) error 
 	if p.SaveError != "" {
 		return err
 	}
-	fmt.Fprintf(deps.Out, "Recipe %s is prepared: snapshot %s (%s), used until %s.\n", p.Name, p.SnapshotID, p.ImageID, p.UsableUntil.Local().Format("2006-01-02"))
+	fmt.Fprintf(deps.Out, "Recipe %s is prepared: snapshot %s (%s).\n", p.Name, p.SnapshotID, p.ImageID)
+	if p.UsableUntil != nil {
+		fmt.Fprintf(deps.Out, "It will be prepared again after %s, because Modal then deletes the image.\n", p.UsableUntil.Local().Format("2006-01-02"))
+	}
 	fmt.Fprintf(deps.Out, "Use it: modalbox run --recipe %s\n", opts.Recipe)
 	if p.Estimate != nil {
 		renderCost(deps.Out, *p.Estimate, p.BilledCostCommand, p.BilledCostNote)
