@@ -22,8 +22,6 @@ import (
 // match so provisioning can be driven without Modal.
 type recipeFakeLifecycle struct {
 	mu         sync.Mutex
-	createErrs map[string]error // by GPU
-	creates    []types.CreateOpts
 	execs      [][]string
 	execResult func(argv []string) (int, string, error)
 	pauseErr   error
@@ -34,10 +32,6 @@ type recipeFakeLifecycle struct {
 func (f *recipeFakeLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types.Box, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.creates = append(f.creates, opts)
-	if err := f.createErrs[opts.GPU]; err != nil {
-		return nil, err
-	}
 	return &types.Box{Name: opts.Name, SandboxID: "sb-" + opts.GPU, Profile: opts.Profile, GPU: opts.GPU, Status: types.StatusRunning, IdleSecs: 300, Services: opts.Services}, nil
 }
 
@@ -168,12 +162,9 @@ func changedSet(names ...string) func(string) bool {
 func TestApplyRecipeUsesRecipeWhenNoFlagsGiven(t *testing.T) {
 	r := mustRecipe(t, testRecipe)
 	opts := types.CreateOpts{Name: "b", Profile: types.ProfileDev}
-	gpus := applyRecipe(&opts, r, changedSet())
-	if opts.Profile != types.ProfileGPU || opts.IdleSecs != 480 || opts.GPU != "L4" {
+	r.Apply(&opts, changedSet())
+	if opts.Profile != types.ProfileGPU || opts.IdleSecs != 480 || opts.GPU != "L4,A100" {
 		t.Errorf("profile/idle/gpu = %s/%d/%s", opts.Profile, opts.IdleSecs, opts.GPU)
-	}
-	if strings.Join(gpus, ",") != "L4,A100" {
-		t.Errorf("gpu choices = %v", gpus)
 	}
 	if fmt.Sprint(opts.ExtraPorts) != "[8188]" || fmt.Sprint(opts.Secrets) != "[hf]" || len(opts.Volumes) != 2 {
 		t.Errorf("ports %v secrets %v volumes %v", opts.ExtraPorts, opts.Secrets, opts.Volumes)
@@ -200,9 +191,9 @@ func TestApplyRecipeFlagsOverride(t *testing.T) {
 		Services:   []string{"t3"},
 		Image:      "ghcr.io/org/img:1",
 	}
-	gpus := applyRecipe(&opts, r, changedSet("profile", "gpu", "idle", "image"))
-	if strings.Join(gpus, ",") != "H100" || opts.GPU != "H100" {
-		t.Errorf("--gpu must replace the preference list: %v", gpus)
+	r.Apply(&opts, changedSet("profile", "gpu", "idle", "image"))
+	if opts.GPU != "H100" {
+		t.Errorf("--gpu must replace the preference list: %v", opts.GPU)
 	}
 	if opts.IdleSecs != 300 {
 		t.Errorf("--idle overridden: %d", opts.IdleSecs)
@@ -228,14 +219,14 @@ func TestApplyRecipeFlagsOverride(t *testing.T) {
 
 	// A non-gpu --profile drops the recipe's GPUs; --from also replaces the image.
 	opts = types.CreateOpts{Name: "b", Profile: types.ProfileDev}
-	gpus = applyRecipe(&opts, r, changedSet("profile", "from"))
-	if opts.Profile != types.ProfileDev || opts.GPU != "" || len(gpus) != 1 || gpus[0] != "" || opts.ImageBuild.IsSet() {
-		t.Errorf("--profile dev --from: profile %s gpu %q choices %v image %+v", opts.Profile, opts.GPU, gpus, opts.ImageBuild)
+	r.Apply(&opts, changedSet("profile", "from"))
+	if opts.Profile != types.ProfileDev || opts.GPU != "" || opts.ImageBuild.IsSet() {
+		t.Errorf("--profile dev --from: profile %s gpu %q image %+v", opts.Profile, opts.GPU, opts.ImageBuild)
 	}
 	// --profile gpu without --gpu keeps the recipe's list.
 	opts = types.CreateOpts{Name: "b", Profile: types.ProfileGPU}
-	if gpus = applyRecipe(&opts, r, changedSet("profile")); strings.Join(gpus, ",") != "L4,A100" {
-		t.Errorf("--profile gpu: choices %v", gpus)
+	if r.Apply(&opts, changedSet("profile")); opts.GPU != "L4,A100" {
+		t.Errorf("--profile gpu: GPUs %q", opts.GPU)
 	}
 }
 
@@ -277,40 +268,6 @@ func TestUpRecipeArgumentErrorsBeforeAnyModalCall(t *testing.T) {
 				t.Fatalf("validation must happen before Modal is contacted: %v", err)
 			}
 		})
-	}
-}
-
-func TestCreateWithGPUChoicesFallsBack(t *testing.T) {
-	f := &recipeFakeLifecycle{createErrs: map[string]error{"L4": errors.New("no capacity for L4")}}
-	var errOut bytes.Buffer
-	box, err := createWithGPUChoices(context.Background(), f, types.CreateOpts{Name: "b"}, []string{"L4", "A100"}, &errOut)
-	if err != nil || box.GPU != "A100" {
-		t.Fatalf("box %+v err %v", box, err)
-	}
-	if !strings.Contains(errOut.String(), "Create with GPU L4 failed") {
-		t.Errorf("fallback not reported: %s", errOut.String())
-	}
-
-	// Errors another GPU cannot fix stop at the first choice.
-	for _, stop := range []error{
-		fmt.Errorf("%w: bad", types.ErrInvalidConfig),
-		errors.New("create modal sandbox: Image build for im-123 failed with the exception: boom"),
-		errors.New("resolve modal secret \"hf\": not found"),
-		context.Canceled,
-	} {
-		f := &recipeFakeLifecycle{createErrs: map[string]error{"L4": stop}}
-		if _, err := createWithGPUChoices(context.Background(), f, types.CreateOpts{Name: "b"}, []string{"L4", "A100"}, io.Discard); !errors.Is(err, stop) {
-			t.Errorf("err = %v, want %v", err, stop)
-		}
-		if len(f.creates) != 1 {
-			t.Errorf("%v: %d creates, want 1", stop, len(f.creates))
-		}
-	}
-
-	// All choices failing returns the last error.
-	f = &recipeFakeLifecycle{createErrs: map[string]error{"L4": errors.New("a"), "A100": errors.New("b")}}
-	if _, err := createWithGPUChoices(context.Background(), f, types.CreateOpts{Name: "b"}, []string{"L4", "A100"}, io.Discard); err == nil || err.Error() != "b" {
-		t.Errorf("err = %v", err)
 	}
 }
 

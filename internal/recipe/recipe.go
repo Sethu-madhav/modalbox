@@ -75,8 +75,8 @@ type Recipe struct {
 type Box struct {
 	Profile string `toml:"profile"`
 	Runtime string `toml:"runtime"`
-	// GPU is an ordered preference list: `up` tries each in turn when Modal
-	// refuses to create the box with the previous one.
+	// GPU is an ordered preference list, sent to Modal as one ranked list
+	// (see GPUSpec).
 	GPU     []string `toml:"gpu"`
 	Idle    string   `toml:"idle"`
 	Ports   []int    `toml:"ports"`
@@ -392,6 +392,12 @@ func (r *Recipe) validateBox() error {
 				return fmt.Errorf("box (gpu %q, choice %d): %w", g, i+1, err)
 			}
 			return fmt.Errorf("box: %w", err)
+		}
+	}
+	// And the list as a whole, which is what is sent to Modal.
+	if len(b.GPU) > 1 {
+		if _, _, err := core.ResolveCreateOpts(r.CheckOpts(r.GPUSpec())); err != nil {
+			return fmt.Errorf("box.gpu: %w", err)
 		}
 	}
 	return nil

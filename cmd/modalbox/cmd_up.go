@@ -19,6 +19,14 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
+// Help shared by the commands that take --gpu and --tag.
+const (
+	gpuFlagHelp = "GPU type (T4, L4, A10G, L40S, A100, H100, H200, B200), with an optional count (A100:2) or memory size (A100-80GB), " +
+		"or a comma-separated list in order of preference (L4,A10G,A100) that Modal picks from by availability"
+	tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for `modalbox cost --filter KEY=VALUE`. " +
+		"Persistent (sx-) sandboxes cannot carry tags"
+)
+
 func newUpCmd() *cobra.Command {
 	var (
 		profileName string
@@ -35,6 +43,7 @@ func newUpCmd() *cobra.Command {
 		envFile     string
 		recipeRef   string
 		skipSetup   bool
+		tagSpecs    []string
 	)
 
 	cmd := &cobra.Command{
@@ -43,7 +52,7 @@ func newUpCmd() *cobra.Command {
 		Long: "Creates a new Modal sandbox using the selected profile (dev, lite, or gpu), configures SSH access and optional services, and persists it in the local state database.\n\n" +
 			"--recipe NAME|PATH brings a workload up in one command: a built-in recipe name (see `modalbox recipe ls`) or a recipe file path (use ./name for a file in the current directory). " +
 			"The recipe's image layers are built on Modal on top of the modalbox layer, its setup commands run once as dev after the box starts, and its service (if any) is started by the box's init and again after every wake. " +
-			"If setup fails the box is paused ($0/hr) and kept so you can inspect it, and up exits non-zero.\n\n" + recipePrecedenceHelp,
+			"If setup fails the box is paused ($0/hr) and kept so you can inspect it, and up exits non-zero.\n\n" + recipe.PrecedenceHelp,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -89,6 +98,11 @@ func newUpCmd() *cobra.Command {
 				return err
 			}
 
+			tags, err := core.ParseTagAssignments(tagSpecs)
+			if err != nil {
+				return err
+			}
+
 			cfg, err := types.LoadConfig()
 			if err != nil {
 				return err
@@ -103,6 +117,10 @@ func newUpCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+			}
+
+			if strings.TrimSpace(gpu) != "" && !cmd.Flags().Changed("profile") {
+				profileName = string(types.ProfileGPU)
 			}
 
 			var services []string
@@ -120,6 +138,7 @@ func newUpCmd() *cobra.Command {
 				Services:         services,
 				Secrets:          secrets,
 				Volumes:          volumes,
+				Tags:             tags,
 				RepoURL:          strings.TrimSpace(repoURL),
 				EnvVars:          envVars,
 				Image:            firstNonEmpty(imageRef, cfg.DefaultImage),
@@ -128,17 +147,16 @@ func newUpCmd() *cobra.Command {
 				DockerLazyScript: image.DockerLazyScript,
 			}
 
-			gpuChoices := []string{opts.GPU}
 			if rec != nil {
-				gpuChoices = applyRecipe(&opts, rec, cmd.Flags().Changed)
-				if err := validateGPUChoices(opts, gpuChoices); err != nil {
-					return fmt.Errorf("recipe %s: %w", rec.Name, err)
-				}
+				rec.Apply(&opts, cmd.Flags().Changed)
 			}
 
 			// Validate profile/GPU/runtime/idle/volumes/ports/repo/env early before opening Modal resources.
 			resolvedOpts, _, err := core.ResolveCreateOpts(opts)
 			if err != nil {
+				if rec != nil {
+					return fmt.Errorf("recipe %s: %w", rec.Name, err)
+				}
 				return err
 			}
 			resolvedOpts.InitScript = image.InitScript
@@ -197,7 +215,7 @@ func newUpCmd() *cobra.Command {
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "Creating box %q (profile=%s, runtime=%s)...\n", resolvedOpts.Name, resolvedOpts.Profile, resolvedOpts.Runtime)
 
-			box, err := createWithGPUChoices(ctx, lifecycle, resolvedOpts, gpuChoices, cmd.ErrOrStderr())
+			box, err := lifecycle.Create(ctx, resolvedOpts)
 			if err != nil {
 				return err
 			}
@@ -231,7 +249,7 @@ func newUpCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&profileName, "profile", "p", string(types.ProfileDev), "Machine profile: dev (vm+docker), lite (gvisor), or gpu (gvisor+GPU)")
-	cmd.Flags().StringVar(&gpu, "gpu", "", "GPU specification for --profile gpu (e.g. T4, L4, A10G, A100, H100, H200, B200)")
+	cmd.Flags().StringVar(&gpu, "gpu", "", gpuFlagHelp+"; implies --profile gpu")
 	cmd.Flags().StringVar(&idleStr, "idle", "", "Idle auto-pause timeout (e.g. 30m, 10m; defaults to profile setting)")
 	cmd.Flags().BoolVar(&enableT3, "t3", false, "Enable T3 Code HTTP/WebSocket service on encrypted port 3773")
 	cmd.Flags().StringArrayVar(&secrets, "secret", nil, "Modal named secret to attach (repeatable)")
@@ -242,6 +260,7 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&fromRef, "from", "", "Clone filesystem from an existing box name, saved snapshot ID, or Modal image ID (im-...)")
 	cmd.Flags().StringVar(&repoURL, "repo", "", "Git repository URL to clone into /home/dev/workspace")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to .env file whose variables are injected into the box")
+	cmd.Flags().StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp)
 	cmd.Flags().StringVar(&recipeRef, "recipe", "", "Bring a workload up from a recipe: a built-in name (modalbox recipe ls) or a file path; flags override the recipe (see --help)")
 	cmd.Flags().BoolVar(&skipSetup, "skip-setup", false, "With --recipe: do not run the recipe's setup commands (its service is still installed)")
 
@@ -368,9 +387,12 @@ func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
 	fmt.Fprintf(out, "  Sandbox ID:  %s\n", box.SandboxID)
 	fmt.Fprintf(out, "  Profile:     %s (%s)\n", box.Profile, box.Runtime)
 	if box.GPU != "" {
-		fmt.Fprintf(out, "  GPU:         %s\n", box.GPU)
+		fmt.Fprintf(out, "  GPU:         %s\n", formatGPUDetail(box))
 	}
 	fmt.Fprintf(out, "  Idle auto:   %s ($0/hr when paused)\n", formatDurationShort(box.IdleSecs))
+	if len(box.Tags) > 0 {
+		fmt.Fprintf(out, "  Tags:        %s\n", core.FormatTags(box.Tags))
+	}
 	if len(box.Services) > 0 {
 		fmt.Fprintf(out, "  Services:    %s\n", strings.Join(box.Services, ", "))
 	}
