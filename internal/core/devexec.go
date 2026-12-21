@@ -21,9 +21,21 @@ if [ "$(id -u)" = "0" ] && id -u dev >/dev/null 2>&1; then
 fi
 exec /bin/bash -c "$inner" ` + devExecLabel + ` "$@"`
 
-// devExecInnerScript runs as dev: same PATH and env file as an SSH login
-// (see /etc/profile.d/modalbox.sh in the image), cd to $1, exec $2....
-const devExecInnerScript = `export PATH="/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH:-/usr/bin:/bin}"
+// devExecInnerScript runs as dev: the environment sshd's non-interactive
+// shells get from ~/.bashrc, in the same order, then cd to $1 and exec $2....
+//
+//   - The image ENV a recipe image recorded (ImageEnvProfilePath: CUDA's PATH
+//     and LD_LIBRARY_PATH, for example). It has to be sourced here because
+//     sudo resets PATH to its secure_path and drops LD_* even with -E. Other
+//     images do not have the file.
+//   - modalbox's PATH prefix and ~/.modalbox_env, as /etc/profile.d/modalbox.sh
+//     does. They come second so a box's own variables win over the image's.
+//
+// Only these files are sourced, not all of /etc/profile: callers stream tar
+// archives and patches over stdout, and a base image's profile scripts could
+// print into them.
+const devExecInnerScript = `if [ -f ` + ImageEnvProfilePath + ` ]; then . ` + ImageEnvProfilePath + `; fi
+export PATH="/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH:-/usr/bin:/bin}"
 if [ -f /home/dev/.modalbox_env ]; then . /home/dev/.modalbox_env; fi
 cd -- "$1" || { echo "modalbox: cannot change directory to $1" >&2; exit 127; }
 shift
@@ -32,7 +44,8 @@ exec "$@"`
 // DevArgv wraps argv so that, when exec'd in a box, it runs the way an SSH
 // login would: as user dev (re-exec'd with sudo, else su, when Modal execs as
 // root; as the current user when not root or when there is no dev user), with
-// the login PATH, with /home/dev/.modalbox_env sourced, and in workdir. If
+// the ENV of a recipe image, the login PATH, /home/dev/.modalbox_env sourced,
+// and in workdir. If
 // workdir cannot be entered the command is not run and the wrapper exits 127
 // with "modalbox: cannot change directory to <workdir>" on stderr. Otherwise
 // argv[0] is exec'd, so its exit status is the wrapper's.
