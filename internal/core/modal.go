@@ -1162,8 +1162,11 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		// when pause terminated the sandbox, and may still have it.
 		if id, snapErr := exited.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && id != "" && id != cur.SnapshotImageID {
 			req.Image.ImageID = id
-			if sb, retryErr := createV1SandboxWithFallback(ctx, backend, req); retryErr == nil {
-				newSB, err = sb, nil
+			sb, retryErr := createV1SandboxWithFallback(ctx, backend, req)
+			if !isImageGoneError(retryErr, id) {
+				newSB, err = sb, retryErr
+			}
+			if retryErr == nil {
 				c.setSnapshot(ctx, cur, exitImageInfo(id, cur))
 			}
 		}

@@ -371,7 +371,7 @@ func snapshotImageUsers(ctx context.Context, snap *types.Snapshot, st types.Stor
 	for _, b := range boxes {
 		switch snap.ImageID {
 		case b.SnapshotImageID:
-			users = append(users, fmt.Sprintf("box %q (its current snapshot)", b.Name))
+			users = append(users, fmt.Sprintf("box %q (its current snapshot, until the box is snapshotted or paused again)", b.Name))
 		case b.SourceImageID:
 			users = append(users, fmt.Sprintf("box %q (started from it)", b.Name))
 		}

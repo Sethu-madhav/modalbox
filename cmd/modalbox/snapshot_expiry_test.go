@@ -39,7 +39,7 @@ func TestRemoveSnapshot(t *testing.T) {
 	}{
 		{name: "unused image is deleted"},
 		{name: "unrelated box", box: &types.Box{Name: "ml", SandboxID: "sb-1", SnapshotImageID: "im-other", SourceImageID: "im-older"}},
-		{name: "current snapshot of a box", box: &types.Box{Name: "ml", SandboxID: "sb-1", SnapshotImageID: image}, wantErr: `box "ml" (its current snapshot)`},
+		{name: "current snapshot of a box", box: &types.Box{Name: "ml", SandboxID: "sb-1", SnapshotImageID: image}, wantErr: `box "ml" (its current snapshot`},
 		{name: "box started from it", box: &types.Box{Name: "ml", SandboxID: "sb-1", SourceImageID: image}, wantErr: `box "ml" (started from it)`},
 		{name: "another saved snapshot", otherSnap: true, wantErr: `saved snapshot "copy"`},
 		{name: "default image", defaultImage: image, wantErr: "default_image"},
