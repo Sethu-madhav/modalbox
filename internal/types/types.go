@@ -47,6 +47,7 @@ const (
 	EventPaused   EventType = "paused"
 	EventSnapshot EventType = "snapshot"
 	EventError    EventType = "error"
+	EventWarning  EventType = "warning"
 	EventRemoved  EventType = "removed"
 )
 

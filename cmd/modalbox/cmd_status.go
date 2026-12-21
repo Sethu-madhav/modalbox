@@ -120,6 +120,9 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 		fmt.Fprintf(w, "Est. Rate:    %s (list-price estimate, not billed)\n", types.FormatBurnEstimate(box, now))
 	}
 	fmt.Fprintf(w, "Idle Timeout: %s\n", formatDurationShort(box.IdleSecs))
+	if box.SessionSecs > 0 {
+		fmt.Fprintf(w, "Max Session:  %s\n", formatDurationShort(box.SessionSecs))
+	}
 	fmt.Fprintf(w, "Services:     %s\n", services)
 	if len(box.Volumes) > 0 {
 		fmt.Fprintf(w, "Volumes:      %s\n", formatVolumeMounts(box.Volumes))

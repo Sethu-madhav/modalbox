@@ -531,12 +531,18 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 
 	var sb sandboxHandle
 	if profile.Persistent {
-		sb, err = c.createPersistentSandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
+		var limitsRejected bool
+		sb, limitsRejected, err = c.createPersistentSandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		if err != nil && shouldFallbackToV1(err, len(resolved.Volumes) > 0) {
 			sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		}
 		if err != nil {
 			return nil, err
+		}
+		if limitsRejected {
+			c.noteSessionLimitsRejected(ctx, resolved)
+			resolved.IdleSecs = sdkPersistentIdleSecs
+			resolved.SessionSecs = sdkPersistentSessionSecs
 		}
 	} else {
 		sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
@@ -608,6 +614,34 @@ type bootstrapError struct {
 func (e *bootstrapError) Error() string { return e.err.Error() }
 func (e *bootstrapError) Unwrap() error { return e.err }
 
+// Session limits that Modal Go SDK v0.12.0 puts in the definition of every
+// persistent sandbox (persistentSandboxSessionTimeout and
+// persistentSandboxSessionIdleTimeout in sandbox_impl_persistent.go). They are
+// not exported and SandboxCreateParams.Timeout/IdleTimeout are rejected.
+const (
+	sdkPersistentSessionSecs = 60 * 60
+	sdkPersistentIdleSecs    = 5 * 60
+)
+
+// noteSessionLimitsRejected records in the box's event log that it runs with
+// the SDK's fixed session limits instead of the ones that were asked for.
+func (c *ModalClient) noteSessionLimitsRejected(ctx context.Context, opts types.CreateOpts) {
+	if c.store == nil {
+		return
+	}
+	_ = c.store.LogEvent(ctx, opts.Name, types.EventWarning, fmt.Sprintf(
+		"Modal rejected the session limit options; the box pauses after %ds idle and %ds per session instead of the requested %ds and %ds",
+		sdkPersistentIdleSecs, sdkPersistentSessionSecs, opts.IdleSecs, opts.SessionSecs))
+}
+
+// createPersistentSandbox creates and bootstraps an sx- sandbox.
+//
+// The SDK always sends its own fixed session limits (sdkPersistent*Secs) in the
+// sandbox definition. modalbox asks for opts.IdleSecs and opts.SessionSecs
+// through experimental options sent alongside. The SDK forwards those options
+// without interpreting them, so an accepted create does not prove that Modal
+// applies them. If Modal rejects them, the create is retried without them and
+// limitsRejected is true: only the SDK's fixed limits were requested.
 func (c *ModalClient) createPersistentSandbox(
 	ctx context.Context,
 	backend sandboxBackend,
@@ -616,7 +650,7 @@ func (c *ModalClient) createPersistentSandbox(
 	imgSpec imageSpec,
 	modalRuntime modal.SandboxRuntime,
 	bootstrapEnv map[string]string,
-) (sandboxHandle, error) {
+) (sb sandboxHandle, limitsRejected bool, err error) {
 	req := sandboxCreateRequest{
 		AppName: opts.AppName,
 		Image:   imgSpec,
@@ -645,8 +679,9 @@ func (c *ModalClient) createPersistentSandbox(
 	}
 
 	createStart := time.Now()
-	sb, err := backend.CreateSandbox(ctx, req)
+	sb, err = backend.CreateSandbox(ctx, req)
 	if err != nil && isExperimentalOptionsInvalidError(err) {
+		limitsRejected = true
 		fallbackParams := *req.Params
 		fallbackParams.ExperimentalOptions = map[string]any{
 			"drain_timeout_secs": persistentDrainTimeoutSecs,
@@ -657,7 +692,7 @@ func (c *ModalClient) createPersistentSandbox(
 	}
 	if err != nil {
 		timing.Since(ctx, "create.persistent_rejected", createStart)
-		return nil, fmt.Errorf("create persistent sandbox for %q: %w", opts.Name, err)
+		return nil, false, fmt.Errorf("create persistent sandbox for %q: %w", opts.Name, err)
 	}
 	timing.Since(ctx, "create.sandbox", createStart)
 
@@ -668,10 +703,10 @@ func (c *ModalClient) createPersistentSandbox(
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = sb.Terminate(cleanupCtx, false)
 		cancel()
-		return nil, &bootstrapError{err: fmt.Errorf("bootstrap persistent sandbox %s: %w", sb.ID(), err)}
+		return nil, false, &bootstrapError{err: fmt.Errorf("bootstrap persistent sandbox %s: %w", sb.ID(), err)}
 	}
 
-	return sb, nil
+	return sb, limitsRejected, nil
 }
 
 func (c *ModalClient) createV1Sandbox(
@@ -727,13 +762,14 @@ func createV1SandboxWithFallback(ctx context.Context, backend sandboxBackend, re
 		attemptReq := req
 		attemptParams := params
 		attemptReq.Params = &attemptParams
+		attemptStart := time.Now()
 		sb, err := backend.CreateSandbox(ctx, attemptReq)
 		if err == nil {
 			return sb, nil
 		}
 		switch {
 		case len(params.Tags) > 0 && isTagsRejectedError(err):
-			timing.Since(ctx, "create.tags_rejected", time.Now())
+			timing.Since(ctx, "create.tags_rejected", attemptStart)
 			params.Tags = nil
 		case params.ExperimentalOptions != nil && isExperimentalOptionsInvalidError(err):
 			params.ExperimentalOptions = nil
