@@ -37,6 +37,7 @@ func newLsCmd() *cobra.Command {
 			}
 
 			var boxes []*types.Box
+			var snaps []*types.Snapshot
 			if hub := newHubClient(cfg); hub != nil {
 				boxes, err = hub.ListBoxes(ctx)
 				if err != nil {
@@ -58,6 +59,10 @@ func newLsCmd() *cobra.Command {
 						if lc, lcErr := newLifecycleClient(cfg, st); lcErr == nil {
 							defer lc.Close()
 							refreshBoxesStatus(ctx, boxes, st, lc, time.Now().UTC())
+							// A refresh can also record a new snapshot for a box.
+							if boxes, err = st.ListBoxes(ctx); err != nil {
+								return err
+							}
 						} else {
 							fmt.Fprintf(cmd.ErrOrStderr(), "Warning: --refresh skipped (Modal client init failed: %v)\n", lcErr)
 						}
@@ -65,9 +70,17 @@ func newLsCmd() *cobra.Command {
 						fmt.Fprintf(cmd.ErrOrStderr(), "Warning: --refresh skipped (Modal credentials not found)\n")
 					}
 				}
+				if snaps, err = st.ListSnapshots(ctx, ""); err != nil {
+					return err
+				}
 			}
 
-			return renderBoxList(cmd.OutOrStdout(), boxes, cfg, asJSON, time.Now().UTC())
+			now := time.Now().UTC()
+			if err := renderBoxList(cmd.OutOrStdout(), boxes, cfg, asJSON, now); err != nil {
+				return err
+			}
+			printSnapshotWarnings(cmd.ErrOrStderr(), boxes, snaps, now)
+			return nil
 		},
 	}
 

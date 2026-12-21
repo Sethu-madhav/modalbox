@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -18,12 +20,13 @@ func newSnapshotCmd() *cobra.Command {
 	var (
 		label string
 		note  string
+		ttl   string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "snapshot <box>",
 		Short: "Take, list, or remove reusable filesystem snapshots",
-		Long:  "Creates a reusable Modal filesystem snapshot from an existing devbox and stores its record locally so new boxes can clone from it via `modalbox up <new-box> --from <id>`.",
+		Long:  "Creates a reusable Modal filesystem snapshot from an existing devbox and stores its record locally so new boxes can clone from it via `modalbox up <new-box> --from <id>`.\n\nThe image is kept on Modal until you delete it with `modalbox snapshot rm`, unless --ttl is given. A box that is not running is not snapshotted again: its existing snapshot is saved, with whatever expiry it already has.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -49,6 +52,11 @@ func newSnapshotCmd() *cobra.Command {
 			}
 			defer st.Close()
 
+			lifetime, err := parseSnapshotTTL(ttl)
+			if err != nil {
+				return err
+			}
+
 			trimmedLabel := strings.TrimSpace(label)
 			if trimmedLabel != "" {
 				if _, err := st.GetSnapshot(ctx, trimmedLabel); err == nil {
@@ -69,9 +77,18 @@ func newSnapshotCmd() *cobra.Command {
 
 			fmt.Fprintf(errOut, "Snapshotting box %q...\n", box.Name)
 
-			snap, err := createBoxSnapshot(ctx, box, trimmedLabel, strings.TrimSpace(note), st, lifecycle, time.Now().UTC())
+			var taker types.LifecycleClient = lifecycle
+			if lifetime > 0 {
+				taker = ttlSnapshots{LifecycleClient: lifecycle, taker: lifecycle, ttl: lifetime}
+			}
+			now := time.Now().UTC()
+			snap, err := createBoxSnapshot(ctx, box, trimmedLabel, strings.TrimSpace(note), st, taker, now)
 			if err != nil {
 				return err
+			}
+			// Read it back for what was recorded about the image's expiry.
+			if stored, getErr := st.GetSnapshot(ctx, snap.ID); getErr == nil {
+				snap = stored
 			}
 
 			fmt.Fprintf(out, "Snapshot created!\n\n")
@@ -81,6 +98,10 @@ func newSnapshotCmd() *cobra.Command {
 			if snap.Note != "" {
 				fmt.Fprintf(out, "  Note:           %s\n", snap.Note)
 			}
+			fmt.Fprintf(out, "  Expires:        %s\n", types.FormatImageExpiry(snap.ImageInfo))
+			if lifetime == 0 && (snap.ImageInfo == nil || !snap.ImageInfo.NoExpiry) {
+				fmt.Fprintf(errOut, "Warning: box %q was not running, so its existing snapshot was saved, and Modal may delete that one after 30 days. For one that is kept, run `modalbox wake %s` and take the snapshot again.\n", box.Name, box.Name)
+			}
 			fmt.Fprintf(out, "\nClone into a new box:\n")
 			fmt.Fprintf(out, "  modalbox up <new-box> --from %s\n", snap.ID)
 			return nil
@@ -89,6 +110,7 @@ func newSnapshotCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&label, "name", "", "Optional label for the snapshot ID (defaults to the Modal image ID im-...)")
 	cmd.Flags().StringVar(&note, "note", "", "Optional note describing the snapshot")
+	cmd.Flags().StringVar(&ttl, "ttl", "", "Let Modal delete the snapshot after this long, e.g. 72h or 14d (default: keep it)")
 
 	cmd.AddCommand(
 		newSnapshotLsCmd(),
@@ -96,6 +118,44 @@ func newSnapshotCmd() *cobra.Command {
 	)
 
 	return cmd
+}
+
+// ttlSnapshots is a LifecycleClient whose snapshots expire.
+type ttlSnapshots struct {
+	types.LifecycleClient
+	taker types.TTLSnapshotter
+	ttl   time.Duration
+}
+
+func (t ttlSnapshots) Snapshot(ctx context.Context, box *types.Box) (string, error) {
+	return t.taker.SnapshotWithTTL(ctx, box, t.ttl)
+}
+
+// parseSnapshotTTL parses --ttl: a Go duration or a number of days ("14d").
+// "" is 0, which means no expiry.
+func parseSnapshotTTL(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	var d time.Duration
+	var err error
+	if days, ok := strings.CutSuffix(raw, "d"); ok {
+		var n int
+		if n, err = strconv.Atoi(days); err == nil && n > 36500 {
+			err = errors.New("too long")
+		}
+		d = time.Duration(n) * 24 * time.Hour
+	} else {
+		d, err = time.ParseDuration(raw)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid --ttl %q (examples: 72h, 14d)", types.ErrInvalidConfig, raw)
+	}
+	if d < time.Second || d%time.Second != 0 {
+		return 0, fmt.Errorf("%w: --ttl %q must be a whole number of seconds, at least 1s", types.ErrInvalidConfig, raw)
+	}
+	return d, nil
 }
 
 func createBoxSnapshot(
@@ -182,7 +242,14 @@ func newSnapshotLsCmd() *cobra.Command {
 				return err
 			}
 
-			return renderSnapshotList(cmd.OutOrStdout(), snaps, asJSON, time.Now().UTC())
+			now := time.Now().UTC()
+			if err := renderSnapshotList(cmd.OutOrStdout(), snaps, asJSON, now); err != nil {
+				return err
+			}
+			if !asJSON {
+				printSnapshotWarnings(cmd.ErrOrStderr(), nil, snaps, now)
+			}
+			return nil
 		},
 	}
 
@@ -192,11 +259,20 @@ func newSnapshotLsCmd() *cobra.Command {
 }
 
 func newSnapshotRmCmd() *cobra.Command {
-	return &cobra.Command{
+	var keepImage bool
+
+	cmd := &cobra.Command{
 		Use:     "rm <id>",
 		Aliases: []string{"remove", "delete"},
-		Short:   "Remove a saved snapshot record from local state",
-		Args:    cobra.ExactArgs(1),
+		Short:   "Delete a saved snapshot and its image on Modal",
+		Long: `Deletes the snapshot's image on Modal, which cannot be undone, and then its
+local record. With --keep-image only the local record is removed.
+
+The image is not deleted while local state shows that something uses it: another
+saved snapshot, the current snapshot of a box, a box that was started from it, or
+default_image in config.toml. Only this machine's state is checked, and Modal has
+no way to list snapshots, so note the image ID if you keep the image.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			id := strings.TrimSpace(args[0])
@@ -218,13 +294,99 @@ func newSnapshotRmCmd() *cobra.Command {
 			}
 			defer st.Close()
 
-			if err := st.DeleteSnapshot(ctx, id); err != nil {
-				return err
+			var images types.ImageDeleter
+			if !keepImage {
+				lifecycle, err := newLifecycleClient(cfg, st)
+				if err != nil {
+					return err
+				}
+				defer lifecycle.Close()
+				images = lifecycle
 			}
-
-			fmt.Fprintf(cmd.OutOrStdout(), "Removed snapshot %q.\n", id)
-			return nil
+			return removeSnapshot(ctx, id, st, images, cfg.DefaultImage, cmd.OutOrStdout())
 		},
+	}
+
+	cmd.Flags().BoolVar(&keepImage, "keep-image", false, "Remove only the local record and leave the image on Modal")
+
+	return cmd
+}
+
+// removeSnapshot deletes a saved snapshot. With a nil images only the local
+// record goes. The image is deleted first, so a failure keeps the record, which
+// is the only index of the image.
+func removeSnapshot(ctx context.Context, id string, st types.Store, images types.ImageDeleter, defaultImage string, out io.Writer) error {
+	snap, err := st.GetSnapshot(ctx, id)
+	if err != nil {
+		return err
+	}
+	if images == nil {
+		if err := st.DeleteSnapshot(ctx, snap.ID); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Removed snapshot %q. Its image %s is still on Modal.\n", snap.ID, snap.ImageID)
+		return nil
+	}
+
+	users, err := snapshotImageUsers(ctx, snap, st, defaultImage)
+	if err != nil {
+		return err
+	}
+	if len(users) > 0 {
+		return fmt.Errorf("not deleting snapshot %q: its image %s is still used by %s; remove those first, or pass --keep-image to remove only the local record",
+			snap.ID, snap.ImageID, strings.Join(users, ", "))
+	}
+	if err := images.DeleteImage(ctx, snap.ImageID); err != nil {
+		return fmt.Errorf("%w (snapshot %q was kept; pass --keep-image to remove only the local record)", err, snap.ID)
+	}
+	if err := st.DeleteSnapshot(ctx, snap.ID); err != nil {
+		return err
+	}
+	if snap.BoxName != "" {
+		_ = st.LogEvent(ctx, snap.BoxName, types.EventRemoved, fmt.Sprintf("snapshot=%s image=%s deleted on Modal", snap.ID, snap.ImageID))
+	}
+	fmt.Fprintf(out, "Removed snapshot %q and deleted its image %s on Modal.\n", snap.ID, snap.ImageID)
+	return nil
+}
+
+// snapshotImageUsers lists what in local state, other than snap, uses its image.
+// A box started from the image counts even if it has a newer snapshot: what
+// Modal does to sandboxes whose image is deleted is not documented, and a
+// native persistent box names the image in every session it starts.
+func snapshotImageUsers(ctx context.Context, snap *types.Snapshot, st types.Store, defaultImage string) ([]string, error) {
+	snaps, err := st.ListSnapshots(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	boxes, err := st.ListBoxes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var users []string
+	for _, s := range snaps {
+		if s.ID != snap.ID && s.ImageID == snap.ImageID {
+			users = append(users, fmt.Sprintf("saved snapshot %q", s.ID))
+		}
+	}
+	for _, b := range boxes {
+		switch snap.ImageID {
+		case b.SnapshotImageID:
+			users = append(users, fmt.Sprintf("box %q (its current snapshot)", b.Name))
+		case b.SourceImageID:
+			users = append(users, fmt.Sprintf("box %q (started from it)", b.Name))
+		}
+	}
+	if strings.TrimSpace(defaultImage) == snap.ImageID {
+		users = append(users, "default_image in config.toml")
+	}
+	return users, nil
+}
+
+// printSnapshotWarnings reports snapshots that expired or soon will. It goes to
+// stderr so table and JSON output on stdout stay clean.
+func printSnapshotWarnings(w io.Writer, boxes []*types.Box, snaps []*types.Snapshot, now time.Time) {
+	for _, msg := range types.SnapshotWarnings(boxes, snaps, now) {
+		fmt.Fprintf(w, "Warning: %s\n", msg)
 	}
 }
 
@@ -243,7 +405,7 @@ func renderSnapshotList(w io.Writer, snaps []*types.Snapshot, asJSON bool, now t
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tIMAGE ID\tBOX\tCREATED\tNOTE")
+	fmt.Fprintln(tw, "ID\tIMAGE ID\tBOX\tCREATED\tEXPIRES\tNOTE")
 	for _, s := range snaps {
 		boxName := s.BoxName
 		if boxName == "" {
@@ -255,11 +417,12 @@ func renderSnapshotList(w io.Writer, snaps []*types.Snapshot, asJSON bool, now t
 		}
 		fmt.Fprintf(
 			tw,
-			"%s\t%s\t%s\t%s\t%s\n",
+			"%s\t%s\t%s\t%s\t%s\t%s\n",
 			s.ID,
 			s.ImageID,
 			boxName,
 			formatRelativeTime(s.CreatedAt, now),
+			types.FormatImageExpiry(s.ImageInfo),
 			note,
 		)
 	}

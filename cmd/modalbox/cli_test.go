@@ -1368,7 +1368,7 @@ func TestSnapshotLifecycleAndCommands(t *testing.T) {
 	var rmOut bytes.Buffer
 	rmCmd.SetOut(&rmOut)
 	rmCmd.SetErr(&rmOut)
-	rmCmd.SetArgs([]string{"snapshot", "rm", "clean-base"})
+	rmCmd.SetArgs([]string{"snapshot", "rm", "clean-base", "--keep-image"})
 	if err := rmCmd.Execute(); err != nil {
 		t.Fatalf("modalbox snapshot rm failed: %v", err)
 	}

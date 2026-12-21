@@ -209,6 +209,7 @@ func runDoctorChecks(ctx context.Context, cfg *types.Config) []doctorCheck {
 	var dbDetail string
 	dbOK := false
 	dbMissing := false
+	var snapshotCheck *doctorCheck
 	if dbPathErr != nil {
 		dbDetail = dbPathErr.Error()
 	} else if _, statErr := os.Stat(dbPath); statErr != nil {
@@ -222,6 +223,12 @@ func runDoctorChecks(ctx context.Context, cfg *types.Config) []doctorCheck {
 		dbDetail = fmt.Sprintf("state.db error: %v", openErr)
 	} else {
 		boxes, listErr := st.ListBoxes(ctx)
+		if listErr == nil {
+			var snaps []*types.Snapshot
+			if snaps, listErr = st.ListSnapshots(ctx, ""); listErr == nil {
+				snapshotCheck = checkSnapshotExpiry(boxes, snaps, time.Now().UTC())
+			}
+		}
 		_ = st.Close()
 		if listErr != nil {
 			dbDetail = fmt.Sprintf("state.db query error: %v", listErr)
@@ -267,7 +274,32 @@ func runDoctorChecks(ctx context.Context, cfg *types.Config) []doctorCheck {
 		})
 	}
 
+	if snapshotCheck != nil {
+		checks = append(checks, *snapshotCheck)
+	}
+
 	return checks
+}
+
+// checkSnapshotExpiry warns about paused boxes and saved snapshots whose image
+// on Modal expired or will within 7 days. It returns nil when there are none to
+// check.
+func checkSnapshotExpiry(boxes []*types.Box, snaps []*types.Snapshot, now time.Time) *doctorCheck {
+	count := len(snaps)
+	for _, b := range boxes {
+		if b != nil && b.Status != types.StatusRunning && !b.IsPersistent() && b.SnapshotImageID != "" {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	check := &doctorCheck{Name: "Snapshot expiry", Status: severityPass, Detail: fmt.Sprintf("%d snapshot(s), none known to expire within 7 days", count)}
+	if warnings := types.SnapshotWarnings(boxes, snaps, now); len(warnings) > 0 {
+		check.Status = severityWarn
+		check.Detail = strings.Join(warnings, " | ")
+	}
+	return check
 }
 
 func renderDoctorTable(w io.Writer, checks []doctorCheck) error {
