@@ -10,9 +10,10 @@ import (
 // implements it for both `up --recipe` and `run --recipe`.
 const PrecedenceHelp = `With --recipe, the recipe supplies the defaults and flags given on the command
 line win:
-  --profile, --runtime, --idle, --gpu   replace the recipe's value (--gpu replaces
+  --profile, --idle, --gpu              replace the recipe's value (--gpu replaces
                                         the whole GPU preference list; a --profile
-                                        other than gpu drops the recipe's GPUs)
+                                        other than gpu drops the recipe's GPUs);
+                                        so does --runtime, which only up has
   --port, --secret                      are added to the recipe's lists
   --volume                              is added; a --volume at the same mount
                                         path replaces the recipe's volume there

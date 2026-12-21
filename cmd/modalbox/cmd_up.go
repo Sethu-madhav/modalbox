@@ -21,7 +21,7 @@ import (
 const (
 	gpuFlagHelp = "GPU type (T4, L4, A10G, L40S, A100, H100, H200, B200), with an optional count (A100:2) or memory size (A100-80GB), " +
 		"or a comma-separated list in order of preference (L4,A10G,A100) that Modal picks from by availability"
-	tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for `modalbox cost --filter KEY=VALUE`. " +
+	tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for 'modalbox cost --filter KEY=VALUE'. " +
 		"Persistent (sx-) sandboxes cannot carry tags"
 )
 

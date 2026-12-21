@@ -279,6 +279,10 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 		InterruptGrace: deps.InterruptGrace,
 		OrphanHint:     fmt.Sprintf(" Modal ends such a sandbox by itself after %s.", shortDuration(time.Duration(c.SessionSecs)*time.Second)),
 	}
+	stopNotice := context.AfterFunc(ctx, func() {
+		console.Progressf("Interrupted: stopping the preparation of recipe %q and removing its sandbox...", r.Name)
+	})
+	defer stopNotice()
 	notCreated := errors.New("its sandbox was not created")
 	workErr := notCreated
 	fleet.Create(ctx, func(m *fanout.Member) {

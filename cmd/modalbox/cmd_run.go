@@ -104,7 +104,7 @@ func newRunCmd() *cobra.Command {
 	f := cmd.Flags()
 	f.IntVarP(&opts.Count, "count", "n", 0, fmt.Sprintf("Number of sandboxes (1-%d; default 1, or min(items, %d) with items)", batch.MaxCount, batch.DefaultItemWorkers))
 	f.StringVar(&opts.BaseName, "name", batch.DefaultBaseName, "Base name for sandboxes: <base>-<run id>-<index>")
-	f.StringVar(&opts.Recipe, "recipe", "", "Workload recipe: a built-in name (see `modalbox recipe ls`) or a .toml path. Prepared once per machine, then reused as a snapshot")
+	f.StringVar(&opts.Recipe, "recipe", "", "Workload recipe: a built-in name (see 'modalbox recipe ls') or a .toml path. Prepared once per machine, then reused as a snapshot")
 	f.BoolVar(&opts.Rebuild, "rebuild", false, "With --recipe: run its setup again and replace the saved snapshot")
 	f.BoolVar(&opts.SkipSetup, "skip-setup", false, "With --recipe: do not prepare; start from the recipe's image, --image or --from as it is")
 	f.StringVar(&opts.From, "from", "", "Start every sandbox from a box (snapshotted once), a saved snapshot, or a Modal image ID (im-...)")
