@@ -1,7 +1,6 @@
 package fanout
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -12,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -24,13 +24,6 @@ const (
 	// ErrInterrupted is the CommandError recorded when the caller's context
 	// was cancelled (Ctrl-C) while a command was starting or running.
 	ErrInterrupted = "interrupted"
-
-	// StdinChunkBytes is the largest single write sent to a remote stdin.
-	// Modal's exec stdin is a unary RPC per write, so writes are coalesced up
-	// to this size to keep the number of round trips down. The server-side
-	// per-message limit was not measured; 512 KiB stays well under gRPC's
-	// 4 MiB default.
-	StdinChunkBytes = 512 * 1024
 
 	// stdinFinishGrace bounds how long to wait for the stdin feeder after the
 	// remote process has exited.
@@ -193,46 +186,22 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 	return code, stdinErr, waitErr
 }
 
-// feedStdin copies src into the remote stdin in writes of at most
-// StdinChunkBytes and then closes it (EOF).
+// feedStdin copies src into the remote stdin and then closes it (EOF). It goes
+// through stream.WrapExecStdin like the SSH path, so both batch small writes
+// the same way, send at most stream.ExecStdinChunk bytes per write, and obey
+// MODALBOX_EXEC_STDIN_CHUNK.
 func feedStdin(dst io.WriteCloser, src io.Reader) error {
-	bw := bufio.NewWriterSize(&chunkWriter{w: dst, max: StdinChunkBytes}, StdinChunkBytes)
-	_, copyErr := io.Copy(bw, src)
-	if copyErr == nil {
-		copyErr = bw.Flush()
-	}
-	closeErr := dst.Close()
-	if copyErr != nil {
+	w := stream.WrapExecStdin(dst)
+	if _, err := io.Copy(w, src); err != nil {
+		w.Abort(err)
+		<-w.Done()
 		// Unblock a producer still writing into src (e.g. an io.Pipe).
 		if c, ok := src.(io.Closer); ok {
 			_ = c.Close()
 		}
-		return copyErr
+		return err
 	}
-	return closeErr
-}
-
-// chunkWriter splits writes into pieces of at most max bytes.
-type chunkWriter struct {
-	w   io.Writer
-	max int
-}
-
-func (c *chunkWriter) Write(p []byte) (int, error) {
-	written := 0
-	for len(p) > 0 {
-		n := min(len(p), c.max)
-		m, err := c.w.Write(p[:n])
-		written += m
-		if err != nil {
-			return written, err
-		}
-		if m < n {
-			return written, io.ErrShortWrite
-		}
-		p = p[n:]
-	}
-	return written, nil
+	return w.Close()
 }
 
 // ExitErrorWithStderr wraps a non-zero exit code with the command's stderr.

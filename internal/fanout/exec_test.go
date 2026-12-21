@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -31,7 +32,8 @@ func (r *recordingStdin) Write(p []byte) (int, error) {
 func (r *recordingStdin) Close() error { r.closed = true; return nil }
 
 func TestFeedStdinChunksAndSendsEOF(t *testing.T) {
-	src := bytes.Repeat([]byte("0123456789abcdef"), (3*StdinChunkBytes+123)/16+1)
+	t.Setenv(stream.ExecStdinChunkEnv, "")
+	src := bytes.Repeat([]byte("0123456789abcdef"), (3*stream.DefaultExecStdinChunk+123)/16+1)
 	dst := &recordingStdin{}
 	if err := feedStdin(dst, bytes.NewReader(src)); err != nil {
 		t.Fatalf("feedStdin: %v", err)
@@ -40,8 +42,8 @@ func TestFeedStdinChunksAndSendsEOF(t *testing.T) {
 		t.Fatalf("data mismatch or no EOF (closed=%v)", dst.closed)
 	}
 	for _, n := range dst.writes {
-		if n > StdinChunkBytes {
-			t.Fatalf("write of %d bytes exceeds %d", n, StdinChunkBytes)
+		if n > stream.DefaultExecStdinChunk {
+			t.Fatalf("write of %d bytes exceeds %d", n, stream.DefaultExecStdinChunk)
 		}
 	}
 	if len(dst.writes) > 5 {
