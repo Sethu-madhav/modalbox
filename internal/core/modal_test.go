@@ -55,6 +55,7 @@ type fakeSandbox struct {
 	exitSnapCalls       atomic.Int32
 	lastDrainDur        time.Duration
 	lastExitSnapTimeout time.Duration
+	lastSnapTTL         time.Duration
 }
 
 func (f *fakeSandbox) ID() string { return f.id }
@@ -143,10 +144,11 @@ func (f *fakeSandbox) Tunnels(_ context.Context, _ time.Duration) (map[int]strin
 	return cp, nil
 }
 
-func (f *fakeSandbox) SnapshotFilesystem(_ context.Context) (string, error) {
+func (f *fakeSandbox) SnapshotFilesystem(_ context.Context, ttl time.Duration) (string, error) {
 	f.snapCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastSnapTTL = ttl
 	if f.snapshotErr != nil {
 		return "", f.snapshotErr
 	}
@@ -2022,8 +2024,19 @@ func TestModalClientSnapshotLifecycleAndConcurrency(t *testing.T) {
 			t.Fatalf("Snapshot unexpectedly woke paused GPU box (createReqs %d -> %d)", reqsBefore, len(fb.createReqs))
 		}
 
-		// Newer exit snapshot exists on exited sandbox -> recovers and persists without waking.
+		// Modal also has an exit snapshot of a sandbox that pause terminated, but
+		// it expires after 30 days, so the pause snapshot is still used.
 		fb.sandboxes[paused.SandboxID].exitSnapshotID = "im-exit-newer-99"
+		if again, err := client.Snapshot(ctx, paused); err != nil || again != paused.SnapshotImageID {
+			t.Fatalf("Snapshot(paused gpu with exit snapshot) = (%q, %v), want pause snapshot %q", again, err, paused.SnapshotImageID)
+		}
+
+		// A sandbox that exited by itself after its last recorded snapshot ->
+		// recovers and persists the newer exit snapshot without waking.
+		paused.SnapshotImageID = "im-from-earlier-cycle"
+		if err := st.UpdateBox(ctx, paused); err != nil {
+			t.Fatalf("UpdateBox error = %v", err)
+		}
 		imgID2, err := client.Snapshot(ctx, paused)
 		if err != nil {
 			t.Fatalf("Snapshot(paused gpu with newer exit snap) error = %v", err)
@@ -2314,7 +2327,7 @@ func TestModalClientRecordsPhaseTimings(t *testing.T) {
 				_, err := client.EnsureRunning(ctx, box)
 				return err
 			},
-			want: []string{"ensure.get_sandbox", "ensure.poll", "ensure.exit_snapshot", "ensure.recreate", "ensure.tunnels"},
+			want: []string{"ensure.get_sandbox", "ensure.poll", "ensure.recreate", "ensure.tunnels"},
 		},
 		{
 			name: "Pause persistent box",

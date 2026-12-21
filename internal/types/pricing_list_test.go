@@ -10,33 +10,33 @@ func TestPricingGPUPreferenceLists(t *testing.T) {
 	since := now.Add(-20 * time.Minute)
 
 	unknown := &Box{Profile: ProfileGPU, GPU: "L4,A10G,A100-80GB", Status: StatusRunning, LastActiveAt: since}
-	if got := EstimateHourlyRate(unknown); got != 2.50 {
-		t.Fatalf("unknown-grant rate = %v, want 2.50 (most expensive choice)", got)
+	if got := EstimateHourlyRate(unknown); got != 2.6892 {
+		t.Fatalf("unknown-grant rate = %v, want 2.6892 (most expensive choice)", got)
 	}
 	if !EstimateIsUpperBound(unknown) {
 		t.Fatalf("expected upper bound for list without granted type")
 	}
-	if got := FormatBurnEstimate(unknown, now); got != "<=$2.50/hr (up 20m)" {
+	if got := FormatBurnEstimate(unknown, now); got != "<=$2.69/hr (up 20m)" {
 		t.Fatalf("burn = %q", got)
 	}
 
 	granted := &Box{Profile: ProfileGPU, GPU: "L4,A10G,A100-80GB", GPUGranted: "A10G", Status: StatusRunning, LastActiveAt: since}
-	if got := EstimateHourlyRate(granted); got != 1.10 {
-		t.Fatalf("granted rate = %v, want 1.10", got)
+	if got := EstimateHourlyRate(granted); got != 0.99 {
+		t.Fatalf("granted rate = %v, want 0.99", got)
 	}
 	if EstimateIsUpperBound(granted) {
 		t.Fatalf("granted box must not be an upper bound")
 	}
-	if got := FormatBurnEstimate(granted, now); got != "~$1.10/hr (up 20m)" {
+	if got := FormatBurnEstimate(granted, now); got != "~$0.99/hr (up 20m)" {
 		t.Fatalf("granted burn = %q", got)
 	}
 
 	single := &Box{Profile: ProfileGPU, GPU: "H100:2", Status: StatusRunning}
-	if EstimateIsUpperBound(single) || EstimateHourlyRate(single) != 7.90 {
+	if EstimateIsUpperBound(single) || EstimateHourlyRate(single) != 8.5824 {
 		t.Fatalf("single = %v upper=%v", EstimateHourlyRate(single), EstimateIsUpperBound(single))
 	}
 
-	if got := EstimateHourlyRate(&Box{Profile: ProfileGPU, GPU: "L40S", Status: StatusRunning}); got != 1.95 {
+	if got := EstimateHourlyRate(&Box{Profile: ProfileGPU, GPU: "L40S", Status: StatusRunning}); got != 1.9908 {
 		t.Fatalf("L40S rate = %v", got)
 	}
 

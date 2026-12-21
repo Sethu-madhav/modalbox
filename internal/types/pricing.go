@@ -2,61 +2,91 @@ package types
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Approximate Modal on-demand hourly rates (USD/hr) used for the live spend
-// estimates in `modalbox ls`, `status`, `cost`, and MCP summaries. They are
-// estimates, never billed amounts: Modal bills per second, CPU/RAM above the
-// floor varies with workload, and list prices change. Billed amounts come from
-// Modal's own sandbox stats (`modalbox cost`).
-var gpuBaseHourlyRates = map[string]float64{
-	"T4":        0.59,
-	"L4":        0.80,
-	"A10G":      1.10,
-	"L40S":      1.95,
-	"A100":      2.10,
-	"A100-40GB": 2.10,
-	"A100-80GB": 2.50,
-	"H100":      3.95,
-	"H200":      4.54,
-	"B200":      6.25,
-}
-
+// Modal list prices in USD per second, read from https://modal.com/pricing on
+// PriceTableDate. They feed the live spend estimates in `modalbox ls`,
+// `status`, `cost`, `run`, `fork`, and MCP summaries, which are estimates and
+// never billed amounts: list prices change, credits and plan discounts are not
+// applied, and Modal bills CPU and memory that a sandbox uses above its request.
+// Billed amounts come from Modal's own sandbox stats (`modalbox cost`).
+//
+// CPU and memory use the non-preemptible rate, which is what the page says
+// Sandboxes are billed at. The page lists one rate per GPU type. It gives no
+// separate GPU rate for Sandboxes and does not say whether the non-preemptible
+// multiplier also applies to GPUs, so the listed GPU rate is used unchanged.
 const (
-	devFloorHourlyRate  = 0.03
-	liteFloorHourlyRate = 0.02
+	// PriceTableDate is when the rates below were read from PriceTableSource.
+	PriceTableDate   = "2026-12-13"
+	PriceTableSource = "https://modal.com/pricing"
+
+	cpuCoreUSDPerSecond   = 0.00003942 // per physical core
+	memoryGiBUSDPerSecond = 0.00000667 // per GiB
 )
 
-// EstimateHourlyRate returns the approximate active hourly cost in USD for box.
+// gpuUSDPerSecond is the list price of one GPU of each type.
+//
+// Being in this table does not make a type valid for --gpu; SupportedGPUs
+// decides that. The page calls the A10G "A10"; both names are priced so that a
+// card reporting itself as an A10 is priced too. RTX PRO 6000 and B300 are
+// priced for reference, but the spelling Modal accepts for them is not
+// confirmed.
+var gpuUSDPerSecond = map[string]float64{
+	"T4":           0.000150,
+	"L4":           0.000206,
+	"A10":          0.000275,
+	"A10G":         0.000275,
+	"L40S":         0.000553,
+	"A100":         0.000608, // Modal's Python SDK resolves a bare A100 to the 40GB card
+	"A100-40GB":    0.000608,
+	"A100-80GB":    0.000747,
+	"RTX-PRO-6000": 0.000942,
+	"H100":         0.001192,
+	"H200":         0.001386,
+	"B200":         0.002081,
+	"B300":         0.002497,
+}
+
+// hourlyUSD converts a per-second price, dropping floating-point noise below a
+// millionth of a dollar.
+func hourlyUSD(perSecond float64) float64 {
+	return math.Round(perSecond*3600*1e6) / 1e6
+}
+
+// FloorHourlyRate returns the list price of the CPU and memory that profile
+// reserves (see ProfileFloor). It is 0 for the gpu profile, which reserves
+// none: Modal still bills the CPU and memory such a box uses, and that amount
+// cannot be known ahead of time.
+func FloorHourlyRate(profile ProfileName) float64 {
+	cpu, memMiB := ProfileFloor(profile)
+	return hourlyUSD(cpu*cpuCoreUSDPerSecond + float64(memMiB)/1024*memoryGiBUSDPerSecond)
+}
+
+// EstimateHourlyRate returns the approximate active hourly cost in USD for box:
+// the CPU and memory its profile reserves plus its GPU, if any.
 // Returns 0 when the box is nil, paused, or stopped.
 //
 // For a GPU preference list ("L4,A10G,A100") the rate of the granted type is
 // used when it is known (Box.GPUGranted); otherwise the most expensive entry
-// of the list is used, so the figure is an upper bound (see
+// of the list is used, so the GPU part is an upper bound (see
 // EstimateIsUpperBound).
 func EstimateHourlyRate(box *Box) float64 {
 	if box == nil || box.Status != StatusRunning {
 		return 0
 	}
+	var gpuRate float64
 	if granted := strings.TrimSpace(box.GPUGranted); granted != "" {
-		return GPUHourlyRate(granted)
-	}
-	if prefs := box.GPUPreferences(); len(prefs) > 0 {
-		var maxRate float64
-		for _, p := range prefs {
-			if r := GPUHourlyRate(p); r > maxRate {
-				maxRate = r
-			}
+		gpuRate = GPUHourlyRate(granted)
+	} else {
+		for _, p := range box.GPUPreferences() {
+			gpuRate = math.Max(gpuRate, GPUHourlyRate(p))
 		}
-		return maxRate
 	}
-	if box.Profile == ProfileLite {
-		return liteFloorHourlyRate
-	}
-	return devFloorHourlyRate
+	return math.Round((FloorHourlyRate(box.Profile)+gpuRate)*1e6) / 1e6
 }
 
 // EstimateIsUpperBound reports whether EstimateHourlyRate(box) is a ceiling
@@ -84,21 +114,21 @@ func GPUHourlyRate(spec string) float64 {
 			count = n
 		}
 	}
-	if rate, ok := gpuBaseHourlyRates[base]; ok {
-		return rate * float64(count)
+	if rate, ok := gpuUSDPerSecond[base]; ok {
+		return hourlyUSD(rate * float64(count))
 	}
 	if dash := strings.IndexByte(base, '-'); dash > 0 {
-		if rate, ok := gpuBaseHourlyRates[base[:dash]]; ok {
-			return rate * float64(count)
+		if rate, ok := gpuUSDPerSecond[base[:dash]]; ok {
+			return hourlyUSD(rate * float64(count))
 		}
 	}
-	return gpuBaseHourlyRates["L4"] * float64(count)
+	return hourlyUSD(gpuUSDPerSecond["L4"] * float64(count))
 }
 
 // FormatBurnEstimate formats a concise human-readable burn rate for `modalbox ls`
-// (e.g. "$0/hr" when paused/stopped, or "~$0.80/hr (up 14m)" when running).
+// (e.g. "$0/hr" when paused/stopped, or "~$0.74/hr (up 14m)" when running).
 // An upper-bound estimate (GPU preference list, granted type unknown) is
-// written as "<=$2.10/hr".
+// written as "<=$2.19/hr".
 func FormatBurnEstimate(box *Box, now time.Time) string {
 	if box == nil || box.Status != StatusRunning {
 		return "$0/hr"

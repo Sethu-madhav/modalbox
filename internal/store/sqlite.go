@@ -212,7 +212,8 @@ CREATE TABLE IF NOT EXISTS boxes (
 	created_at TEXT NOT NULL,
 	last_active_at TEXT NOT NULL,
 	gpu_granted TEXT NOT NULL DEFAULT '',
-	tags_json TEXT NOT NULL DEFAULT '{}'
+	tags_json TEXT NOT NULL DEFAULT '{}',
+	source_image_id TEXT NOT NULL DEFAULT ''
 );`
 
 	if _, err := s.db.Exec(createBoxesSQL); err != nil {
@@ -231,6 +232,7 @@ CREATE TABLE IF NOT EXISTS boxes (
 		{"repo_url", `ALTER TABLE boxes ADD COLUMN repo_url TEXT NOT NULL DEFAULT '';`},
 		{"gpu_granted", `ALTER TABLE boxes ADD COLUMN gpu_granted TEXT NOT NULL DEFAULT '';`},
 		{"tags_json", `ALTER TABLE boxes ADD COLUMN tags_json TEXT NOT NULL DEFAULT '{}';`},
+		{"source_image_id", `ALTER TABLE boxes ADD COLUMN source_image_id TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, col := range boxColumns {
 		hasCol, err := s.tableHasColumn("boxes", col.name)
@@ -263,6 +265,10 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_box_name_created_at
 
 	if _, err := s.db.Exec(createSnapshotsIndexSQL); err != nil {
 		return fmt.Errorf("create snapshots index: %w", err)
+	}
+
+	if _, err := s.db.Exec(createSnapshotImagesSQL); err != nil {
+		return fmt.Errorf("create snapshot_images table: %w", err)
 	}
 
 	const createEventsSQL = `
@@ -369,8 +375,8 @@ INSERT INTO boxes (
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
-	gpu_granted, tags_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+	gpu_granted, tags_json, source_image_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
 
 	_, err = s.db.ExecContext(
 		ctx,
@@ -397,6 +403,7 @@ INSERT INTO boxes (
 		formatTime(lastActiveAt),
 		box.GPUGranted,
 		tagsJSON,
+		box.SourceImageID,
 	)
 	if err != nil {
 		if isUniqueConstraintError(err) {
@@ -416,7 +423,7 @@ SELECT
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
-	gpu_granted, tags_json
+	gpu_granted, tags_json, source_image_id
 FROM boxes
 WHERE name = ?;`
 
@@ -427,6 +434,9 @@ WHERE name = ?;`
 			return nil, fmt.Errorf("%w: %s", types.ErrBoxNotFound, name)
 		}
 		return nil, fmt.Errorf("get box %q: %w", name, err)
+	}
+	if err := s.fillSnapshotInfo(ctx, box); err != nil {
+		return nil, err
 	}
 	return box, nil
 }
@@ -440,7 +450,7 @@ SELECT
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
-	gpu_granted, tags_json
+	gpu_granted, tags_json, source_image_id
 FROM boxes
 ORDER BY name ASC;`
 
@@ -460,6 +470,9 @@ ORDER BY name ASC;`
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate boxes: %w", err)
+	}
+	if err := s.fillSnapshotInfo(ctx, boxes...); err != nil {
+		return nil, err
 	}
 	return boxes, nil
 }
@@ -526,7 +539,8 @@ UPDATE boxes SET
 	created_at = ?,
 	last_active_at = ?,
 	gpu_granted = ?,
-	tags_json = ?
+	tags_json = ?,
+	source_image_id = ?
 WHERE name = ?;`
 
 	res, err := s.db.ExecContext(
@@ -553,6 +567,7 @@ WHERE name = ?;`
 		formatTime(lastActiveAt),
 		box.GPUGranted,
 		tagsJSON,
+		box.SourceImageID,
 		box.Name,
 	)
 	if err != nil {
@@ -675,6 +690,9 @@ LIMIT 1;`
 		return nil, fmt.Errorf("parse snapshot created_at %q: %w", createdAt, err)
 	}
 	snap.CreatedAt = ts
+	if err := s.fillImageInfo(ctx, &snap); err != nil {
+		return nil, err
+	}
 	return &snap, nil
 }
 
@@ -722,14 +740,21 @@ ORDER BY created_at DESC, id ASC;`
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate snapshots: %w", err)
 	}
+	if err := s.fillImageInfo(ctx, snaps...); err != nil {
+		return nil, err
+	}
 	return snaps, nil
 }
 
-// DeleteSnapshot removes a snapshot by ID or image_id. Returns types.ErrSnapshotNotFound if missing.
+// DeleteSnapshot removes the snapshot with the given ID or, when no snapshot has
+// that ID, those with that image_id. Returns types.ErrSnapshotNotFound if missing.
 func (s *SQLiteStore) DeleteSnapshot(ctx context.Context, id string) error {
 	key := strings.TrimSpace(id)
-	const query = `DELETE FROM snapshots WHERE id = ? OR image_id = ?;`
-	res, err := s.db.ExecContext(ctx, query, key, key)
+	const query = `
+DELETE FROM snapshots
+WHERE id = ?1
+	OR (image_id = ?1 AND NOT EXISTS (SELECT 1 FROM snapshots WHERE id = ?1));`
+	res, err := s.db.ExecContext(ctx, query, key)
 	if err != nil {
 		return fmt.Errorf("delete snapshot %q: %w", key, err)
 	}
@@ -862,6 +887,7 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		&lastActStr,
 		&box.GPUGranted,
 		&tagsJSON,
+		&box.SourceImageID,
 	)
 	if err != nil {
 		return nil, err

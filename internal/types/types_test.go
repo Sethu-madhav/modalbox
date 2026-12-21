@@ -222,23 +222,23 @@ func TestPricingEstimates(t *testing.T) {
 	}
 
 	runningL4 := &Box{Name: "ml", Profile: ProfileGPU, GPU: "L4", Status: StatusRunning, LastActiveAt: now.Add(-14 * time.Minute)}
-	if got := EstimateHourlyRate(runningL4); got != 0.80 {
-		t.Fatalf("L4 rate = %v, want 0.80", got)
+	if got := EstimateHourlyRate(runningL4); got != 0.7416 {
+		t.Fatalf("L4 rate = %v, want 0.7416", got)
 	}
-	if got := FormatBurnEstimate(runningL4, now); got != "~$0.80/hr (up 14m)" {
+	if got := FormatBurnEstimate(runningL4, now); got != "~$0.74/hr (up 14m)" {
 		t.Fatalf("L4 burn = %q", got)
 	}
 
 	multiA100 := &Box{Name: "train", Profile: ProfileGPU, GPU: "A100-80GB:2", Status: StatusRunning, LastActiveAt: now.Add(-90 * time.Minute)}
-	if got := EstimateHourlyRate(multiA100); got != 5.00 {
-		t.Fatalf("A100-80GB:2 rate = %v, want 5.00", got)
+	if got := EstimateHourlyRate(multiA100); got != 5.3784 {
+		t.Fatalf("A100-80GB:2 rate = %v, want 5.3784", got)
 	}
-	if got := FormatBurnEstimate(multiA100, now); got != "~$5.00/hr (up 1h30m)" {
+	if got := FormatBurnEstimate(multiA100, now); got != "~$5.38/hr (up 1h30m)" {
 		t.Fatalf("A100-80GB:2 burn = %q", got)
 	}
 
 	running, total := TotalActiveHourlyRate([]*Box{pausedGPU, runningL4, multiA100})
-	if running != 2 || total != 5.80 {
-		t.Fatalf("TotalActiveHourlyRate = (%d, %.2f), want (2, 5.80)", running, total)
+	if running != 2 || total != 6.12 {
+		t.Fatalf("TotalActiveHourlyRate = (%d, %.2f), want (2, 6.12)", running, total)
 	}
 }

@@ -277,8 +277,8 @@ func TestCreateGPUPreferenceListProbeFailureIsNotFatal(t *testing.T) {
 	if box.GPUGranted != "" {
 		t.Fatalf("GPUGranted = %q, want empty when nvidia-smi fails", box.GPUGranted)
 	}
-	if !types.EstimateIsUpperBound(box) || types.EstimateHourlyRate(box) != 1.10 {
-		t.Fatalf("estimate = %v upper=%v, want upper bound 1.10", types.EstimateHourlyRate(box), types.EstimateIsUpperBound(box))
+	if !types.EstimateIsUpperBound(box) || types.EstimateHourlyRate(box) != 0.99 {
+		t.Fatalf("estimate = %v upper=%v, want upper bound 0.99", types.EstimateHourlyRate(box), types.EstimateIsUpperBound(box))
 	}
 }
 

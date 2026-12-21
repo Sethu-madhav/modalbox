@@ -560,7 +560,7 @@ func TestRunForkPlainInheritsSnapshotsOnceAndKeeps(t *testing.T) {
 	if len(h.lc.execs) != 0 {
 		t.Errorf("plain fork must not exec anything, got %d execs", len(h.lc.execs))
 	}
-	if !strings.Contains(h.errOut.String(), "Plan: fork \"dev1\" into 3 clone(s)") || !strings.Contains(h.errOut.String(), "$0.09/hr") {
+	if !strings.Contains(h.errOut.String(), "Plan: fork \"dev1\" into 3 clone(s)") || !strings.Contains(h.errOut.String(), "$0.25/hr") {
 		t.Errorf("plan line missing or wrong rate:\n%s", h.errOut.String())
 	}
 	for _, want := range []string{"NAME", "SANDBOX", "STATUS", "EXIT", "DURATION", "PATCH", "dev1-f1", "sx-dev1-f3", "running"} {
@@ -589,7 +589,7 @@ func TestRunForkPausedSourceReusesStoredSnapshot(t *testing.T) {
 			t.Errorf("%s Image=%q GPU=%q", o.Name, o.Image, o.GPU)
 		}
 	}
-	if !strings.Contains(h.errOut.String(), "$1.60/hr") {
+	if !strings.Contains(h.errOut.String(), "$1.48/hr") {
 		t.Errorf("plan should estimate 2x L4:\n%s", h.errOut.String())
 	}
 }
