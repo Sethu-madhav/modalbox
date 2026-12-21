@@ -127,12 +127,18 @@ func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.
 }
 
 // Remove terminates the box's sandbox (one that is already gone is fine) and
-// deletes its local record and known_hosts entry. When the terminate fails the record is kept, so the box can still be
-// found and removed later.
+// forgets the box. When the terminate fails the record is kept, so the box can
+// still be found and removed later.
 func Remove(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) error {
 	if err := lifecycle.Terminate(ctx, box); err != nil && !IsGone(err) {
 		return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, err)
 	}
+	return Forget(ctx, box, st)
+}
+
+// Forget deletes the box's local record and known_hosts entry without touching
+// its sandbox.
+func Forget(ctx context.Context, box *types.Box, st types.Store) error {
 	if err := st.DeleteBox(ctx, box.Name); err != nil {
 		return err
 	}

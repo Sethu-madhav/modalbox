@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -168,30 +169,7 @@ func newPauseCmd() *cobra.Command {
 }
 
 func pauseLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) (*types.Box, error) {
-	updated, err := lifecycle.Pause(ctx, box)
-	if err != nil {
-		if st != nil {
-			_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
-		}
-		return nil, err
-	}
-	if updated == nil {
-		updated = box
-	}
-	if updated.Status == "" {
-		updated.Status = types.StatusPaused
-	}
-	if st != nil {
-		if err := st.UpdateBox(ctx, updated); err != nil {
-			return nil, fmt.Errorf("update box state: %w", err)
-		}
-		detail := fmt.Sprintf("sandbox=%s", updated.SandboxID)
-		if updated.SnapshotImageID != "" {
-			detail += " snapshot=" + updated.SnapshotImageID
-		}
-		_ = st.LogEvent(ctx, updated.Name, types.EventPaused, detail)
-	}
-	return updated, nil
+	return boxops.Pause(ctx, box, st, lifecycle)
 }
 
 // formatPauseSnapshot names a paused box's snapshot and says when Modal deletes
@@ -379,35 +357,13 @@ func newRmCmd() *cobra.Command {
 // force, a failed remote terminate is reported as a warning on errOut and the
 // local record is removed anyway (the `rm --force` behaviour).
 func removeLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient, force bool, errOut io.Writer) error {
+	if lifecycle != nil && !force {
+		return boxops.Remove(ctx, box, st, lifecycle)
+	}
 	if lifecycle != nil {
-		if termErr := lifecycle.Terminate(ctx, box); termErr != nil {
-			if force || isAlreadyGoneError(termErr) {
-				if !isAlreadyGoneError(termErr) {
-					fmt.Fprintf(errOut, "Warning: remote terminate of %q failed (%v); removing local record due to --force\n", box.Name, termErr)
-				}
-			} else {
-				return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, termErr)
-			}
+		if err := lifecycle.Terminate(ctx, box); err != nil && !boxops.IsGone(err) {
+			fmt.Fprintf(errOut, "Warning: remote terminate of %q failed (%v); removing local record due to --force\n", box.Name, err)
 		}
 	}
-
-	if err := st.DeleteBox(ctx, box.Name); err != nil {
-		return err
-	}
-	if knownHostsPath, khErr := types.KnownHostsPath(); khErr == nil {
-		_ = ssh.RemoveKnownHost(knownHostsPath, box.SSHHost())
-	}
-	_ = st.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("sandbox=%s", box.SandboxID))
-	return nil
-}
-
-func isAlreadyGoneError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, types.ErrBoxNotFound) || errors.Is(err, types.ErrSandboxStopped) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not found") || strings.Contains(msg, "notfound") || strings.Contains(msg, "already terminated")
+	return boxops.Forget(ctx, box, st)
 }
