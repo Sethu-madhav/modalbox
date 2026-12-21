@@ -48,7 +48,7 @@ type costOutput struct {
 	Notes     []string         `json:"notes"`
 }
 
-const estimateNote = "List-price estimates for boxes running now, not amounts billed by Modal."
+const estimateNote = "List-price estimates for boxes running now, not amounts billed by Modal. They count the GPU and the CPU/memory the profile reserves; usage above that (all CPU/memory for gpu boxes) is billed on top."
 
 func newCostCmd() *cobra.Command {
 	var (
@@ -348,4 +348,5 @@ func printCostEstimates(out io.Writer, est costEstimates, boxes []*types.Box, no
 	} else {
 		fmt.Fprintf(out, "Est. total: ~$%.2f/hr\n", est.TotalRateUSDPerHour)
 	}
+	fmt.Fprintf(out, "List prices as of %s; CPU/memory used above what the profile reserves is billed on top (gpu boxes reserve none).\n", types.PriceTableDate)
 }

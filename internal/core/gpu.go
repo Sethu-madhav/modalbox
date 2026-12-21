@@ -132,8 +132,8 @@ func modalGPUFamilyFromName(name string) string {
 		return "T4"
 	case "L4":
 		return "L4"
-	case "A10G":
-		return "A10G"
+	case "A10", "A10G":
+		return fields[0]
 	case "L40S":
 		return "L40S"
 	case "A100":

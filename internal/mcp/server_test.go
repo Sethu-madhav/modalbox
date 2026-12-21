@@ -1118,8 +1118,8 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	if summary.RepoURL != "https://github.com/acme/ml-repo.git" {
 		t.Fatalf("RepoURL = %q, want repo url", summary.RepoURL)
 	}
-	if summary.EstimatedHourlyUSD != 0.80 {
-		t.Fatalf("EstimatedHourlyUSD = %v, want 0.80", summary.EstimatedHourlyUSD)
+	if summary.EstimatedHourlyUSD != 0.7416 {
+		t.Fatalf("EstimatedHourlyUSD = %v, want 0.7416", summary.EstimatedHourlyUSD)
 	}
 
 	lc.mu.Lock()

@@ -156,7 +156,7 @@ func newPauseCmd() *cobra.Command {
 
 			fmt.Fprintf(out, "Paused box %q ($0/hr idle).\n", updated.Name)
 			if updated.SnapshotImageID != "" {
-				fmt.Fprintf(out, "  Snapshot: %s\n", updated.SnapshotImageID)
+				fmt.Fprintf(out, "  Snapshot: %s\n", formatPauseSnapshot(updated))
 			}
 			return nil
 		},
@@ -192,6 +192,15 @@ func pauseLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycl
 		_ = st.LogEvent(ctx, updated.Name, types.EventPaused, detail)
 	}
 	return updated, nil
+}
+
+// formatPauseSnapshot names a paused box's snapshot and says when Modal deletes
+// it, if it does.
+func formatPauseSnapshot(box *types.Box) string {
+	if box.IsPersistent() || !box.SnapshotIsFinal() || box.SnapshotInfo.NoExpiry {
+		return box.SnapshotImageID
+	}
+	return fmt.Sprintf("%s (expires %s; to keep the box longer, wake it and pause it again)", box.SnapshotImageID, types.FormatImageExpiry(box.SnapshotInfo))
 }
 
 func runPauseAll(ctx context.Context, cfg *types.Config, out, errOut io.Writer) error {
@@ -274,7 +283,7 @@ func pauseAllBoxes(
 		pausedCount++
 		fmt.Fprintf(out, "Paused box %q ($0/hr idle).\n", updated.Name)
 		if updated.SnapshotImageID != "" {
-			fmt.Fprintf(out, "  Snapshot: %s\n", updated.SnapshotImageID)
+			fmt.Fprintf(out, "  Snapshot: %s\n", formatPauseSnapshot(updated))
 		}
 	}
 

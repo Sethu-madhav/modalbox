@@ -1,0 +1,202 @@
+package types
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// ImageKind says how a snapshot image came to exist.
+type ImageKind string
+
+const (
+	// ImageKindPause is the image `modalbox pause` takes before terminating a
+	// snapshot-backed box.
+	ImageKindPause ImageKind = "pause"
+	// ImageKindSaved is an image taken from a live box, for example by
+	// `modalbox snapshot` or `modalbox fork`.
+	ImageKindSaved ImageKind = "saved"
+	// ImageKindExit is the image Modal takes itself when a sandbox exits
+	// (enable_exit_snapshot). modalbox cannot choose its lifetime.
+	ImageKindExit ImageKind = "exit"
+)
+
+// ModalDefaultImageTTL is how long Modal keeps snapshot images unless told
+// otherwise. It is the Go SDK v0.12.0 default for SnapshotFilesystem, which
+// modalbox used before it asked for images without an expiry, and the retention
+// Modal's documentation gives for exit snapshots.
+const ModalDefaultImageTTL = 30 * 24 * time.Hour
+
+// SnapshotExpiryWarnWindow is how long before an expiry modalbox warns.
+const SnapshotExpiryWarnWindow = 7 * 24 * time.Hour
+
+// ImageInfo is what modalbox knows about a snapshot image on Modal. Modal has
+// no API to list snapshots or read their expiry, so this is recorded when the
+// image is taken. Images without a record have a nil *ImageInfo; zero times
+// mean "unknown".
+type ImageInfo struct {
+	ImageID   string    `json:"image_id"`
+	Kind      ImageKind `json:"kind"`
+	SandboxID string    `json:"sandbox_id,omitempty"` // sandbox the image was taken from
+	CreatedAt time.Time `json:"created_at,omitzero"`
+	// ExpiresAt is when Modal deletes the image. For ImageKindExit it is the
+	// earliest possible time: the sandbox exited at some point after it was
+	// last seen active.
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	NoExpiry  bool      `json:"no_expiry,omitempty"`
+}
+
+// SnapshotImageStore is implemented by stores that keep a local record of the
+// snapshot images modalbox knows about. It is separate from Store, and optional.
+type SnapshotImageStore interface {
+	// RecordSnapshotImage saves info. The first record of an image wins.
+	RecordSnapshotImage(ctx context.Context, info *ImageInfo) error
+	// ForgetSnapshotImage drops the record of an image deleted from Modal.
+	ForgetSnapshotImage(ctx context.Context, imageID string) error
+	// AdoptSnapshotImage records info and makes it the snapshot of box, unless
+	// box was changed in the meantime (other sandbox or other snapshot).
+	AdoptSnapshotImage(ctx context.Context, box *Box, info *ImageInfo) (adopted bool, err error)
+}
+
+// TTLSnapshotter is an optional LifecycleClient capability: a snapshot of a
+// live box that Modal deletes after ttl.
+type TTLSnapshotter interface {
+	SnapshotWithTTL(ctx context.Context, box *Box, ttl time.Duration) (string, error)
+}
+
+// ImageDeleter is an optional LifecycleClient capability: permanently deleting
+// a snapshot image on Modal. Deleting an image that is already gone succeeds.
+type ImageDeleter interface {
+	DeleteImage(ctx context.Context, imageID string) error
+}
+
+// SnapshotIsFinal reports whether SnapshotImageID holds the last state of the
+// box's current sandbox. It is false while the box runs, when the sandbox exited
+// by itself and its exit snapshot was not picked up yet, and when nothing is
+// recorded about the image.
+func (b *Box) SnapshotIsFinal() bool {
+	if b == nil || b.SnapshotInfo == nil || b.SnapshotImageID == "" {
+		return false
+	}
+	info := b.SnapshotInfo
+	return info.ImageID == b.SnapshotImageID && info.Kind != ImageKindSaved &&
+		info.SandboxID != "" && info.SandboxID == b.SandboxID
+}
+
+// imageExpiry is the best known expiry of an image. A zero At with Never unset
+// means unknown.
+type imageExpiry struct {
+	At    time.Time
+	Exact bool
+	Never bool
+}
+
+// expiryOf derives an expiry from info. Without a usable record it assumes
+// Modal's default retention from latestCreated, the latest time the image can
+// have been created.
+func expiryOf(info *ImageInfo, latestCreated time.Time) imageExpiry {
+	switch {
+	case info != nil && info.NoExpiry:
+		return imageExpiry{Never: true}
+	case info != nil && !info.ExpiresAt.IsZero():
+		return imageExpiry{At: info.ExpiresAt, Exact: info.Kind != ImageKindExit}
+	case !latestCreated.IsZero():
+		return imageExpiry{At: latestCreated.Add(ModalDefaultImageTTL)}
+	}
+	return imageExpiry{}
+}
+
+// problem describes an expiry that has passed or is within the warning window,
+// or returns "".
+func (e imageExpiry) problem(now time.Time) (text string, past bool) {
+	if e.Never || e.At.IsZero() || e.At.Sub(now) > SnapshotExpiryWarnWindow {
+		return "", false
+	}
+	day := e.At.UTC().Format("2006-01-02")
+	past = !now.Before(e.At)
+	switch {
+	case e.Exact && past:
+		return "expired on " + day, past
+	case e.Exact:
+		return "expires on " + day, past
+	case past:
+		return "has probably expired (Modal keeps it 30 days, until about " + day + ")", past
+	default:
+		return "may expire around " + day + " (Modal keeps it 30 days)", past
+	}
+}
+
+func boxSnapshotExpiry(box *Box) imageExpiry {
+	info := box.SnapshotInfo
+	if info != nil && box.SandboxID != "" && !box.SnapshotIsFinal() {
+		// The sandbox exited by itself after this image was taken. What wake
+		// will use is Modal's exit snapshot, about which nothing is recorded.
+		info = nil
+	}
+	return expiryOf(info, box.LastActiveAt)
+}
+
+// BoxSnapshotWarning returns a warning when a paused box depends on a snapshot
+// image that expires within SnapshotExpiryWarnWindow or already has, and ""
+// otherwise. Native persistent boxes do not depend on a snapshot image.
+func BoxSnapshotWarning(box *Box, now time.Time) string {
+	if box == nil || box.Status == StatusRunning || box.IsPersistent() || strings.TrimSpace(box.SnapshotImageID) == "" {
+		return ""
+	}
+	text, past := boxSnapshotExpiry(box).problem(now)
+	if text == "" {
+		return ""
+	}
+	if past {
+		return fmt.Sprintf("box %q: its pause snapshot %s %s. Try `modalbox wake %s`; if that fails, the box cannot be recovered.", box.Name, box.SnapshotImageID, text, box.Name)
+	}
+	return fmt.Sprintf("box %q: its pause snapshot %s %s. To keep the box, run `modalbox wake %s` and then `modalbox pause %s`.", box.Name, box.SnapshotImageID, text, box.Name, box.Name)
+}
+
+// SavedSnapshotWarning is BoxSnapshotWarning for a saved snapshot.
+func SavedSnapshotWarning(snap *Snapshot, now time.Time) string {
+	if snap == nil {
+		return ""
+	}
+	text, past := expiryOf(snap.ImageInfo, snap.CreatedAt).problem(now)
+	if text == "" {
+		return ""
+	}
+	if past {
+		return fmt.Sprintf("saved snapshot %q %s. Take a new one from a running box with `modalbox snapshot <box>`, then `modalbox snapshot rm %s`.", snap.ID, text, snap.ID)
+	}
+	return fmt.Sprintf("saved snapshot %q %s. To keep it, start a box with `modalbox up <new-box> --from %s` and run `modalbox snapshot <new-box>`.", snap.ID, text, snap.ID)
+}
+
+// SnapshotWarnings collects the expiry warnings for boxes and saved snapshots.
+func SnapshotWarnings(boxes []*Box, snaps []*Snapshot, now time.Time) []string {
+	var out []string
+	for _, b := range boxes {
+		if w := BoxSnapshotWarning(b, now); w != "" {
+			out = append(out, w)
+		}
+	}
+	for _, s := range snaps {
+		if w := SavedSnapshotWarning(s, now); w != "" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// FormatImageExpiry renders what is recorded about an image's expiry: "never",
+// a date, "~" and a date for exit snapshots, or "unknown".
+func FormatImageExpiry(info *ImageInfo) string {
+	e := expiryOf(info, time.Time{})
+	switch {
+	case e.Never:
+		return "never"
+	case e.At.IsZero():
+		return "unknown"
+	case e.Exact:
+		return e.At.UTC().Format("2006-01-02 15:04Z")
+	default:
+		return "~" + e.At.UTC().Format("2006-01-02")
+	}
+}

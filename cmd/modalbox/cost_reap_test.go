@@ -126,7 +126,7 @@ func TestRunCostTextAndJSON(t *testing.T) {
 		"BOX", "BILLED", "render", "$3.20", "A10G $3.00, CPU $0.20",
 		"gone (not in local state)", "(untagged)", "<$0.01", "TOTAL", "$3.70",
 		"Running now (estimate from list prices, not billed)",
-		"<=$1.10/hr", "Est. total: up to ~$1.10/hr",
+		"<=$0.99/hr", "Est. total: up to ~$0.99/hr",
 		"persistent (sx-) boxes",
 	} {
 		if !strings.Contains(text, want) {
@@ -165,7 +165,7 @@ func TestRunCostTextAndJSON(t *testing.T) {
 	if decoded.Billed.Total != "3.701000" || len(decoded.Billed.Groups) != 3 || decoded.Billed.Groups[2].Tags[core.TagBox] != nil {
 		t.Fatalf("json billed = %+v", decoded.Billed)
 	}
-	if len(decoded.Estimates.Boxes) != 1 || !decoded.Estimates.Boxes[0].UpperBound || decoded.Estimates.Boxes[0].Rate != 1.10 || !strings.Contains(decoded.Estimates.Note, "not amounts billed") {
+	if len(decoded.Estimates.Boxes) != 1 || !decoded.Estimates.Boxes[0].UpperBound || decoded.Estimates.Boxes[0].Rate != 0.99 || !strings.Contains(decoded.Estimates.Note, "not amounts billed") {
 		t.Fatalf("json estimates = %+v", decoded.Estimates)
 	}
 
@@ -378,8 +378,8 @@ func TestRenderBoxListGPUListAndTags(t *testing.T) {
 	}
 	text := buf.String()
 	for _, want := range []string{
-		"TAGS", "run=r1,team=vfx", "L4,A10G,A100", "<=$2.10/hr (up 5m)", "A10G (of L4,A10G)", "~$1.10/hr (up 5m)", "T4",
-		"est. up to ~$3.20/hr (1 with a GPU preference list whose granted type is unknown",
+		"TAGS", "run=r1,team=vfx", "L4,A10G,A100", "<=$2.19/hr (up 5m)", "A10G (of L4,A10G)", "~$0.99/hr (up 5m)", "T4",
+		"est. up to ~$3.18/hr (1 with a GPU preference list whose granted type is unknown",
 		"see 'modalbox cost' for what Modal billed",
 	} {
 		if !strings.Contains(text, want) {
@@ -422,7 +422,7 @@ func TestRenderBoxStatusGPUListAndTags(t *testing.T) {
 	if err := renderBoxStatus(&buf, box, nil, cfg, false, now); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"preference L4 > A10G (granted type unknown; estimates are an upper bound)", "Est. Rate:    <=$1.10/hr", "list-price estimate, not billed", "Tags:         team=vfx"} {
+	for _, want := range []string{"preference L4 > A10G (granted type unknown; estimates are an upper bound)", "Est. Rate:    <=$0.99/hr", "list-price estimate, not billed", "Tags:         team=vfx"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("status output missing %q\n%s", want, buf.String())
 		}

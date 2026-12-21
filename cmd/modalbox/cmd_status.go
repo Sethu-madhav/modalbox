@@ -50,6 +50,7 @@ func newStatusCmd() *cobra.Command {
 			}
 
 			var events []*types.Event
+			var snaps []*types.Snapshot
 			if st != nil {
 				// Refresh live status from Modal if credentials are available.
 				if _, credErr := core.ResolveCredentials(cfg); credErr == nil {
@@ -65,13 +66,23 @@ func newStatusCmd() *cobra.Command {
 								box.Status = liveStatus
 								box.LastActiveAt = lastActive
 							}
+							// A refresh can also record a new snapshot for the box.
+							if latest, getErr := st.GetBox(ctx, box.Name); getErr == nil {
+								box = latest
+							}
 						}
 					}
 				}
 				events, _ = st.ListEvents(ctx, box.Name, 10)
+				snaps, _ = st.ListSnapshots(ctx, box.Name)
 			}
 
-			return renderBoxStatus(cmd.OutOrStdout(), box, events, cfg, asJSON, time.Now().UTC())
+			now := time.Now().UTC()
+			if err := renderBoxStatus(cmd.OutOrStdout(), box, events, cfg, asJSON, now); err != nil {
+				return err
+			}
+			printSnapshotWarnings(cmd.ErrOrStderr(), []*types.Box{box}, snaps, now)
+			return nil
 		},
 	}
 
@@ -115,11 +126,17 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	fmt.Fprintf(w, "Sandbox ID:   %s\n", box.SandboxID)
 	fmt.Fprintf(w, "Profile:      %s (runtime: %s)\n", box.Profile, box.Runtime)
 	fmt.Fprintf(w, "Persistence:  %s\n", persistence)
+	if !box.IsPersistent() && box.SnapshotImageID != "" {
+		fmt.Fprintf(w, "Snapshot:     %s (expires: %s)\n", box.SnapshotImageID, types.FormatImageExpiry(box.SnapshotInfo))
+	}
 	fmt.Fprintf(w, "GPU:          %s\n", gpu)
 	if box.Status == types.StatusRunning {
 		fmt.Fprintf(w, "Est. Rate:    %s (list-price estimate, not billed)\n", types.FormatBurnEstimate(box, now))
 	}
 	fmt.Fprintf(w, "Idle Timeout: %s\n", formatDurationShort(box.IdleSecs))
+	if box.SessionSecs > 0 {
+		fmt.Fprintf(w, "Max Session:  %s\n", formatDurationShort(box.SessionSecs))
+	}
 	fmt.Fprintf(w, "Services:     %s\n", services)
 	if len(box.Volumes) > 0 {
 		fmt.Fprintf(w, "Volumes:      %s\n", formatVolumeMounts(box.Volumes))
