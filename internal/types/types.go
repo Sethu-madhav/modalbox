@@ -117,6 +117,7 @@ var (
 	ErrBoxExists        = errors.New("box already exists")
 	ErrSnapshotNotFound = errors.New("snapshot not found")
 	ErrSnapshotExists   = errors.New("snapshot already exists")
+	ErrSnapshotExpired  = errors.New("snapshot expired or was deleted")
 	ErrInvalidProfile   = errors.New("invalid profile")
 	ErrInvalidConfig    = errors.New("invalid configuration")
 	ErrAuthRequired     = errors.New("modal credentials not found")
@@ -160,6 +161,9 @@ type Snapshot struct {
 	BoxName   string    `json:"box_name"`
 	Note      string    `json:"note,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// ImageInfo is what is known about the image's lifetime, nil when nothing
+	// is recorded. Stores fill it on read; it is ignored on write.
+	ImageInfo *ImageInfo `json:"image_info,omitempty"`
 }
 
 // Box is the persisted state of a modalbox devbox stored in SQLite.
@@ -193,6 +197,14 @@ type Box struct {
 	// marker tags (see core.SystemTagKeys) on top of these at create time and
 	// again whenever a snapshot-backed box is recreated on wake.
 	Tags map[string]string `json:"tags,omitempty"`
+	// SnapshotInfo is what is known about SnapshotImageID, nil when nothing is
+	// recorded (for example for boxes paused by an older modalbox). Stores fill
+	// it on read; it is ignored on write.
+	SnapshotInfo *ImageInfo `json:"snapshot_info,omitempty"`
+	// SourceImageID is the Modal image (im-...) the box's sandbox was started
+	// from, when it was started from one: `--from`, `fork`, or a wake from a
+	// pause snapshot. Empty when unknown, including for older boxes.
+	SourceImageID string `json:"source_image_id,omitempty"`
 }
 
 // GPUPreferences returns the box's GPU request as an ordered preference list

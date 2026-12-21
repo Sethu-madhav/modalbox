@@ -44,7 +44,9 @@ type sandboxHandle interface {
 	Poll(ctx context.Context) (*int, error)
 	Terminate(ctx context.Context, wait bool) (int, error)
 	Tunnels(ctx context.Context, timeout time.Duration) (map[int]string, error)
-	SnapshotFilesystem(ctx context.Context) (string, error)
+	// SnapshotFilesystem takes an image that Modal deletes after ttl, or never
+	// with modal.NoExpiryTTL.
+	SnapshotFilesystem(ctx context.Context, ttl time.Duration) (string, error)
 	ExperimentalGetExitSnapshot(ctx context.Context, timeout time.Duration) (string, error)
 	Exec(ctx context.Context, cmd []string, params *modal.SandboxExecParams) (*types.ExecPipes, error)
 }
@@ -221,8 +223,12 @@ func (s *modalSDKSandbox) Tunnels(ctx context.Context, timeout time.Duration) (m
 	return out, nil
 }
 
-func (s *modalSDKSandbox) SnapshotFilesystem(ctx context.Context) (string, error) {
-	img, err := s.sb.SnapshotFilesystem(ctx, nil)
+func (s *modalSDKSandbox) SnapshotFilesystem(ctx context.Context, ttl time.Duration) (string, error) {
+	if ttl == 0 {
+		// The SDK would silently turn zero into a hard 30-day cutoff.
+		ttl = modal.NoExpiryTTL
+	}
+	img, err := s.sb.SnapshotFilesystem(ctx, &modal.SandboxSnapshotFilesystemParams{TTL: ttl})
 	if err != nil {
 		return "", err
 	}
@@ -537,7 +543,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 			sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		}
 		if err != nil {
-			return nil, err
+			return nil, sourceImageError(err, imgSpec.ImageID)
 		}
 		if limitsRejected {
 			c.noteSessionLimitsRejected(ctx, resolved)
@@ -547,7 +553,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	} else {
 		sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		if err != nil {
-			return nil, err
+			return nil, sourceImageError(err, imgSpec.ImageID)
 		}
 	}
 
@@ -603,6 +609,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		LastActiveAt:  now,
 		GPUGranted:    gpuGranted,
 		Tags:          cloneStringMap(resolved.Tags),
+		SourceImageID: imgSpec.ImageID,
 	}
 	return box, nil
 }
@@ -1019,6 +1026,11 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 }
 
 func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBackend, cur *types.Box) (*types.Box, error) {
+	// olderImageID and olderInfo are the box's snapshot before an exit snapshot
+	// replaced it.
+	var olderImageID string
+	var olderInfo *types.ImageInfo
+	var exited sandboxHandle // cur's previous sandbox, if Modal still knows it
 	if cur.SandboxID != "" {
 		stop := timing.Start(ctx, "ensure.get_sandbox")
 		sb, err := backend.GetSandbox(ctx, cur.SandboxID)
@@ -1055,21 +1067,27 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 			if pollErr != nil && !isNotFoundError(pollErr) {
 				return nil, fmt.Errorf("poll gpu sandbox %s: %w", cur.SandboxID, pollErr)
 			}
+			exited = sb
 			// The existing GPU sandbox has exited (for example after hitting
 			// its 5-10m auto-idle timeout). Prefer its automatic exit snapshot
-			// when available so work survives idle stops.
-			stop = timing.Start(ctx, "ensure.exit_snapshot")
-			exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout)
-			stop()
-			if snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
-				trimmed := strings.TrimSpace(exitSnapID)
-				if trimmed != cur.SnapshotImageID {
-					cur.SnapshotImageID = trimmed
-					cur.Status = types.StatusPaused
-					_ = c.persistBox(ctx, cur)
+			// when available so work survives idle stops. A box that `pause`
+			// stopped also has an exit snapshot, but Modal deletes that one
+			// after 30 days while the pause snapshot is kept, so it is not used.
+			if !cur.SnapshotIsFinal() {
+				stop = timing.Start(ctx, "ensure.exit_snapshot")
+				exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout)
+				stop()
+				if snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
+					trimmed := strings.TrimSpace(exitSnapID)
+					if trimmed != cur.SnapshotImageID {
+						olderImageID, olderInfo = cur.SnapshotImageID, cur.SnapshotInfo
+						c.setSnapshot(ctx, cur, exitImageInfo(trimmed, cur))
+						cur.Status = types.StatusPaused
+						_ = c.persistBox(ctx, cur)
+					}
+				} else if snapErr != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
-			} else if snapErr != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
 			}
 		} else if !isNotFoundError(err) {
 			return nil, fmt.Errorf("load gpu sandbox %s: %w", cur.SandboxID, err)
@@ -1139,9 +1157,29 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 
 	stop := timing.Start(ctx, "ensure.recreate")
 	newSB, err := createV1SandboxWithFallback(ctx, backend, req)
+	if isImageGoneError(err, cur.SnapshotImageID) && exited != nil && cur.SnapshotIsFinal() {
+		// The pause snapshot is gone, but Modal also took an exit snapshot
+		// when pause terminated the sandbox, and may still have it.
+		if id, snapErr := exited.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && id != "" && id != cur.SnapshotImageID {
+			req.Image.ImageID = id
+			if sb, retryErr := createV1SandboxWithFallback(ctx, backend, req); retryErr == nil {
+				newSB, err = sb, nil
+				c.setSnapshot(ctx, cur, exitImageInfo(id, cur))
+			}
+		}
+	}
 	stop()
 	if err != nil {
-		return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w", cur.SnapshotImageID, err)
+		goneImageID := cur.SnapshotImageID
+		if !isImageGoneError(err, goneImageID) {
+			return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w", goneImageID, err)
+		}
+		goneErr := wakeImageGoneError(cur, cur.SnapshotInfo, goneImageID, olderImageID, time.Now(), err)
+		if olderImageID != "" {
+			cur.SnapshotImageID, cur.SnapshotInfo = olderImageID, olderInfo
+			_ = c.persistBox(ctx, cur)
+		}
+		return nil, goneErr
 	}
 
 	stop = timing.Start(ctx, "ensure.tunnels")
@@ -1160,6 +1198,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	cur.SandboxID = newSB.ID()
+	cur.SourceImageID = cur.SnapshotImageID
 	cur.TunnelURL = tunnelURLs[port]
 	cur.TunnelURLs = tunnelURLs
 	cur.Status = types.StatusRunning
@@ -1305,7 +1344,7 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout)
 		stop()
 		if snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
-			cur.SnapshotImageID = strings.TrimSpace(exitSnapID)
+			c.setSnapshot(ctx, cur, exitImageInfo(strings.TrimSpace(exitSnapID), cur))
 		} else if snapErr != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -1327,11 +1366,14 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 	}
 
 	stop = timing.Start(ctx, "pause.snapshot")
-	snapshotID, err := sb.SnapshotFilesystem(ctx)
+	requestedAt := time.Now().UTC()
+	snapshotID, err := sb.SnapshotFilesystem(ctx, modal.NoExpiryTTL)
 	stop()
 	if err != nil {
 		return nil, fmt.Errorf("snapshot gpu sandbox %s: %w", cur.SandboxID, err)
 	}
+	info := takenImageInfo(snapshotID, types.ImageKindPause, cur.SandboxID, requestedAt, modal.NoExpiryTTL)
+	c.recordImage(ctx, info)
 	stop = timing.Start(ctx, "pause.terminate")
 	_, err = sb.Terminate(ctx, true)
 	stop()
@@ -1340,6 +1382,7 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 	}
 
 	cur.SnapshotImageID = snapshotID
+	cur.SnapshotInfo = info
 	cur.Status = types.StatusPaused
 	cur.LastActiveAt = time.Now().UTC()
 	if cur.Name != "" {
@@ -1358,7 +1401,24 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 // without terminating a running sandbox. For non-persistent boxes that are already
 // paused or stopped with an existing SnapshotImageID, it checks for a newer exit
 // snapshot when available and otherwise returns the existing snapshot without waking.
+//
+// New images are kept until they are deleted. A returned exit snapshot is not:
+// Modal deletes those after 30 days.
 func (c *ModalClient) Snapshot(ctx context.Context, box *types.Box) (string, error) {
+	return c.snapshot(ctx, box, modal.NoExpiryTTL)
+}
+
+// SnapshotWithTTL is Snapshot for an image that Modal deletes after ttl. The
+// box does not adopt the image as its own snapshot, and a box that is not
+// running is refused, because its snapshot already exists.
+func (c *ModalClient) SnapshotWithTTL(ctx context.Context, box *types.Box, ttl time.Duration) (string, error) {
+	if ttl < time.Second || ttl%time.Second != 0 {
+		return "", fmt.Errorf("%w: snapshot lifetime %s must be a whole number of seconds, at least 1s", types.ErrInvalidConfig, ttl)
+	}
+	return c.snapshot(ctx, box, ttl)
+}
+
+func (c *ModalClient) snapshot(ctx context.Context, box *types.Box, ttl time.Duration) (string, error) {
 	if box == nil || (box.SandboxID == "" && box.SnapshotImageID == "") {
 		return "", fmt.Errorf("%w: box and sandbox_id or snapshot_image_id are required", types.ErrInvalidConfig)
 	}
@@ -1370,7 +1430,7 @@ func (c *ModalClient) Snapshot(ctx context.Context, box *types.Box) (string, err
 
 	if !cur.IsPersistent() && cur.SandboxID == "" {
 		if cur.SnapshotImageID != "" {
-			return cur.SnapshotImageID, nil
+			return reuseSnapshot(cur, ttl)
 		}
 		return "", fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, cur.Name)
 	}
@@ -1381,17 +1441,26 @@ func (c *ModalClient) Snapshot(ctx context.Context, box *types.Box) (string, err
 	}
 
 	if !cur.IsPersistent() {
-		return c.snapshotV1(ctx, backend, cur)
+		return c.snapshotV1(ctx, backend, cur, ttl)
 	}
-	return c.snapshotPersistent(ctx, backend, cur)
+	return c.snapshotPersistent(ctx, backend, cur, ttl)
 }
 
-func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cur *types.Box) (string, error) {
+// reuseSnapshot returns the existing snapshot of a box that is not running.
+func reuseSnapshot(box *types.Box, ttl time.Duration) (string, error) {
+	if ttl != modal.NoExpiryTTL {
+		return "", fmt.Errorf("%w: box %q is not running, so its existing snapshot %s would be used, and the lifetime of an existing image cannot be changed; run `modalbox wake %s` first or leave out the lifetime",
+			types.ErrInvalidConfig, box.Name, box.SnapshotImageID, box.Name)
+	}
+	return box.SnapshotImageID, nil
+}
+
+func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cur *types.Box, ttl time.Duration) (string, error) {
 	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
 	if err != nil {
 		if isNotFoundError(err) {
 			if cur.SnapshotImageID != "" {
-				return cur.SnapshotImageID, nil
+				return reuseSnapshot(cur, ttl)
 			}
 			return "", fmt.Errorf("%w: sandbox %s not found and has no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
 		}
@@ -1402,7 +1471,7 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 	if pollErr != nil {
 		if isNotFoundError(pollErr) {
 			if cur.SnapshotImageID != "" {
-				return cur.SnapshotImageID, nil
+				return reuseSnapshot(cur, ttl)
 			}
 			return "", fmt.Errorf("%w: sandbox %s not found and has no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
 		}
@@ -1410,10 +1479,13 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 	}
 
 	if exitCode != nil {
+		if cur.SnapshotIsFinal() {
+			return reuseSnapshot(cur, ttl)
+		}
 		if exitSnapID, snapErr := sb.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && strings.TrimSpace(exitSnapID) != "" {
 			trimmed := strings.TrimSpace(exitSnapID)
 			if trimmed != cur.SnapshotImageID {
-				cur.SnapshotImageID = trimmed
+				c.setSnapshot(ctx, cur, exitImageInfo(trimmed, cur))
 				if err := c.persistBox(ctx, cur); err != nil {
 					return "", err
 				}
@@ -1424,17 +1496,18 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 					})
 				}
 			}
-			return cur.SnapshotImageID, nil
+			return reuseSnapshot(cur, ttl)
 		} else if snapErr != nil && ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		if cur.SnapshotImageID != "" {
-			return cur.SnapshotImageID, nil
+			return reuseSnapshot(cur, ttl)
 		}
 		return "", fmt.Errorf("%w: sandbox %s has exited and has no snapshot image", types.ErrSandboxStopped, cur.SandboxID)
 	}
 
-	imgID, err := sb.SnapshotFilesystem(ctx)
+	requestedAt := time.Now().UTC()
+	imgID, err := sb.SnapshotFilesystem(ctx, ttl)
 	if err != nil {
 		return "", fmt.Errorf("snapshot sandbox %s: %w", cur.SandboxID, err)
 	}
@@ -1443,7 +1516,12 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 		return "", fmt.Errorf("snapshot sandbox %s returned empty image ID", cur.SandboxID)
 	}
 
-	cur.SnapshotImageID = imgID
+	info := takenImageInfo(imgID, types.ImageKindSaved, cur.SandboxID, requestedAt, ttl)
+	if ttl != modal.NoExpiryTTL {
+		c.recordImage(ctx, info)
+		return imgID, nil
+	}
+	c.setSnapshot(ctx, cur, info)
 	if err := c.persistBox(ctx, cur); err != nil {
 		return "", err
 	}
@@ -1456,7 +1534,7 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 	return imgID, nil
 }
 
-func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBackend, cur *types.Box) (string, error) {
+func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBackend, cur *types.Box, ttl time.Duration) (string, error) {
 	sb, err := backend.GetSandbox(ctx, cur.SandboxID)
 	if err != nil {
 		if isNotFoundError(err) {
@@ -1465,7 +1543,8 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 		return "", fmt.Errorf("load persistent sandbox %s: %w", cur.SandboxID, err)
 	}
 
-	imgID, err := sb.SnapshotFilesystem(ctx)
+	requestedAt := time.Now().UTC()
+	imgID, err := sb.SnapshotFilesystem(ctx, ttl)
 	if err != nil {
 		if isSandboxPausedError(err) {
 			boxHint := cur.Name
@@ -1484,7 +1563,12 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 		return "", fmt.Errorf("snapshot persistent sandbox %s returned empty image ID", cur.SandboxID)
 	}
 
-	cur.SnapshotImageID = imgID
+	info := takenImageInfo(imgID, types.ImageKindSaved, cur.SandboxID, requestedAt, ttl)
+	if ttl != modal.NoExpiryTTL {
+		c.recordImage(ctx, info)
+		return imgID, nil
+	}
+	c.setSnapshot(ctx, cur, info)
 	if err := c.persistBox(ctx, cur); err != nil {
 		return "", err
 	}
@@ -1576,6 +1660,9 @@ func (c *ModalClient) ExecStream(ctx context.Context, box *types.Box, cmd []stri
 }
 
 // RefreshStatus queries Modal to determine whether the box is running, paused, or stopped.
+// When a snapshot-backed box turns out to have exited by itself, its exit
+// snapshot is recorded in the store as the box's snapshot; box itself is not
+// modified.
 func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.BoxStatus, error) {
 	if box == nil {
 		return "", fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
@@ -1614,7 +1701,7 @@ func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.
 		return "", fmt.Errorf("poll sandbox %s: %w", box.SandboxID, err)
 	}
 	if exitCode != nil {
-		if !box.IsPersistent() && box.SnapshotImageID != "" {
+		if !box.IsPersistent() && (c.adoptExitSnapshot(ctx, sb, box) || box.SnapshotImageID != "") {
 			return types.StatusPaused, nil
 		}
 		return types.StatusStopped, nil
@@ -1826,6 +1913,10 @@ func cloneBox(b *types.Box) *types.Box {
 		}
 	}
 	cp.Tags = cloneStringMap(b.Tags)
+	if b.SnapshotInfo != nil {
+		info := *b.SnapshotInfo
+		cp.SnapshotInfo = &info
+	}
 	return &cp
 }
 
