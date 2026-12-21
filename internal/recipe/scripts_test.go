@@ -214,14 +214,13 @@ func TestWriteFilesArgvWritesDecodedFiles(t *testing.T) {
 	}
 }
 
-func TestArgvHelpersRunAsDevInLoginShell(t *testing.T) {
+func TestArgvHelpers(t *testing.T) {
 	setup := SetupArgv()
 	if setup[0] != "/bin/bash" || setup[5] != DefaultWorkdir || strings.Join(setup[6:], " ") != "/bin/bash -l "+SetupScriptPath() {
 		t.Errorf("SetupArgv = %q", setup)
 	}
-	batch := LoginShellArgv("/work", "echo hi")
-	if batch[5] != "/work" || strings.Join(batch[6:], "|") != "/bin/bash|-lc|echo hi" {
-		t.Errorf("LoginShellArgv = %q", batch)
+	if batch := (&Batch{Command: "echo hi"}).Argv(); strings.Join(batch, "|") != "/bin/bash|-c|echo hi" {
+		t.Errorf("Batch.Argv = %q", batch)
 	}
 	if strings.Join(InstallServiceArgv(), " ") != "/bin/bash "+InstallServiceScriptPath() {
 		t.Errorf("InstallServiceArgv = %q", InstallServiceArgv())

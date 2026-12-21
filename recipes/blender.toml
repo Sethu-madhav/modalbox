@@ -1,7 +1,8 @@
 # Blender: headless Cycles rendering on the GPU (CUDA), from the official
-# Linux build. Scenes and renders live on a Modal Volume at /work, so you can
-# upload with `modal volume put blender-work scene.blend /in/` and fetch
-# results with `modal volume get blender-work /out` without the box running.
+# Linux build. A Modal Volume is mounted at /work for scenes and assets:
+# upload with `modal volume put blender-work scene.blend /in/`, or send a small
+# scene with `modalbox run --input`. The batch command renders to the sandbox's
+# own disk (MODALBOX_OUTPUT); fetch the frames with `modalbox run --collect DIR`.
 #
 # Sources (read 2026-12-13): the Blender 5.2 release listing (5.2.5 LTS, via
 # the mirrors.ocf.berkeley.edu copy of download.blender.org, which refused
@@ -19,7 +20,7 @@
 # containers include it.
 
 name = "blender"
-description = "Blender 5.2.5 LTS for headless Cycles rendering on a GPU (CUDA); scenes and output on the blender-work Volume at /work"
+description = "Blender 5.2.5 LTS for headless Cycles rendering on a GPU (CUDA); scenes on the blender-work Volume at /work"
 status = "untested"
 status_note = "Not yet brought up on Modal. Written 2026-12-13 for Blender 5.2.5 LTS; the setup smoke render is the first real check."
 
@@ -50,22 +51,47 @@ commands = [
 ]
 
 [batch]
-# Renders every /work/in/*.blend with its own frame range, resolution and
-# samples into /work/out/<scene>/frame_####.png.
-workdir = "/work"
-output_dir = "/work/out"
+# Renders every .blend in ~/batch-in and /work/in with its own frame range,
+# resolution and samples into output_dir/<scene>/frame_####.png. With several
+# sandboxes (`modalbox run -n 4`) each renders every 4th frame of every scene;
+# this replaces the scene's own frame step. MODALBOX_ITEM (`--item NAME`)
+# names one scene, which that sandbox then renders completely.
+#
+# -s +N starts N frames after the scene's first frame and -j sets the step
+# (source/creator/creator_args.cc); both must come before -a.
+workdir = "/home/dev"
+output_dir = "/home/dev/batch-out"
 command = '''
 set -euo pipefail
 shopt -s nullglob
-scenes=(/work/in/*.blend)
-if [ "${#scenes[@]}" -eq 0 ]; then
-  echo "no .blend files in /work/in (modal volume put blender-work scene.blend /in/)" >&2
-  exit 1
+out="${MODALBOX_OUTPUT:-/home/dev/batch-out}"
+index="${MODALBOX_RUN_INDEX:-0}"
+count="${MODALBOX_RUN_COUNT:-1}"
+if [ -n "${MODALBOX_ITEM:-}" ]; then
+  index=0
+  count=1
+  scenes=()
+  for f in "$MODALBOX_ITEM" "/home/dev/batch-in/$MODALBOX_ITEM" "/work/in/$MODALBOX_ITEM"; do
+    if [ -f "$f" ]; then scenes=("$f"); break; fi
+  done
+  if [ "${#scenes[@]}" -eq 0 ]; then
+    echo "scene $MODALBOX_ITEM not found in /home/dev/batch-in or /work/in" >&2
+    exit 1
+  fi
+else
+  scenes=(/home/dev/batch-in/*.blend /work/in/*.blend)
+  if [ "${#scenes[@]}" -eq 0 ]; then
+    echo "no .blend files in /home/dev/batch-in (modalbox run --input scene.blend:/home/dev/batch-in/scene.blend) or /work/in (modal volume put blender-work scene.blend /in/)" >&2
+    exit 1
+  fi
+fi
+frames=()
+if [ "$count" -gt 1 ]; then
+  frames=(-s "+$index" -j "$count")
 fi
 for f in "${scenes[@]}"; do
   name="$(basename "$f" .blend)"
-  mkdir -p "/work/out/$name"
-  blender -b "$f" -E CYCLES -o "/work/out/$name/frame_####" -F PNG -x 1 -a -- --cycles-device CUDA --cycles-print-stats
+  mkdir -p "$out/$name"
+  blender -b "$f" -E CYCLES -o "$out/$name/frame_####" -F PNG -x 1 ${frames[@]+"${frames[@]}"} -a -- --cycles-device CUDA --cycles-print-stats
 done
-sync /work || true
 '''

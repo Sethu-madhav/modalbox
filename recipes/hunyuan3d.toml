@@ -83,13 +83,30 @@ command = "exec .venv/bin/python gradio_app.py --model_path tencent/Hunyuan3D-2.
 [batch]
 # ~/batch-in/*.png|jpg|webp -> output_dir/<name>.glb (untextured shape) and
 # <name>_textured.glb, following upstream demo.py.
+# With several sandboxes (`modalbox run -n 4`) each takes every 4th file.
+# MODALBOX_ITEM (`--item NAME`) names one file instead, but then the model is
+# loaded again for every item.
 workdir = "/home/dev/Hunyuan3D-2.1"
 output_dir = "/home/dev/batch-out"
 command = '''
 set -euo pipefail
-mkdir -p /home/dev/batch-out
+mkdir -p "${MODALBOX_OUTPUT:-/home/dev/batch-out}"
 .venv/bin/python - <<'PY'
 import glob, os, sys
+out_dir = os.environ.get("MODALBOX_OUTPUT", "/home/dev/batch-out")
+item = os.environ.get("MODALBOX_ITEM")
+if item:
+    files = [os.path.join("/home/dev/batch-in", item)]
+    if not os.path.isfile(files[0]):
+        sys.exit("no such image: " + files[0])
+else:
+    files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
+    if not files:
+        sys.exit("no images in /home/dev/batch-in")
+    files = files[int(os.environ.get("MODALBOX_RUN_INDEX", "0"))::int(os.environ.get("MODALBOX_RUN_COUNT", "1"))]
+    if not files:
+        print("fewer images than sandboxes; nothing to do here")
+        sys.exit(0)
 sys.path.insert(0, "./hy3dshape")
 sys.path.insert(0, "./hy3dpaint")
 try:
@@ -101,9 +118,6 @@ from PIL import Image
 from hy3dshape.rembg import BackgroundRemover
 from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 from textureGenPipeline import Hunyuan3DPaintPipeline, Hunyuan3DPaintConfig
-files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
-if not files:
-    sys.exit("no images in /home/dev/batch-in")
 shape = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
 conf = Hunyuan3DPaintConfig(6, 512)  # max_num_view 6-9, resolution 512 or 768
 conf.realesrgan_ckpt_path = "hy3dpaint/ckpt/RealESRGAN_x4plus.pth"
@@ -115,7 +129,7 @@ for f in files:
     image = Image.open(f)
     if image.mode == "RGB":
         image = rembg(image)
-    base = os.path.join("/home/dev/batch-out", os.path.splitext(os.path.basename(f))[0])
+    base = os.path.join(out_dir, os.path.splitext(os.path.basename(f))[0])
     mesh = shape(image=image)[0]
     mesh.export(base + ".glb")
     paint(mesh_path=base + ".glb", image_path=f, output_mesh_path=base + "_textured.glb")

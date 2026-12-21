@@ -97,19 +97,33 @@ command = "HF_HUB_OFFLINE=1 exec .venv/bin/python app.py"
 [batch]
 # ~/batch-in/*.png|jpg|webp -> output_dir/<name>.glb (README minimal example,
 # without the video preview).
+# With several sandboxes (`modalbox run -n 4`) each takes every 4th file.
+# MODALBOX_ITEM (`--item NAME`) names one file instead, but then the model is
+# loaded again for every item.
 workdir = "/home/dev/TRELLIS.2"
 output_dir = "/home/dev/batch-out"
 command = '''
 set -euo pipefail
-mkdir -p /home/dev/batch-out
+mkdir -p "${MODALBOX_OUTPUT:-/home/dev/batch-out}"
 HF_HUB_OFFLINE=1 .venv/bin/python - <<'PY'
 import glob, os, sys
+out_dir = os.environ.get("MODALBOX_OUTPUT", "/home/dev/batch-out")
+item = os.environ.get("MODALBOX_ITEM")
+if item:
+    files = [os.path.join("/home/dev/batch-in", item)]
+    if not os.path.isfile(files[0]):
+        sys.exit("no such image: " + files[0])
+else:
+    files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
+    if not files:
+        sys.exit("no images in /home/dev/batch-in")
+    files = files[int(os.environ.get("MODALBOX_RUN_INDEX", "0"))::int(os.environ.get("MODALBOX_RUN_COUNT", "1"))]
+    if not files:
+        print("fewer images than sandboxes; nothing to do here")
+        sys.exit(0)
 from PIL import Image
 import o_voxel
 from trellis2.pipelines import Trellis2ImageTo3DPipeline
-files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
-if not files:
-    sys.exit("no images in /home/dev/batch-in")
 pipeline = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
 pipeline.cuda()
 for f in files:
@@ -121,7 +135,7 @@ for f in files:
         aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]], decimation_target=1000000,
         texture_size=4096, remesh=True, remesh_band=1, remesh_project=0, verbose=True,
     )
-    out = os.path.join("/home/dev/batch-out", os.path.splitext(os.path.basename(f))[0] + ".glb")
+    out = os.path.join(out_dir, os.path.splitext(os.path.basename(f))[0] + ".glb")
     glb.export(out, extension_webp=True)
     print(out, flush=True)
 PY

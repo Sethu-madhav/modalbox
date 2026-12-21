@@ -160,12 +160,9 @@ func InstallServiceArgv() []string {
 	return []string{"/bin/bash", InstallServiceScriptPath()}
 }
 
-// LoginShellArgv runs script as dev in a login shell in workdir: the same
-// environment as an SSH session, including the image ENV recorded by recipe
-// images. Intended for the batch command (`modalbox run --recipe`).
-func LoginShellArgv(workdir, script string) []string {
-	return core.DevArgv(workdir, []string{"/bin/bash", "-lc", script})
-}
+// Argv returns the batch command as argv for core.DevArgv, which runs it as
+// dev in Workdir with the environment of an SSH session.
+func (b *Batch) Argv() []string { return []string{"/bin/bash", "-c", b.Command} }
 
 func summarize(cmd string) string {
 	line := strings.TrimSpace(cmd)

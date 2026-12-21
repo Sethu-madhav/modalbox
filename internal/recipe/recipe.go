@@ -24,6 +24,7 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 
 	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 	"github.com/Sethu-madhav/modalbox/recipes"
 )
@@ -110,9 +111,18 @@ type Service struct {
 }
 
 // Batch is the default non-interactive job for `modalbox run --recipe`.
+//
+// Command is a bash script run as dev. It writes its results to
+// $MODALBOX_OUTPUT. It can be run on several sandboxes at once: with
+// MODALBOX_ITEM set it should process that one item, otherwise its share of
+// the work given by MODALBOX_RUN_INDEX (from 0) and MODALBOX_RUN_COUNT.
 type Batch struct {
-	Command   string `toml:"command"`
-	Workdir   string `toml:"workdir"`
+	Command string `toml:"command"`
+	Workdir string `toml:"workdir"`
+	// OutputDir is the default MODALBOX_OUTPUT. As with `run --output`,
+	// modalbox owns the directory and empties it before the command runs, so
+	// it must be on the sandbox's own disk, not on a Volume
+	// (fanout.ValidateOutputDir).
 	OutputDir string `toml:"output_dir"`
 }
 
@@ -516,6 +526,9 @@ func (r *Recipe) validateBatch() error {
 	}
 	out, err := absDir("batch.output_dir", b.OutputDir)
 	if err != nil {
+		return err
+	}
+	if err := fanout.ValidateOutputDir("batch.output_dir", out, b.Workdir, r.VolumeMounts); err != nil {
 		return err
 	}
 	b.OutputDir = out
