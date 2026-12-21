@@ -21,8 +21,8 @@ var profileRegistry = map[types.ProfileName]types.Profile{
 		DefaultIdle:   types.DefaultDevIdleSecs,
 		RequiresGPU:   false,
 		Persistent:    true,
-		CPUFloor:      0.5,
-		MemoryFloorMB: 512,
+		CPUFloor:      types.DevCPUFloor,
+		MemoryFloorMB: types.DevMemoryFloorMB,
 		Description:   "Full devbox on VM runtime (native Docker, persistent filesystem, burst above floor)",
 	},
 	types.ProfileLite: {
@@ -31,8 +31,8 @@ var profileRegistry = map[types.ProfileName]types.Profile{
 		DefaultIdle:   types.DefaultLiteIdleSecs,
 		RequiresGPU:   false,
 		Persistent:    true,
-		CPUFloor:      0.25,
-		MemoryFloorMB: 256,
+		CPUFloor:      types.LiteCPUFloor,
+		MemoryFloorMB: types.LiteMemoryFloorMB,
 		Description:   "Lightweight devbox on gVisor runtime (fastest boot, lowest idle RAM, persistent filesystem)",
 	},
 	types.ProfileGPU: {

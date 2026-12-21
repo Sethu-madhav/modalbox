@@ -173,7 +173,7 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 		} else {
 			fmt.Fprintf(w, "\nActive spend: %d running box(es), est. ~$%.2f/hr (run 'modalbox pause --all' for $0/hr idle)\n", runningCount, totalRate)
 		}
-		fmt.Fprintln(w, "Estimates use list prices, not billing; see 'modalbox cost' for what Modal billed.")
+		fmt.Fprintln(w, "Estimates use "+types.PriceTableDate+" list prices, not billing, and leave out CPU/memory used above the profile floor; see 'modalbox cost' for what Modal billed.")
 	}
 	return nil
 }

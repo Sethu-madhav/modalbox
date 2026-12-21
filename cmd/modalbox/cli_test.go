@@ -275,9 +275,9 @@ func TestRenderBoxListTableAndJSON(t *testing.T) {
 	tableOut := tableBuf.String()
 	for _, want := range []string{
 		"NAME", "PROFILE", "GPU", "STATUS", "EST. RATE", "SSH HOST", "PROXY URL", "LAST ACTIVE",
-		"modalbox-api", "http://api.localhost:4321", "10m ago", "~$0.03/hr (up 10m)",
+		"modalbox-api", "http://api.localhost:4321", "10m ago", "~$0.08/hr (up 10m)",
 		"train", "A10G", "paused", "$0/hr", "modalbox-train", "2h ago",
-		"Active spend: 1 running box(es), est. ~$0.03/hr (run 'modalbox pause --all' for $0/hr idle)",
+		"Active spend: 1 running box(es), est. ~$0.08/hr (run 'modalbox pause --all' for $0/hr idle)",
 	} {
 		if !strings.Contains(tableOut, want) {
 			t.Errorf("table output missing %q\nOutput:\n%s", want, tableOut)

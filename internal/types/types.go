@@ -68,6 +68,14 @@ const (
 // SupportedGPUs lists GPU families allowed for the gpu profile.
 // Multi-GPU counts (e.g. "A100:2") and memory variants (e.g. "A100-80GB")
 // are validated by matching their base family prefix.
+//
+// Modal Go SDK v0.12.0 does not validate GPU types: it upper-cases the string
+// and lets the server decide. T4, L4, A10G, A100, A100-80GB and H100 appear as
+// GPU strings in its source; L40S and H200 only in the protobuf GPUType enum
+// (L40S and A100-40GB are also strings in the Python SDK). B200 appears in
+// neither SDK and is kept from earlier versions unconfirmed. "RTX PRO 6000" and
+// B300 are on Modal's price list but absent from both SDKs, so they are left
+// out until their spelling is confirmed.
 var SupportedGPUs = []string{
 	"T4",
 	"L4",
@@ -77,6 +85,29 @@ var SupportedGPUs = []string{
 	"H100",
 	"H200",
 	"B200",
+}
+
+// CPU and memory each profile reserves. Boxes may burst above these floors.
+const (
+	DevCPUFloor      = 0.5 // physical cores
+	DevMemoryFloorMB = 512 // MiB
+
+	LiteCPUFloor      = 0.25
+	LiteMemoryFloorMB = 256
+)
+
+// ProfileFloor returns the CPU cores and memory (MiB) that modalbox requests
+// from Modal for profile. The gpu profile requests neither, leaving Modal's
+// own defaults in place. Unknown profiles are treated as dev, the default.
+func ProfileFloor(profile ProfileName) (cpuCores float64, memoryMiB int) {
+	switch profile {
+	case ProfileGPU:
+		return 0, 0
+	case ProfileLite:
+		return LiteCPUFloor, LiteMemoryFloorMB
+	default:
+		return DevCPUFloor, DevMemoryFloorMB
+	}
 }
 
 // Sentinel errors shared across packages.
