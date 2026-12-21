@@ -1,0 +1,161 @@
+package batch
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
+)
+
+// Sandbox tracks one sandbox through create, prepare, work, collect, and
+// --after. Create and --after state lives in the embedded fanout.Member.
+type Sandbox struct {
+	*fanout.Member
+
+	PrepareError string
+	// Per-sandbox mode.
+	ExitCode     *int
+	CommandError string
+	DurationMS   int64
+	// Ran is whether the command was started.
+	Ran bool
+	// Items mode.
+	ItemsDone   int
+	ItemsFailed int
+	// Retired is set when the sandbox stopped taking items because it could
+	// no longer run commands.
+	Retired string
+
+	Output       string
+	CollectNote  string
+	CollectError string
+}
+
+func (s *Sandbox) MarshalJSON() ([]byte, error) {
+	now := time.Now()
+	return json.Marshal(struct {
+		Index        int     `json:"index"`
+		Name         string  `json:"name"`
+		SandboxID    string  `json:"sandbox_id,omitempty"`
+		Status       string  `json:"status"`
+		CreateError  string  `json:"create_error,omitempty"`
+		PrepareError string  `json:"prepare_error,omitempty"`
+		ExitCode     *int    `json:"exit_code,omitempty"`
+		CommandError string  `json:"command_error,omitempty"`
+		DurationMS   int64   `json:"duration_ms,omitempty"`
+		ItemsDone    int     `json:"items_done,omitempty"`
+		ItemsFailed  int     `json:"items_failed,omitempty"`
+		Retired      string  `json:"retired,omitempty"`
+		Output       string  `json:"output,omitempty"`
+		CollectNote  string  `json:"collect_note,omitempty"`
+		CollectError string  `json:"collect_error,omitempty"`
+		AfterError   string  `json:"after_error,omitempty"`
+		RunningSecs  float64 `json:"running_secs"`
+		EstUSD       float64 `json:"est_usd"`
+	}{
+		s.Index, s.Name, s.SandboxID, s.Status, s.CreateError, s.PrepareError, s.ExitCode, s.CommandError,
+		s.DurationMS, s.ItemsDone, s.ItemsFailed, s.Retired, s.Output, s.CollectNote, s.CollectError, s.AfterError,
+		s.RunningTime(now).Seconds(), s.EstimatedUSD(now),
+	})
+}
+
+// Result is what a run did. Its JSON form is what `modalbox run --json`
+// prints.
+type Result struct {
+	RunID          string            `json:"run_id"`
+	Mode           string            `json:"mode"`
+	Command        []string          `json:"command"`
+	Recipe         string            `json:"recipe,omitempty"`   // recipe name
+	Prepared       *Prepared         `json:"prepared,omitempty"` // the recipe snapshot the run started from
+	From           string            `json:"from,omitempty"`
+	Image          string            `json:"image,omitempty"`
+	Profile        string            `json:"profile"`
+	GPU            string            `json:"gpu,omitempty"`
+	Count          int               `json:"count"`
+	After          string            `json:"after"`
+	MaxRuntimeSecs int               `json:"max_runtime_secs"`
+	TimeoutSecs    int               `json:"timeout_secs,omitempty"`
+	Retries        int               `json:"retries,omitempty"`
+	OutputPath     string            `json:"output_path"`
+	CollectDir     string            `json:"collect_dir,omitempty"`
+	Inputs         []Input           `json:"inputs,omitempty"`
+	Tags           map[string]string `json:"tags"`
+	EstHourlyUSD   float64           `json:"est_hourly_usd"`
+	// Estimate covers every sandbox of the run, including the one that
+	// prepared the recipe if this run had to.
+	Estimate fanout.CostEstimate `json:"cost_estimate"`
+	// BilledCostCommand reports what Modal billed for the run.
+	BilledCostCommand string         `json:"billed_cost_command"`
+	BilledCostNote    string         `json:"billed_cost_note"`
+	Interrupted       bool           `json:"interrupted"`
+	OK                bool           `json:"ok"`
+	Problems          []string       `json:"problems,omitempty"`
+	Sandboxes         []*Sandbox     `json:"sandboxes"`
+	Items             []*fanout.Item `json:"items,omitempty"`
+}
+
+// problems lists everything that makes the run exit non-zero.
+func (res *Result) problems() []string {
+	var problems []string
+	if res.Interrupted {
+		problems = append(problems, "interrupted")
+	}
+	if res.Prepared != nil && res.Prepared.CleanupError != "" {
+		problems = append(problems, res.Prepared.CleanupError)
+	}
+	for _, s := range res.Sandboxes {
+		if s.CreateError != "" {
+			problems = append(problems, fmt.Sprintf("%s: create failed (%s)", s.Name, s.CreateError))
+			continue
+		}
+		switch {
+		case s.PrepareError != "":
+			problems = append(problems, fmt.Sprintf("%s: prepare failed (%s)", s.Name, s.PrepareError))
+		case s.CommandError != "":
+			problems = append(problems, fmt.Sprintf("%s: %s", s.Name, s.CommandError))
+		case s.ExitCode != nil && *s.ExitCode != 0:
+			problems = append(problems, fmt.Sprintf("%s: exit %d", s.Name, *s.ExitCode))
+		}
+		if s.Retired != "" {
+			problems = append(problems, fmt.Sprintf("%s: stopped taking items (%s)", s.Name, s.Retired))
+		}
+		if s.CollectError != "" {
+			problems = append(problems, fmt.Sprintf("%s: collect failed (%s)", s.Name, s.CollectError))
+		}
+		if s.AfterError != "" {
+			problems = append(problems, fmt.Sprintf("%s: --after %s failed (%s)", s.Name, res.After, s.AfterError))
+		}
+	}
+	for _, it := range res.Items {
+		switch it.Status {
+		case fanout.ItemFailed:
+			what := "failed"
+			if a := it.LastAttempt(); a != nil && a.ExitCode != nil {
+				what = fmt.Sprintf("exit %d", *a.ExitCode)
+			} else if a != nil && a.Error != "" {
+				what = a.Error
+			}
+			problems = append(problems, fmt.Sprintf("item #%d %q: %s after %s", it.Index, it.Value, what, fanout.Plural(len(it.Attempts), "attempt", "attempts")))
+		case fanout.ItemNotRun:
+			problems = append(problems, fmt.Sprintf("item #%d %q: not run (no sandbox left to run it)", it.Index, it.Value))
+		}
+		if it.CollectError != "" {
+			problems = append(problems, fmt.Sprintf("item #%d: collect failed (%s)", it.Index, it.CollectError))
+		}
+	}
+	return problems
+}
+
+// commandSummary renders argv on one line for progress output.
+func commandSummary(argv []string) string {
+	return truncate(strings.Join(strings.Fields(strings.Join(argv, " ")), " "), 120)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-3] + "..."
+}

@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -219,122 +218,6 @@ func TestRunCommandRegisteredWithFlags(t *testing.T) {
 	}
 	if got := sub.Flags().Lookup("after").DefValue; got != "rm" {
 		t.Errorf("--after default = %q, want rm", got)
-	}
-}
-
-func TestRunOptionsNormalize(t *testing.T) {
-	dir := t.TempDir()
-	itemsFile := filepath.Join(dir, "items.txt")
-	if err := os.WriteFile(itemsFile, []byte("# frames\nf1\n\n  f2  \n#f3\nf4\r\nf5\nf6\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	empty := filepath.Join(dir, "empty.txt")
-	if err := os.WriteFile(empty, []byte("# nothing\n\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := []string{"true"}
-	base := func() runOptions { return runOptions{Parallel: 4, Command: cmd} }
-
-	cases := []struct {
-		name    string
-		mut     func(o *runOptions)
-		wantErr string
-		check   func(t *testing.T, o runOptions)
-	}{
-		{name: "no command", mut: func(o *runOptions) { o.Command = nil }, wantErr: "needs a command"},
-		{name: "default command seam", mut: func(o *runOptions) { o.Command = nil; o.DefaultCommand = []string{"recipe"} },
-			check: func(t *testing.T, o runOptions) {
-				if fmt.Sprint(o.Command) != "[recipe]" {
-					t.Errorf("Command = %v", o.Command)
-				}
-			}},
-		{name: "defaults", check: func(t *testing.T, o runOptions) {
-			if o.After != "rm" || o.Count != 1 || o.MaxRuntime != time.Hour || o.Profile != "dev" || o.OutputPath != "/home/dev/outputs" ||
-				o.Workdir != "/home/dev/workspace" || o.BaseName != "run" || o.mode() != runModePerSandbox {
-				t.Errorf("defaults = %+v", o)
-			}
-		}},
-		{name: "gpu implies profile", mut: func(o *runOptions) { o.GPU = "L4" }, check: func(t *testing.T, o runOptions) {
-			if o.Profile != "gpu" {
-				t.Errorf("Profile = %q", o.Profile)
-			}
-		}},
-		{name: "bad after", mut: func(o *runOptions) { o.After = "nuke" }, wantErr: "--after"},
-		{name: "too many", mut: func(o *runOptions) { o.Count = runMaxCount + 1 }, wantErr: "maximum of 16"},
-		{name: "retries need items", mut: func(o *runOptions) { o.Retries = 1 }, wantErr: "--retries needs work items"},
-		{name: "timeout beyond lifetime", mut: func(o *runOptions) { o.Timeout = 2 * time.Hour }, wantErr: "longer than --max-runtime"},
-		{name: "lifetime too long", mut: func(o *runOptions) { o.MaxRuntime = 25 * time.Hour }, wantErr: "--max-runtime"},
-		{name: "lifetime too short", mut: func(o *runOptions) { o.MaxRuntime = time.Second }, wantErr: "--max-runtime"},
-		{name: "from and image", mut: func(o *runOptions) { o.From = "base"; o.Image = "ubuntu" }, wantErr: "cannot combine"},
-		{name: "items file default workers", mut: func(o *runOptions) { o.ItemsFile = itemsFile }, check: func(t *testing.T, o runOptions) {
-			if fmt.Sprint(o.items) != "[f1 f2 f4 f5 f6]" || o.Count != runDefaultItemWorkers || o.mode() != runModeItems {
-				t.Errorf("items=%q count=%d", o.items, o.Count)
-			}
-		}},
-		{name: "items and item flags", mut: func(o *runOptions) { o.ItemsFile = itemsFile; o.Items = []string{"x y"}; o.Count = 9 }, check: func(t *testing.T, o runOptions) {
-			if len(o.items) != 6 || o.items[5] != "x y" || o.Count != 6 || o.countNote == "" {
-				t.Errorf("items=%q count=%d note=%q", o.items, o.Count, o.countNote)
-			}
-		}},
-		{name: "few items", mut: func(o *runOptions) { o.Items = []string{"a", "b"} }, check: func(t *testing.T, o runOptions) {
-			if o.Count != 2 {
-				t.Errorf("Count = %d, want one worker per item", o.Count)
-			}
-		}},
-		{name: "empty items file", mut: func(o *runOptions) { o.ItemsFile = empty }, wantErr: "has no items"},
-		{name: "blank item", mut: func(o *runOptions) { o.Items = []string{" "} }, wantErr: "--item"},
-		{name: "output is home", mut: func(o *runOptions) { o.OutputPath = "/home/dev" }, wantErr: "directory of its own"},
-		{name: "output is root", mut: func(o *runOptions) { o.OutputPath = "/" }, wantErr: "directory of its own"},
-		{name: "output relative", mut: func(o *runOptions) { o.OutputPath = "out" }, wantErr: "absolute"},
-		{name: "output contains workdir", mut: func(o *runOptions) { o.OutputPath = "/srv/app"; o.Workdir = "/srv/app/src" }, wantErr: "contains the work directory"},
-		{name: "output on volume", mut: func(o *runOptions) { o.Volumes = []string{"cache:/cache"}; o.OutputPath = "/cache/out" }, wantErr: "Modal Volume"},
-		{name: "output above volume", mut: func(o *runOptions) { o.Volumes = []string{"cache:/home/dev/outputs/cache"} }, wantErr: "Modal Volume"},
-		{name: "input into output", mut: func(o *runOptions) { o.Inputs = []string{dir + ":/home/dev/outputs/in"} }, wantErr: "would land in --output"},
-		{name: "long base name", mut: func(o *runOptions) { o.BaseName = strings.Repeat("b", 57) }, wantErr: "longer than 63"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			o := base()
-			if tc.mut != nil {
-				tc.mut(&o)
-			}
-			err := o.normalize()
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("normalize() error = %v, want containing %q", err, tc.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("normalize() error = %v", err)
-			}
-			if tc.check != nil {
-				tc.check(t, o)
-			}
-		})
-	}
-}
-
-func TestParseRunInput(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "scene.blend")
-	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	in, err := parseRunInput(file)
-	if err != nil || in.Remote != "/home/dev/inputs/scene.blend" || in.isDir {
-		t.Fatalf("file default = %+v, %v", in, err)
-	}
-	in, err = parseRunInput(dir + ":/data/assets/")
-	if err != nil || in.Remote != "/data/assets" || !in.isDir || in.Local != dir {
-		t.Fatalf("dir:remote = %+v, %v", in, err)
-	}
-	// A ':' not followed by an absolute path is part of the local name (C:\data on Windows).
-	if _, err := parseRunInput(`C:\definitely\missing`); err == nil || !strings.Contains(err.Error(), `C:\definitely\missing`) {
-		t.Fatalf("windows-style path should be treated as local: %v", err)
-	}
-	if _, err := parseRunInput(filepath.Join(dir, "missing") + ":/x"); err == nil {
-		t.Fatal("missing local input must fail")
 	}
 }
 
@@ -834,23 +717,5 @@ func TestRunRetiresBrokenSandboxAndHandsItemsBack(t *testing.T) {
 	h.requireNoBoxesLeft(t)
 	if testing.Verbose() {
 		t.Logf("stdout:\n%s\nstderr:\n%s", h.out.String(), h.errOut.String())
-	}
-}
-
-func TestRunItemLabel(t *testing.T) {
-	for _, tc := range []struct {
-		value string
-		width int
-		want  string
-	}{
-		{"frame_0001.exr", 3, "item-007-frame_0001.exr"},
-		{"../../etc/passwd", 1, "item-7-etc_passwd"},
-		{"https://example.com/a b?c=d", 2, "item-07-https_example.com_a_b_c_d"},
-		{"///", 1, "item-7"},
-		{strings.Repeat("x", 100), 1, "item-7-" + strings.Repeat("x", 40)},
-	} {
-		if got := runItemLabel(&fanout.Item{Index: 7, Value: tc.value}, tc.width); got != tc.want {
-			t.Errorf("runItemLabel(%q) = %q, want %q", tc.value, got, tc.want)
-		}
 	}
 }

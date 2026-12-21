@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/image"
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
@@ -354,7 +355,7 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 			Store:     st,
 			Lifecycle: lc,
 			Persist: func(ctx context.Context, box *types.Box, detail string, errOut io.Writer) error {
-				return persistCreatedBox(ctx, st, lc, box, detail, errOut)
+				return boxops.PersistCreated(ctx, st, lc, box, detail, errOut)
 			},
 			Pause:        deps.Pause,
 			Remove:       deps.Remove,
@@ -473,7 +474,7 @@ func forkSourceImage(ctx context.Context, st types.Store, lc types.LifecycleClie
 		return imageID, nil
 	}
 	console.Progressf("Snapshotting source box %q...", src.Name)
-	imageID, err := snapshotSourceBox(ctx, lc, src)
+	imageID, err := boxops.SnapshotSource(ctx, lc, src)
 	if err != nil {
 		_ = st.LogEvent(ctx, src.Name, types.EventError, fmt.Sprintf("fork snapshot failed: %v", err))
 		return "", err

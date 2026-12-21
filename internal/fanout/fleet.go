@@ -55,6 +55,14 @@ type Member struct {
 	// sandbox may exist remotely without a local record.
 	InterruptedEarly bool
 
+	// StartedAt is when the create returned, EndedAt when the sandbox was
+	// paused or removed (zero while it is running); HourlyUSD is its
+	// list-price rate. See EstimateCost.
+	StartedAt  time.Time
+	EndedAt    time.Time
+	HourlyUSD  float64
+	UpperBound bool
+
 	afterDone bool
 }
 
@@ -175,6 +183,7 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 		f.Console.Progressf("[%s] create failed: %v", m.Name, err)
 		return
 	}
+	m.markStarted(box, time.Now())
 	if box.RepoURL == "" {
 		box.RepoURL = m.Opts.RepoURL
 	}
@@ -189,6 +198,7 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 		m.Status = StateCreateFail
 		m.SandboxID = box.SandboxID
 		m.CreateError = err.Error()
+		m.EndedAt = time.Now()
 		f.Console.Progressf("[%s] %v (sandbox %s terminated)", m.Name, err, box.SandboxID)
 		return
 	}
@@ -254,6 +264,7 @@ func (f *Fleet) applyAfter(actx context.Context, m *Member, after string) {
 			}
 		}
 		m.Status = StatePaused
+		m.EndedAt = time.Now()
 		f.Console.Progressf("[%s] paused ($0/hr)", m.Name)
 	case AfterRm:
 		if err := f.Remove(actx, m.Box, f.Console.ErrWriter()); err != nil {
@@ -263,6 +274,7 @@ func (f *Fleet) applyAfter(actx context.Context, m *Member, after string) {
 			return
 		}
 		m.Status = StateRemoved
+		m.EndedAt = time.Now()
 		f.Console.Progressf("[%s] removed", m.Name)
 	}
 }

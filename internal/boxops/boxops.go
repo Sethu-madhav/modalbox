@@ -1,0 +1,185 @@
+// Package boxops holds the box operations that combine a Modal call with
+// local state: saving a new box, resolving --from, pausing and removing. They
+// are shared by the CLI commands and by internal/batch.
+package boxops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
+	"github.com/Sethu-madhav/modalbox/internal/types"
+)
+
+// ResolveSource resolves --from (<box|snapshot|im-...>) against local state.
+// If the source is a Modal image ID, saved snapshot, or paused/stopped box with a
+// saved SnapshotImageID, imageID is returned directly. Otherwise boxToSnapshot is
+// returned so the caller can take a live snapshot via SnapshotSource.
+func ResolveSource(ctx context.Context, from string, st types.Store) (imageID string, boxToSnapshot *types.Box, err error) {
+	from = strings.TrimSpace(from)
+	if from == "" {
+		return "", nil, nil
+	}
+	if strings.HasPrefix(from, "im-") {
+		if len(from) == len("im-") {
+			return "", nil, fmt.Errorf("%w: invalid Modal image ID %q", types.ErrInvalidConfig, from)
+		}
+		return from, nil, nil
+	}
+
+	if snap, snapErr := st.GetSnapshot(ctx, from); snapErr == nil && snap != nil {
+		imgID := strings.TrimSpace(snap.ImageID)
+		if imgID == "" {
+			return "", nil, fmt.Errorf("snapshot %q has an empty Modal image ID", snap.ID)
+		}
+		return imgID, nil, nil
+	} else if snapErr != nil && !errors.Is(snapErr, types.ErrSnapshotNotFound) {
+		return "", nil, fmt.Errorf("lookup snapshot %q: %w", from, snapErr)
+	}
+
+	boxName := types.NormalizeBoxName(from)
+	srcBox, boxErr := st.GetBox(ctx, boxName)
+	if boxErr != nil {
+		if errors.Is(boxErr, types.ErrBoxNotFound) {
+			return "", nil, fmt.Errorf("source %q not found as a saved snapshot or box", from)
+		}
+		return "", nil, fmt.Errorf("lookup source box %q: %w", boxName, boxErr)
+	}
+	if imgID := StoredSnapshotImage(srcBox); imgID != "" {
+		return imgID, nil, nil
+	}
+	return "", srcBox, nil
+}
+
+// StoredSnapshotImage returns the snapshot image a non-running box already has
+// on record (e.g. a paused GPU/V1 box, whose pause snapshots the filesystem),
+// so cloning from it does not need to wake it. It returns "" when a live
+// snapshot is required. Persistent (sx-*) boxes always need a live snapshot:
+// native pause never refreshes SnapshotImageID, so any stored image there is
+// left over from an earlier `snapshot`/`--from` and may be stale.
+func StoredSnapshotImage(box *types.Box) string {
+	if box == nil || box.Status == types.StatusRunning || box.IsPersistent() {
+		return ""
+	}
+	return strings.TrimSpace(box.SnapshotImageID)
+}
+
+// SnapshotSource takes a live filesystem snapshot of box for cloning and
+// returns its Modal image ID.
+func SnapshotSource(ctx context.Context, lifecycle types.LifecycleClient, box *types.Box) (string, error) {
+	imageID, err := lifecycle.Snapshot(ctx, box)
+	if err != nil {
+		return "", fmt.Errorf("snapshot source box %q: %w", box.Name, err)
+	}
+	imageID = strings.TrimSpace(imageID)
+	if imageID == "" {
+		return "", fmt.Errorf("snapshot source box %q returned empty image ID", box.Name)
+	}
+	return imageID, nil
+}
+
+// PersistCreated saves a freshly created box and logs its created event. If
+// the box cannot be saved, its sandbox is terminated (with a fresh bounded
+// context, so a cancelled caller context cannot skip the cleanup) so nothing
+// keeps billing without a local record.
+func PersistCreated(ctx context.Context, st types.Store, lifecycle types.LifecycleClient, box *types.Box, detail string, errOut io.Writer) error {
+	if err := st.CreateBox(ctx, box); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil {
+			fmt.Fprintf(errOut, "Warning: failed to terminate sandbox %s after state save error: %v\n", box.SandboxID, termErr)
+		}
+		cancel()
+		return fmt.Errorf("save box state: %w", err)
+	}
+	_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
+	return nil
+}
+
+// Pause parks the box at $0 and records it as paused. A caller whose user may
+// have an SSH session open closes it first (ssh.CloseControlMaster).
+func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) (*types.Box, error) {
+	updated, err := lifecycle.Pause(ctx, box)
+	if err != nil {
+		_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
+		return nil, err
+	}
+	if updated == nil {
+		updated = box
+	}
+	if updated.Status == "" {
+		updated.Status = types.StatusPaused
+	}
+	if err := st.UpdateBox(ctx, updated); err != nil {
+		return nil, fmt.Errorf("update box state: %w", err)
+	}
+	detail := fmt.Sprintf("sandbox=%s", updated.SandboxID)
+	if updated.SnapshotImageID != "" {
+		detail += " snapshot=" + updated.SnapshotImageID
+	}
+	_ = st.LogEvent(ctx, updated.Name, types.EventPaused, detail)
+	return updated, nil
+}
+
+// Remove terminates the box's sandbox (one that is already gone is fine) and
+// deletes its local record and known_hosts entry. When the terminate fails the record is kept, so the box can still be
+// found and removed later.
+func Remove(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) error {
+	if err := lifecycle.Terminate(ctx, box); err != nil && !IsGone(err) {
+		return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, err)
+	}
+	if err := st.DeleteBox(ctx, box.Name); err != nil {
+		return err
+	}
+	if knownHosts, err := types.KnownHostsPath(); err == nil {
+		_ = ssh.RemoveKnownHost(knownHosts, box.SSHHost())
+	}
+	_ = st.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("sandbox=%s", box.SandboxID))
+	return nil
+}
+
+// ParsePorts parses --port values: integers, repeated or comma-separated.
+func ParsePorts(specs []string) ([]int, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[int]struct{}, len(specs))
+	ports := make([]int, 0, len(specs))
+	for _, raw := range specs {
+		parts := strings.Split(raw, ",")
+		for _, part := range parts {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				return nil, fmt.Errorf("%w: invalid --port value %q (expected integer 1-65535)", types.ErrInvalidConfig, raw)
+			}
+			p, err := strconv.Atoi(trimmed)
+			if err != nil || p < 1 || p > 65535 {
+				return nil, fmt.Errorf("%w: invalid --port %q (must be an integer between 1 and 65535)", types.ErrInvalidConfig, trimmed)
+			}
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			ports = append(ports, p)
+		}
+	}
+	sort.Ints(ports)
+	return ports, nil
+}
+
+// IsGone reports whether err means the sandbox no longer exists on Modal.
+func IsGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, types.ErrBoxNotFound) || errors.Is(err, types.ErrSandboxStopped) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "notfound") || strings.Contains(msg, "already terminated")
+}

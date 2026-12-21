@@ -2,17 +2,15 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/image"
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
@@ -198,7 +196,7 @@ func newUpCmd() *cobra.Command {
 
 			if fromBoxToSnapshot != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Snapshotting source box %q...\n", fromBoxToSnapshot.Name)
-				snapImageID, err := snapshotSourceBox(ctx, lifecycle, fromBoxToSnapshot)
+				snapImageID, err := boxops.SnapshotSource(ctx, lifecycle, fromBoxToSnapshot)
 				if err != nil {
 					return err
 				}
@@ -230,7 +228,7 @@ func newUpCmd() *cobra.Command {
 			if rec != nil {
 				detail += " recipe=" + rec.Name
 			}
-			if err := persistCreatedBox(ctx, st, lifecycle, box, detail, cmd.ErrOrStderr()); err != nil {
+			if err := boxops.PersistCreated(ctx, st, lifecycle, box, detail, cmd.ErrOrStderr()); err != nil {
 				return err
 			}
 
@@ -267,116 +265,12 @@ func newUpCmd() *cobra.Command {
 	return cmd
 }
 
-func parsePortSpecs(specs []string) ([]int, error) {
-	if len(specs) == 0 {
-		return nil, nil
-	}
-	seen := make(map[int]struct{}, len(specs))
-	ports := make([]int, 0, len(specs))
-	for _, raw := range specs {
-		parts := strings.Split(raw, ",")
-		for _, part := range parts {
-			trimmed := strings.TrimSpace(part)
-			if trimmed == "" {
-				return nil, fmt.Errorf("%w: invalid --port value %q (expected integer 1-65535)", types.ErrInvalidConfig, raw)
-			}
-			p, err := strconv.Atoi(trimmed)
-			if err != nil || p < 1 || p > 65535 {
-				return nil, fmt.Errorf("%w: invalid --port %q (must be an integer between 1 and 65535)", types.ErrInvalidConfig, trimmed)
-			}
-			if _, dup := seen[p]; dup {
-				continue
-			}
-			seen[p] = struct{}{}
-			ports = append(ports, p)
-		}
-	}
-	sort.Ints(ports)
-	return ports, nil
-}
+func parsePortSpecs(specs []string) ([]int, error) { return boxops.ParsePorts(specs) }
 
-// resolveFromSource resolves --from (<box|snapshot|im-...>) against local state.
-// If the source is a Modal image ID, saved snapshot, or paused/stopped box with a
-// saved SnapshotImageID, imageID is returned directly. Otherwise boxToSnapshot is
-// returned so the caller can take a live snapshot via lifecycle.Snapshot.
-func resolveFromSource(ctx context.Context, from string, st types.Store) (imageID string, boxToSnapshot *types.Box, err error) {
-	from = strings.TrimSpace(from)
-	if from == "" {
-		return "", nil, nil
-	}
-	if strings.HasPrefix(from, "im-") {
-		if len(from) == len("im-") {
-			return "", nil, fmt.Errorf("%w: invalid Modal image ID %q", types.ErrInvalidConfig, from)
-		}
-		return from, nil, nil
-	}
+func storedSnapshotImage(box *types.Box) string { return boxops.StoredSnapshotImage(box) }
 
-	if snap, snapErr := st.GetSnapshot(ctx, from); snapErr == nil && snap != nil {
-		imgID := strings.TrimSpace(snap.ImageID)
-		if imgID == "" {
-			return "", nil, fmt.Errorf("snapshot %q has an empty Modal image ID", snap.ID)
-		}
-		return imgID, nil, nil
-	} else if snapErr != nil && !errors.Is(snapErr, types.ErrSnapshotNotFound) {
-		return "", nil, fmt.Errorf("lookup snapshot %q: %w", from, snapErr)
-	}
-
-	boxName := types.NormalizeBoxName(from)
-	srcBox, boxErr := st.GetBox(ctx, boxName)
-	if boxErr != nil {
-		if errors.Is(boxErr, types.ErrBoxNotFound) {
-			return "", nil, fmt.Errorf("source %q not found as a saved snapshot or box", from)
-		}
-		return "", nil, fmt.Errorf("lookup source box %q: %w", boxName, boxErr)
-	}
-	if imgID := storedSnapshotImage(srcBox); imgID != "" {
-		return imgID, nil, nil
-	}
-	return "", srcBox, nil
-}
-
-// storedSnapshotImage returns the snapshot image a non-running box already has
-// on record (e.g. a paused GPU/V1 box, whose pause snapshots the filesystem),
-// so cloning from it does not need to wake it. It returns "" when a live
-// snapshot is required. Persistent (sx-*) boxes always need a live snapshot:
-// native pause never refreshes SnapshotImageID, so any stored image there is
-// left over from an earlier `snapshot`/`--from` and may be stale.
-func storedSnapshotImage(box *types.Box) string {
-	if box == nil || box.Status == types.StatusRunning || box.IsPersistent() {
-		return ""
-	}
-	return strings.TrimSpace(box.SnapshotImageID)
-}
-
-// snapshotSourceBox takes a live filesystem snapshot of box for cloning and
-// returns its Modal image ID.
-func snapshotSourceBox(ctx context.Context, lifecycle types.LifecycleClient, box *types.Box) (string, error) {
-	imageID, err := lifecycle.Snapshot(ctx, box)
-	if err != nil {
-		return "", fmt.Errorf("snapshot source box %q: %w", box.Name, err)
-	}
-	imageID = strings.TrimSpace(imageID)
-	if imageID == "" {
-		return "", fmt.Errorf("snapshot source box %q returned empty image ID", box.Name)
-	}
-	return imageID, nil
-}
-
-// persistCreatedBox saves a freshly created box and logs its created event. If
-// the box cannot be saved, its sandbox is terminated (with a fresh bounded
-// context, so a cancelled caller context cannot skip the cleanup) so nothing
-// keeps billing without a local record.
-func persistCreatedBox(ctx context.Context, st types.Store, lifecycle types.LifecycleClient, box *types.Box, detail string, errOut io.Writer) error {
-	if err := st.CreateBox(ctx, box); err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil {
-			fmt.Fprintf(errOut, "Warning: failed to terminate sandbox %s after state save error: %v\n", box.SandboxID, termErr)
-		}
-		cancel()
-		return fmt.Errorf("save box state: %w", err)
-	}
-	_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
-	return nil
+func resolveFromSource(ctx context.Context, from string, st types.Store) (string, *types.Box, error) {
+	return boxops.ResolveSource(ctx, from, st)
 }
 
 func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {

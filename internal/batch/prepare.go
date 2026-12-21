@@ -1,0 +1,398 @@
+package batch
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
+	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
+	"github.com/Sethu-madhav/modalbox/internal/types"
+)
+
+const (
+	// snapshotMaxAge is how long a saved recipe snapshot is used. Modal
+	// deletes a filesystem snapshot 30 days after it was taken unless the
+	// snapshot call asks for something else (SandboxSnapshotFilesystemParams
+	// in SDK v0.12.0), so a day less than that never starts a run from an
+	// image that is about to disappear. Raise it together with the lifetime
+	// that core requests.
+	snapshotMaxAge = 29 * 24 * time.Hour
+
+	// prepareSlack is added to the setup timeout to give the hard lifetime of
+	// the sandbox that prepares a recipe: time to write files and snapshot.
+	prepareSlack = 15 * time.Minute
+
+	// snapshotFormat is part of the cache key. Raise it when modalbox changes
+	// in a way that makes snapshots taken by older versions unusable.
+	snapshotFormat = 1
+
+	finalizeTimeout = 5 * time.Minute
+	saveTimeout     = 30 * time.Second
+)
+
+// finalizeScript runs as root right before the snapshot. It deletes the
+// variables this sandbox was created with ($1), which can come from the user's
+// --env-file and would otherwise be in every later sandbox, and flushes the
+// Volumes ($2...), where setup typically puts model weights.
+const finalizeScript = `set -u
+rm -f -- "$1"
+shift
+for v in "$@"; do sync "$v" || true; done
+sync || true`
+
+// Prepared is a recipe whose setup is saved as a snapshot.
+type Prepared struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	Status string `json:"status"`
+	// SnapshotID names the local record: recipe-<name>-<hash>.
+	SnapshotID string `json:"snapshot_id"`
+	ImageID    string `json:"image_id"`
+	// Cached is true when the snapshot already existed.
+	Cached    bool      `json:"cached"`
+	CreatedAt time.Time `json:"created_at"`
+	// UsableUntil is when modalbox will prepare the recipe again.
+	UsableUntil time.Time `json:"usable_until"`
+	// DurationMS and Estimate describe the sandbox that prepared the recipe;
+	// zero and nil when Cached.
+	DurationMS int64                `json:"duration_ms,omitempty"`
+	Estimate   *fanout.CostEstimate `json:"cost_estimate,omitempty"`
+	// BilledCostCommand reports what Modal billed for preparing ("" when
+	// Cached).
+	BilledCostCommand string `json:"billed_cost_command,omitempty"`
+	BilledCostNote    string `json:"billed_cost_note,omitempty"`
+	// SaveError is set when the snapshot was taken but could not be recorded,
+	// so the next run will have to prepare again.
+	SaveError string `json:"save_error,omitempty"`
+	// CleanupError is set when the sandbox could not be removed and may still
+	// be billing.
+	CleanupError string `json:"cleanup_error,omitempty"`
+
+	member *fanout.Member
+}
+
+// needsPrepare reports whether the run has to start from a prepared snapshot.
+func (o *Options) needsPrepare() bool {
+	return o.recipe != nil && !o.SkipSetup && len(o.recipe.Setup.Commands) > 0
+}
+
+// Prepare makes sure opts.Recipe's setup is saved as a snapshot in local
+// state: it returns the saved one, or creates one sandbox, runs setup in it,
+// snapshots it, and removes it. Of opts it uses RunID, Recipe, Rebuild, From,
+// Image, Profile, GPU, Idle, Secrets, Volumes, EnvFile, Tags and JSON; Run
+// with the same values finds the snapshot.
+//
+// When it fails nothing is saved. The error is also non-nil, with a non-nil
+// Prepared, when the snapshot could not be recorded or the sandbox could not
+// be removed.
+func Prepare(ctx context.Context, deps Deps, opts Options) (*Prepared, error) {
+	if strings.TrimSpace(opts.Recipe) == "" {
+		return nil, invalid("no recipe given")
+	}
+	if err := opts.normalizeMachine(); err != nil {
+		return nil, err
+	}
+	if !opts.needsPrepare() {
+		return nil, invalid("recipe %s has no setup commands, so there is nothing to prepare; `modalbox run --recipe` starts straight from its image", opts.recipe.Name)
+	}
+	deps.fillDefaults()
+	runID := strings.TrimSpace(opts.RunID)
+	if runID == "" {
+		var err error
+		if runID, err = deps.NewRunID(); err != nil {
+			return nil, fmt.Errorf("generate run id: %w", err)
+		}
+	} else if !runIDPattern.MatchString(runID) {
+		return nil, invalid("run id %q must be 1-12 lowercase letters or digits", runID)
+	}
+	console := fanout.NewConsole(deps.Out, deps.ErrOut, opts.JSON)
+	console.Progressf("Recipe %q (%s): %s", opts.recipe.Name, opts.recipe.Status, opts.recipe.StatusNote)
+	p, err := prepareRecipe(ctx, deps, console, &opts, runID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case p.SaveError != "":
+		return p, errors.New(p.SaveError)
+	case p.CleanupError != "":
+		return p, errors.New(p.CleanupError)
+	}
+	return p, nil
+}
+
+// prepareCreateOpts describes the sandbox that runs the recipe's setup. It
+// has no service (Services is empty): one that is running would hold GPU
+// memory during setup, and its name would be saved in the snapshot's box
+// configuration and start it in every sandbox of every run.
+func prepareCreateOpts(ctx context.Context, deps Deps, opts *Options, runID string) (types.CreateOpts, error) {
+	c := withRunTag(deps.template(opts.create), runID)
+	c.ExtraPorts = nil
+	c.SessionSecs = int((opts.recipe.SetupTimeout + prepareSlack) / time.Second)
+	if opts.From != "" {
+		imageID, box, err := boxops.ResolveSource(ctx, opts.From, deps.Store)
+		if err != nil {
+			return c, err
+		}
+		if box != nil {
+			return c, invalid("--from %s would need a new snapshot of that box, and so a new setup, for every run; add --skip-setup if the box is already set up, or save a snapshot first (modalbox snapshot %s --name LABEL) and use --from LABEL", opts.From, box.Name)
+		}
+		c.Image, c.ImageBuild = imageID, types.ImageBuild{}
+	}
+	return c, nil
+}
+
+// snapshotKey hashes everything that decides what setup leaves on disk: the
+// machine type, the starting image, the setup commands, the service that setup
+// installs, the recipe's env as it will be seen, the Volumes (setup may put
+// weights there), and the workspace the image lives in.
+//
+// Left out on purpose: the batch section, description, ports, idle time and
+// GPU list of the recipe, so editing those does not cost another setup; and
+// --secret, --gpu and --env-file keys the recipe does not define, which setup
+// can see but which normally do not change what it installs.
+func snapshotKey(opts *Options, c types.CreateOpts, workspace string) string {
+	r := opts.recipe
+	env := make(map[string]string, len(r.Env))
+	for k := range r.Env {
+		env[k] = c.EnvVars[k]
+	}
+	volumes := make([]string, 0, len(c.Volumes))
+	for _, v := range c.Volumes {
+		volumes = append(volumes, v.MountPath+"="+v.Name)
+	}
+	sort.Strings(volumes)
+	image := c.Image
+	if c.ImageBuild.IsSet() {
+		image = ""
+	}
+	service := ""
+	if r.Service != nil {
+		service = fmt.Sprintf("%q", []string{r.Service.Command, r.Service.Workdir})
+	}
+	data, err := json.Marshal(struct {
+		Format     int
+		Name       string
+		Profile    types.ProfileName
+		Runtime    types.Runtime
+		Image      string
+		ImageBuild types.ImageBuild
+		Setup      []string
+		Service    string
+		Env        map[string]string
+		Volumes    []string
+		Secrets    []string
+		App        string
+		Workspace  string
+	}{snapshotFormat, r.Name, c.Profile, c.Runtime, image, c.ImageBuild, r.Setup.Commands, service, env, volumes, r.Box.Secrets, c.AppName, workspace})
+	if err != nil {
+		panic(err) // strings, ints and maps of strings always marshal
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+// prepareRecipe returns the saved snapshot of opts.recipe, or creates it.
+func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts *Options, runID string) (*Prepared, error) {
+	r, st := opts.recipe, deps.Store
+	c, err := prepareCreateOpts(ctx, deps, opts, runID)
+	if err != nil {
+		return nil, err
+	}
+	key := snapshotKey(opts, c, deps.Workspace)
+	p := &Prepared{Name: r.Name, Source: r.Source, Status: r.Status, SnapshotID: "recipe-" + r.Name + "-" + key}
+
+	saved, err := st.GetSnapshot(ctx, p.SnapshotID)
+	if err != nil && !errors.Is(err, types.ErrSnapshotNotFound) {
+		return nil, fmt.Errorf("look up saved snapshot %s: %w", p.SnapshotID, err)
+	}
+	why := "there is no saved snapshot of it on this machine"
+	if err == nil && saved != nil && strings.TrimSpace(saved.ImageID) != "" {
+		usableUntil := saved.CreatedAt.Add(snapshotMaxAge)
+		switch {
+		case opts.Rebuild:
+			why = "--rebuild was given"
+		case time.Now().After(usableUntil):
+			why = fmt.Sprintf("its saved snapshot from %s is too old (Modal deletes filesystem snapshots after 30 days)", saved.CreatedAt.Format("2006-01-02"))
+		default:
+			p.ImageID, p.Cached, p.CreatedAt, p.UsableUntil = saved.ImageID, true, saved.CreatedAt, usableUntil
+			console.Progressf("Using the saved snapshot %s of recipe %q (%s, prepared %s); setup is not run again.", p.SnapshotID, r.Name, p.ImageID, saved.CreatedAt.Format("2006-01-02 15:04 MST"))
+			return p, nil
+		}
+	} else {
+		saved = nil
+	}
+
+	c.Name = prepareBoxName(r.Name, key)
+	resolved, _, err := core.ResolveCreateOpts(c)
+	if err != nil {
+		return nil, fmt.Errorf("recipe %s: %w", r.Name, err)
+	}
+	// The name is the same for every prepare of this snapshot, so a second
+	// modalbox process finds the first one's box and does not pay as well.
+	if other, err := st.GetBox(ctx, c.Name); err == nil {
+		return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox process on this machine, or an earlier one was killed: box %s, created %s ago, %s. Run this again once it is done, or remove the box with `modalbox rm --force %s`",
+			types.ErrBoxExists, r.Name, other.Name, fanout.FormatDuration(time.Since(other.CreatedAt).Round(time.Second)), other.Status, other.Name)
+	} else if !errors.Is(err, types.ErrBoxNotFound) {
+		return nil, fmt.Errorf("look up box %s: %w", c.Name, err)
+	}
+
+	rate := hourlyRate(resolved)
+	machine := "profile " + string(resolved.Profile)
+	if resolved.GPU != "" {
+		machine = "GPU " + resolved.GPU
+	}
+	console.Progressf("Recipe %q must be prepared first: %s. This costs extra, once:", r.Name, why)
+	if resolved.ImageBuild.IsSet() {
+		console.Progressf("  - Modal builds the recipe's image if it is not cached. That can take a long time and is not in the estimate below.")
+	}
+	console.Progressf("  - One sandbox (%s, box %s) then runs setup for at most %s: at most ~$%.2f at the list price of $%.2f/hr.", machine, c.Name, shortDuration(r.SetupTimeout), rate*r.SetupTimeout.Hours(), rate)
+	console.Progressf("  - It is snapshotted and removed. Later runs on this machine start from the snapshot for %d days.", int(snapshotMaxAge.Hours()/24))
+
+	start := time.Now()
+	m := fanout.NewMember(0, c.Name, resolved)
+	fleet := &fanout.Fleet{
+		Deps:         deps.fleetDeps(),
+		Console:      console,
+		Members:      []*fanout.Member{m},
+		Parallel:     1,
+		Noun:         "The sandbox that prepares the recipe",
+		CreatingNote: "to prepare recipe " + r.Name,
+		CreateDetail: func(_ *fanout.Member, box *types.Box) string {
+			return fmt.Sprintf("prepare recipe %s run=%s profile=%s sandbox=%s gpu=%s", r.Name, runID, box.Profile, box.SandboxID, box.GPU)
+		},
+		InterruptGrace: deps.InterruptGrace,
+		OrphanHint:     fmt.Sprintf(" Modal ends such a sandbox by itself after %s.", shortDuration(time.Duration(c.SessionSecs)*time.Second)),
+	}
+	notCreated := errors.New("its sandbox was not created")
+	workErr := notCreated
+	fleet.Create(ctx, func(m *fanout.Member) {
+		p.ImageID, workErr = setUpAndSnapshot(ctx, deps, console, opts, m)
+	})
+	if workErr == nil {
+		// Save before teardown and despite Ctrl-C: the setup is paid for.
+		p.CreatedAt = time.Now().UTC()
+		p.UsableUntil = p.CreatedAt.Add(snapshotMaxAge)
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+		if err := saveSnapshot(sctx, st, p, c.Name, saved); err != nil {
+			p.SaveError = fmt.Sprintf("recipe %s was prepared, but its snapshot %s could not be saved in local state, so the next run prepares it again: %v", r.Name, p.ImageID, err)
+			console.Progressf("Warning: %s", p.SaveError)
+		}
+		cancel()
+	}
+	fleet.ApplyAfter(ctx, fanout.AfterRm)
+	fleet.ReportLeftovers(ctx.Err() != nil, fanout.AfterRm)
+
+	if m.AfterError != "" {
+		p.CleanupError = fmt.Sprintf("box %s, which prepared recipe %s, could not be removed and may still be billing (%s); remove it with `modalbox rm --force %s`", m.Name, r.Name, m.AfterError, m.Name)
+	}
+	if workErr != nil {
+		switch {
+		case ctx.Err() != nil:
+			workErr = errors.New(fanout.ErrInterrupted)
+		case m.CreateError != "":
+			workErr = errors.New(m.CreateError)
+		}
+		state := "Its sandbox was removed and no snapshot was saved."
+		switch {
+		case p.CleanupError != "":
+			state = "No snapshot was saved, and " + p.CleanupError + "."
+		case !m.Created():
+			state = "No snapshot was saved."
+		}
+		hint := ""
+		if m.Created() && ctx.Err() == nil {
+			hint = fmt.Sprintf(" To look into a failing setup, `modalbox up NAME --recipe %s` keeps the box, paused.", opts.Recipe)
+		}
+		return nil, fmt.Errorf("prepare recipe %s: %w. %s%s", r.Name, workErr, state, hint)
+	}
+
+	est := fanout.EstimateCost([]*fanout.Member{m}, time.Now())
+	p.member = m
+	p.Estimate = &est
+	p.DurationMS = time.Since(start).Milliseconds()
+	p.BilledCostCommand = fanout.BilledCostCommand(fanout.TagRun, runID)
+	p.BilledCostNote = fanout.BilledCostNote([]*fanout.Member{m})
+	if p.SaveError == "" {
+		console.Progressf("Recipe %q prepared in %s and saved as %s. Cost %s.", r.Name, fanout.FormatDuration(time.Since(start)), p.SnapshotID, est)
+	}
+	return p, nil
+}
+
+// prepareBoxName keeps the name within the 63 characters a box name may have.
+func prepareBoxName(recipeName, key string) string {
+	const maxRecipePart = 63 - len("prep--") - 12
+	if len(recipeName) > maxRecipePart {
+		recipeName = strings.TrimRight(recipeName[:maxRecipePart], "-")
+	}
+	return "prep-" + recipeName + "-" + key
+}
+
+// setUpAndSnapshot runs the recipe's setup in the created sandbox and
+// snapshots it.
+func setUpAndSnapshot(ctx context.Context, deps Deps, console *fanout.Console, opts *Options, m *fanout.Member) (string, error) {
+	r, lc := opts.recipe, deps.Lifecycle
+	out := console.StderrWriter(m.Name)
+	defer out.Close()
+
+	if err := r.WriteFiles(ctx, lc, m.Box, out); err != nil {
+		return "", fmt.Errorf("write recipe files into the sandbox: %w", err)
+	}
+	console.Progressf("[%s] running setup as dev (at most %s)...", m.Name, shortDuration(r.SetupTimeout))
+	if err := r.RunSetup(ctx, lc, m.Box, out); err != nil {
+		return "", fmt.Errorf("setup failed: %w", err)
+	}
+
+	argv := []string{"/bin/bash", "-c", finalizeScript, "modalbox-recipe-finalize", "/home/dev/.modalbox_env"}
+	for _, v := range m.Opts.Volumes {
+		argv = append(argv, v.MountPath)
+	}
+	fctx, cancel := context.WithTimeout(ctx, finalizeTimeout)
+	defer cancel()
+	code, stderr, err := fanout.ExecCapture(fctx, lc, m.Box, argv, nil, finalizeTimeout, out)
+	if err == nil && code != 0 {
+		err = fanout.ExitErrorWithStderr(code, stderr)
+	}
+	if err != nil {
+		return "", fmt.Errorf("clean up before the snapshot: %w", err)
+	}
+
+	console.Progressf("[%s] setup done; taking the snapshot...", m.Name)
+	imageID, err := boxops.SnapshotSource(ctx, lc, m.Box)
+	if err != nil {
+		return "", err
+	}
+	return imageID, nil
+}
+
+// saveSnapshot records p, replacing old (the outdated record with the same
+// ID, if any). If the new record cannot be written the old one is put back.
+func saveSnapshot(ctx context.Context, st types.Store, p *Prepared, boxName string, old *types.Snapshot) error {
+	if old != nil {
+		if err := st.DeleteSnapshot(ctx, old.ID); err != nil && !errors.Is(err, types.ErrSnapshotNotFound) {
+			return err
+		}
+	}
+	err := st.CreateSnapshot(ctx, &types.Snapshot{
+		ID:        p.SnapshotID,
+		ImageID:   p.ImageID,
+		BoxName:   boxName,
+		Note:      fmt.Sprintf("recipe %s after setup, for modalbox run --recipe", p.Name),
+		CreatedAt: p.CreatedAt,
+	})
+	if err != nil {
+		if old != nil {
+			_ = st.CreateSnapshot(ctx, old)
+		}
+		return err
+	}
+	_ = st.LogEvent(ctx, boxName, types.EventSnapshot, fmt.Sprintf("id=%s image=%s", p.SnapshotID, p.ImageID))
+	return nil
+}
