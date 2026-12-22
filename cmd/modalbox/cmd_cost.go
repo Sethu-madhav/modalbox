@@ -28,10 +28,13 @@ type costOptions struct {
 
 // costEstimate is the list-price estimate for one running local box.
 type costEstimate struct {
-	Name           string  `json:"name"`
-	Profile        string  `json:"profile"`
-	GPU            string  `json:"gpu,omitempty"`
-	GPUGranted     string  `json:"gpu_granted,omitempty"`
+	Name       string `json:"name"`
+	Profile    string `json:"profile"`
+	GPU        string `json:"gpu,omitempty"`
+	GPUGranted string `json:"gpu_granted,omitempty"`
+	// GPUPricedAs is the entry of GPU the rate is for; Modal can grant better
+	// hardware at the same price.
+	GPUPricedAs    string  `json:"gpu_priced_as,omitempty"`
 	RateUSDPerHour float64 `json:"rate_usd_per_hour"`
 	UpperBound     bool    `json:"upper_bound"`
 }
@@ -215,11 +218,13 @@ func buildCostEstimates(boxes []*types.Box) costEstimates {
 			continue
 		}
 		rate := types.EstimateHourlyRate(b)
+		pricedAs, _ := types.BilledGPU(b)
 		est.Boxes = append(est.Boxes, costEstimate{
 			Name:           b.Name,
 			Profile:        string(b.Profile),
 			GPU:            b.GPU,
 			GPUGranted:     b.GPUGranted,
+			GPUPricedAs:    pricedAs,
 			RateUSDPerHour: rate,
 			UpperBound:     types.EstimateIsUpperBound(b),
 		})
@@ -344,7 +349,7 @@ func printCostEstimates(out io.Writer, est costEstimates, boxes []*types.Box, no
 	}
 	_ = tw.Flush()
 	if upper > 0 {
-		fmt.Fprintf(out, "Est. total: up to ~$%.2f/hr (%d box(es) asked for a GPU preference list and the granted type is unknown, so they are priced at the most expensive choice).\n", est.TotalRateUSDPerHour, upper)
+		fmt.Fprintf(out, "Est. total: up to ~$%.2f/hr (%d box(es) asked for a GPU preference list and which type Modal bills is not certain, so they are priced at the most expensive possible choice).\n", est.TotalRateUSDPerHour, upper)
 	} else {
 		fmt.Fprintf(out, "Est. total: ~$%.2f/hr\n", est.TotalRateUSDPerHour)
 	}

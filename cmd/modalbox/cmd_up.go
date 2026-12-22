@@ -19,8 +19,10 @@ import (
 
 // Help shared by the commands that take --gpu and --tag.
 const (
-	gpuFlagHelp = "GPU type (T4, L4, A10G, L40S, A100, H100, H200, B200), with an optional count (A100:2) or memory size (A100-80GB), " +
-		"or a comma-separated list in order of preference (L4,A10G,A100) that Modal picks from by availability"
+	gpuFlagHelp = "GPU type (T4, L4, A10, A10G, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H100!, H200, B200, B200+, B300), with an optional count (A100:2), " +
+		"or a comma-separated list in order of preference (L4,A10G,A100) that Modal picks from by availability. " +
+		"Modal may run H100 on an H200 and A100 on an 80 GB card at the same price; H100! (quote it in a shell) asks for no upgrade. " +
+		"B200+ is a B200 or B300 at the B200 price. B300 needs an image with CUDA 13.1 or newer"
 	tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for 'modalbox cost --filter KEY=VALUE'. " +
 		"Persistent (sx-) sandboxes cannot carry tags"
 )
@@ -210,6 +212,9 @@ func newUpCmd() *cobra.Command {
 				} else if imageRef != "" || fromRef != "" {
 					fmt.Fprintf(cmd.ErrOrStderr(), "Using --image/--from instead of the recipe's image.\n")
 				}
+			}
+			for _, note := range types.GPUNotes(resolvedOpts.GPU) {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Note: %s.\n", note)
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "Creating box %q (profile=%s, runtime=%s)...\n", resolvedOpts.Name, resolvedOpts.Profile, resolvedOpts.Runtime)
 

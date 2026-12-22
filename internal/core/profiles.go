@@ -80,7 +80,7 @@ func ValidateGPU(gpu string) error {
 // NormalizeGPUList validates and upper-cases a single GPU specification or an
 // ordered, comma-separated preference list, returning the entries in order
 // with exact duplicates removed. Each entry uses Modal's GPU string format:
-// TYPE[-MEM][:COUNT], e.g. "L4", "A100-80GB", "H100:2".
+// TYPE[:COUNT] with a type from types.SupportedGPUs, e.g. "L4", "A100-80GB", "H100:2".
 func NormalizeGPUList(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		_, err := normalizeGPU(raw)
@@ -111,48 +111,23 @@ func NormalizeGPUList(raw string) ([]string, error) {
 
 func normalizeGPU(raw string) (string, error) {
 	spec := strings.ToUpper(strings.TrimSpace(raw))
+	supported := strings.Join(types.SupportedGPUs, ", ")
 	if spec == "" {
-		return "", fmt.Errorf("%w: GPU specification is required (supported: %s)", types.ErrInvalidProfile, strings.Join(types.SupportedGPUs, ", "))
+		return "", fmt.Errorf("%w: GPU specification is required (supported: %s)", types.ErrInvalidProfile, supported)
 	}
-
-	baseAndMem := spec
-	if idx := strings.Index(spec, ":"); idx >= 0 {
-		if strings.Count(spec, ":") > 1 {
-			return "", fmt.Errorf("%w: invalid GPU specification %q", types.ErrInvalidProfile, raw)
-		}
-		baseAndMem = spec[:idx]
-		countStr := spec[idx+1:]
-		count, err := strconv.Atoi(countStr)
-		if err != nil || count < 1 || count > 8 {
-			return "", fmt.Errorf("%w: invalid GPU count in %q (must be 1-8)", types.ErrInvalidProfile, raw)
-		}
+	name, rawCount, hasCount := strings.Cut(spec, ":")
+	gpu, ok := types.LookupGPU(name)
+	if !ok {
+		return "", fmt.Errorf("%w: unsupported GPU %q (supported: %s)", types.ErrInvalidProfile, raw, supported)
 	}
-
-	family := baseAndMem
-	if idx := strings.Index(baseAndMem, "-"); idx >= 0 {
-		if strings.Count(baseAndMem, "-") > 1 {
-			return "", fmt.Errorf("%w: invalid GPU specification %q", types.ErrInvalidProfile, raw)
-		}
-		family = baseAndMem[:idx]
-		memSuffix := baseAndMem[idx+1:]
-		if memSuffix != "40GB" && memSuffix != "80GB" {
-			return "", fmt.Errorf("%w: unsupported GPU memory suffix %q in %q (allowed: 40GB, 80GB)", types.ErrInvalidProfile, memSuffix, raw)
-		}
+	if !hasCount {
+		return spec, nil
 	}
-
-	if !isSupportedGPUFamily(family) {
-		return "", fmt.Errorf("%w: unsupported GPU %q (supported: %s)", types.ErrInvalidProfile, raw, strings.Join(types.SupportedGPUs, ", "))
+	count, err := strconv.ParseUint(rawCount, 10, 32) // like the SDK, no sign
+	if err != nil || count < 1 || count > uint64(gpu.MaxCount) {
+		return "", fmt.Errorf("%w: invalid GPU count in %q (%s allows 1-%d)", types.ErrInvalidProfile, raw, gpu.Name, gpu.MaxCount)
 	}
-	return spec, nil
-}
-
-func isSupportedGPUFamily(family string) bool {
-	for _, g := range types.SupportedGPUs {
-		if family == g {
-			return true
-		}
-	}
-	return false
+	return fmt.Sprintf("%s:%d", gpu.Name, count), nil
 }
 
 // ResolveCreateOpts normalizes, fills defaults for, and strictly validates box creation options.

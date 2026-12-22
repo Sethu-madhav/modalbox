@@ -43,6 +43,13 @@ func formatGPUDetail(b *types.Box) string {
 	}
 	list := strings.Join(prefs, " > ")
 	if granted != "" {
+		billed, exact := types.BilledGPU(b)
+		switch {
+		case !exact:
+			return granted + " (granted; preference " + list + "; which entry Modal bills is unclear, priced as " + billed + ")"
+		case types.GPUHourlyRate(billed) != types.GPUHourlyRate(granted):
+			return granted + " (granted; preference " + list + "; billed as " + billed + ")"
+		}
 		return granted + " (granted; preference " + list + ")"
 	}
 	return "preference " + list + " (granted type unknown; estimates are an upper bound)"

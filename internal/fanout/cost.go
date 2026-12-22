@@ -40,7 +40,8 @@ const CostNote = "List-price estimate from how long each sandbox existed as seen
 type CostEstimate struct {
 	USD float64 `json:"usd"`
 	// UpperBound is set when a sandbox asked for a GPU preference list and
-	// the type it got is unknown, so the most expensive choice was priced.
+	// which entry Modal bills is not certain, so the most expensive possible
+	// one was priced.
 	UpperBound bool `json:"upper_bound"`
 	// SandboxSeconds is the running time summed over all sandboxes.
 	SandboxSeconds float64 `json:"sandbox_seconds"`

@@ -343,6 +343,9 @@ func (r *runner) printPlan(names []string, first types.CreateOpts, hourly float6
 	for _, w := range opts.warnings {
 		console.Progressf("Warning: %s.", w)
 	}
+	for _, n := range types.GPUNotes(first.GPU) {
+		console.Progressf("Note: %s.", n)
+	}
 	if first.Profile == types.ProfileGPU {
 		console.Progressf("Note: gpu sandboxes have a %s idle timeout. Whether a running command counts as activity for it is unverified; if a long command is cut off early, this is the first suspect.", shortDuration(time.Duration(first.IdleSecs)*time.Second))
 	}

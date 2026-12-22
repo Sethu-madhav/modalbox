@@ -120,6 +120,9 @@ func Prepare(ctx context.Context, deps Deps, opts Options) (*Prepared, error) {
 	}
 	console := fanout.NewConsole(deps.Out, deps.ErrOut, opts.JSON)
 	console.Progressf("Recipe %q (%s): %s", opts.recipe.Name, opts.recipe.Status, opts.recipe.StatusNote)
+	for _, n := range types.GPUNotes(opts.GPU) {
+		console.Progressf("Note: %s.", n)
+	}
 	p, err := prepareRecipe(ctx, deps, console, &opts, runID)
 	if err != nil {
 		return nil, err
