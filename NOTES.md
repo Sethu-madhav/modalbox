@@ -28,7 +28,13 @@ Each platform statement has one of these sources:
 
 **Tunnels.** URLs belong to the `sx-` object, so they stay the same across a pause and can be read without waking it (SDK).
 
-**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 starts the services, so they don't belong to the exec's process group. On each resume, `modalbox-init` reads `config.env` again.
+**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. The stopping matters because PID 1 has by then already started whatever the source snapshot had on record. On each resume, `modalbox-init` reads `config.env` again.
+
+**`MODALBOX_SERVICES`** has three meanings for `image/init.sh`, on every kind of sandbox:
+
+- Unset: keep the services on record in the filesystem. `buildBootstrapEnv` leaves it out when a box has no services.
+- Empty: no services, and clear the record. Init scripts in images and snapshots from older versions ignore an empty value.
+- `,`: enables nothing, and works with the older scripts too. `CreateOpts.NoServices` sends it. `run` uses this so that, for example, ComfyUI from the source box doesn't hold GPU memory.
 
 ## 3. Paused or running
 
@@ -43,9 +49,9 @@ Pausing is not an exit. Only termination produces an exit snapshot (SDK).
 
 These are all GPU boxes, and `dev` and `lite` boxes after the fallback. The SDK creates GPU sandboxes on the V1 backend only. `gpu` with `runtime=vm` is rejected in profile validation.
 
-**Image lifetime.** `SnapshotFilesystem` with nil params or a zero `TTL` gives an image with a hard 30-day cutoff. `modal.NoExpiryTTL` (-1) keeps it (SDK; the default changed for `SnapshotFilesystem` in an earlier SDK release). The backend wrapper turns a zero TTL into `NoExpiryTTL`. Go through it rather than calling the SDK directly.
+**Image lifetime.** `SnapshotFilesystem` with nil params or a zero `TTL` gives an image with a hard 30-day cutoff. `modal.NoExpiryTTL` (-1) keeps it (SDK; the default changed for `SnapshotFilesystem` in an earlier SDK release). `snapshotParams` turns a zero TTL into `NoExpiryTTL`. Go through the backend wrapper rather than calling the SDK directly.
 
-**Time limit.** `SnapshotFilesystem` gives up after 55 seconds unless `Timeout` is set (SDK). modalbox does not set it. Whether that is enough for a disk with many gigabytes of setup is unknown.
+**Time limit.** `SnapshotFilesystem` gives up after 55 seconds unless `Timeout` is set (SDK). `snapshotParams` sets `types.SnapshotTimeout`, 20 minutes. An earlier deadline on the context still applies, so give anything that pauses a box at least `types.PauseTimeout`. How long a very large disk takes is unknown.
 
 **Pause** takes a snapshot with `NoExpiryTTL`, records it, and then terminates the sandbox.
 
@@ -74,9 +80,33 @@ The SDK has no call to list snapshots or to read an image's expiry. The `snapsho
 
 **Code that starts a sandbox from an image must call `noteImageUse(ctx, imageID)` before the create call.** Until the box is saved, nothing else shows that the image is in use, and a `snapshot prune --delete` in another process could delete it. `Create` and the wake path already do this.
 
-## 5. Locking
+## 5. Processes, names and cleanup
 
-Desktop clients often start several `modalbox ssh-proxy` processes at once. `ModalClient.lockBox` takes an in-process mutex and then a file lock on `<state dir>/locks/<box>.lock` (`flock` on Unix, `LockFileEx` on Windows), and rereads the box from SQLite. This keeps two processes from waking, and paying for, the same box twice.
+### Locks
+
+Several modalbox processes often run at once; desktop clients start one `ssh-proxy` per connection. They coordinate through file locks in `<state dir>/locks` (`flock` on Unix, `LockFileEx` on Windows). The system releases a lock when its process ends, even if it is killed. Box names contain no `_`, so the prefixes below can't collide with a box.
+
+| Lock | Kind | Purpose |
+| :--- | :--- | :--- |
+| `<box>` | Exclusive | `lockBox`: one wake, pause, snapshot or terminate at a time. Waiting ends with the caller's context, because a snapshot can hold the lock for minutes. |
+| `create_<box>` | Shared | `markCreating`: tells `reap` that a sandbox may exist before its record does. `Create` holds it until 2 minutes after it returns, so save the box within that time. |
+| `reserve_<box>` | Exclusive | `core.ReserveName`: claims a name before a long create. `recipe prepare` uses it so that two processes don't pay for the same setup. |
+
+- After you get a reservation, look at local state again: the previous holder may just have finished.
+- The age of a sandbox doesn't tell `reap` whether its create is over, because the creation tag is set before the image build and the wait for a GPU. Call `BoxInProgress` first and read local state after it, not the other way round. Neither covers other machines.
+
+### A name is not an identity
+
+Another process can take a box name, or remove a box and reuse its name. Use `Box.SameBox` before you act on a record found by name. It compares the sandbox ID, then the auth token, which is random per create and survives a wake, and the creation time only if a token is missing. Don't change the token of an existing box.
+
+`refreshLatestBox` returns `errNameReused` when the name now belongs to another box. Wake, pause and snapshot then refuse. `Terminate` acts on the sandbox it was given, and `boxops.Forget` keeps the other box's record.
+
+### Sandboxes that must not be left behind
+
+- A sandbox that was created but can't be used goes through `discardSandbox`, and one that can't be recorded through `boxops.PersistCreated`. Both use a context that ignores cancellation. If terminating fails, the error wraps `types.ErrSandboxLeftRunning` and names the sandbox. Don't swallow it.
+- Recommend `modalbox rm`, not `rm --force`, in messages. The record can be the only way to find an `sx-` sandbox, and `--force` drops it.
+- **Hangup.** Closing the terminal (`SIGHUP`) or the output pipe (`SIGPIPE`) ends a Go program at once by default. `stopOwnersOnHangup` in `cmd/modalbox/hangup.go` turns both into a cancelled context for the commands in `sandboxOwners`. **Add a new command that creates sandboxes to that list**, and write through `cmd.OutOrStdout()` and `cmd.ErrOrStderr()`, because the closed pipe is noticed there. `mcp` handles both signals itself.
+- Under `nohup`, `SIGHUP` is already ignored, and the command keeps going. `SIGPIPE` is caught with `signal.Notify`, not ignored, because child processes would inherit that.
 
 ## 6. Exec, stdin and SSH
 
@@ -90,7 +120,19 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 **Running as `dev`.** `core.DevArgv` wraps a command so that it runs as an SSH login would: user, `PATH`, `~/.modalbox_env` and working directory. Arguments are passed as argv and never joined into a string. Exit code 127 with a `modalbox:` message means that the directory could not be entered.
 
+**Command time limits** must be whole seconds; the SDK refuses to start an exec otherwise. `fanout.CheckTimeout` checks this before any sandbox is created.
+
 **SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. `auth-proxy.js` in `image/init.sh` has a similar handler at `/__modalbox/ssh` on port 3773.
+
+### Copying results out
+
+`--after rm` deletes the originals, so an incomplete copy must never count as success. Exit code 0 doesn't prove that the output arrived.
+
+- `ExecCapture` and `ExecWithStdin` fail if stdout broke off, unless the writer is `io.Discard`. `StreamCommand`, which is for live output, only prints a note.
+- `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
+- A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
+- `RetryTransfer` tries three times. Wrap an error in `fanout.Permanent` if another try can't help, such as a full local disk.
+- If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. After an interrupt or when there is no output directory, `Unsaved` stays unset and `--after` applies as usual. The MCP server's `boxTracker` leaves paused sandboxes alone when it shuts down.
 
 ## 7. Tags, listing and cost
 
