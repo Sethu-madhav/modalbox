@@ -245,7 +245,7 @@ func prepareCreateOpts(ctx context.Context, deps Deps, opts *Options) (types.Cre
 // installs, the recipe's env as it will be seen, the Volumes (setup may put
 // weights there), and the workspace the image lives in.
 //
-// Left out on purpose: the batch section, description, ports, idle time and
+// Left out on purpose: the batch section, description, licence, ports, idle time and
 // GPU list of the recipe, so editing those does not cost another setup; and
 // --secret, --gpu and --env-file keys the recipe does not define, which setup
 // can see but which normally do not change what it installs.
@@ -300,6 +300,9 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	if p := plan.Saved; p != nil {
 		console.Progressf("Using the saved snapshot %s of recipe %q (%s, prepared %s); setup is not run again.", p.SnapshotID, r.Name, p.ImageID, p.CreatedAt.Format("2006-01-02 15:04 MST"))
 		return p, nil
+	}
+	if r.Licence != "" {
+		console.Progressf("Licence of recipe %q:\n  %s", r.Name, strings.ReplaceAll(r.Licence, "\n", "\n  "))
 	}
 	console.Progressf("%s", strings.Join(plan.Notice, "\n"))
 	p := &Prepared{Name: r.Name, Source: r.Source, Status: r.Status, SnapshotID: plan.snapshotID}

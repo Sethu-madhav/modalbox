@@ -15,14 +15,6 @@
 # been granted facebook/dinov3-vitl16-pretrain-lvd1689m (manual approval) and
 # briaai/RMBG-2.0.
 #
-# Licences: TRELLIS.2 code and weights are MIT. Not everything it loads is:
-#  - nvdiffrast (used by GLB export, o_voxel.postprocess.to_glb) and nvdiffrec
-#    (previews in the app) are NVIDIA Source Code Licences: non-commercial.
-#  - briaai/RMBG-2.0 (background removal, loaded by default) is CC BY-NC 4.0.
-#  - facebook/dinov3-vitl16-pretrain-lvd1689m is the DINOv3 License (gated,
-#    attribution required, use restrictions).
-# Treat this recipe as non-commercial unless those components are replaced.
-#
 # GPU: upstream needs 24 GB and tests on A100 and H100; the default
 # 1024_cascade pipeline has run out of memory on a 23 GB A10G (issue #188).
 # bf16 needs Ampere or newer, so T4 and V100 do not work.
@@ -31,6 +23,15 @@ name = "trellis"
 description = "TRELLIS.2-4B image-to-3D (A100 first): Gradio app on port 7860 and image->GLB batch; weights on the trellis-weights Volume"
 status = "untested"
 status_note = "Not yet brought up on Modal. Written 2026-12-13 against TRELLIS.2 commit 75fbf01; the CUDA extensions are compiled at image build without a GPU, which upstream does not document."
+licence = '''
+TRELLIS.2 code and weights are MIT. Not everything it loads is:
+ - nvdiffrast (used by GLB export, o_voxel.postprocess.to_glb) and nvdiffrec
+   (previews in the app) are NVIDIA Source Code Licences: non-commercial.
+ - briaai/RMBG-2.0 (background removal, loaded by default) is CC BY-NC 4.0.
+ - facebook/dinov3-vitl16-pretrain-lvd1689m is the DINOv3 License (gated,
+   attribution required, use restrictions).
+Treat this recipe as non-commercial unless those components are replaced.
+'''
 
 [box]
 profile = "gpu"

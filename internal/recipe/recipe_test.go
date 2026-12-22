@@ -76,8 +76,8 @@ func TestBuiltinRecipesLoadAndAreUntested(t *testing.T) {
 		if r.Batch == nil {
 			t.Errorf("%s: no [batch]", r.Name)
 		}
-		if !strings.Contains(string(r.Raw), "Sources") || !strings.Contains(strings.ToLower(string(r.Raw)), "licen") {
-			t.Errorf("%s: recipe header must cite its sources and licences", r.Name)
+		if !strings.Contains(string(r.Raw), "Sources") || r.Licence == "" || r.LicenceNote() != r.Licence {
+			t.Errorf("%s: recipe must cite its sources and licences (%q)", r.Name, r.Licence)
 		}
 	}
 	for _, name := range []string{"comfyui", "trellis", "hunyuan3d"} {
@@ -105,6 +105,9 @@ func TestParseFullRecipe(t *testing.T) {
 	m, err := Parse([]byte(minimalRecipe), "m.toml")
 	if err != nil {
 		t.Fatalf("minimal: %v", err)
+	}
+	if m.Licence != "" || !strings.Contains(m.LicenceNote(), "does not say") {
+		t.Errorf("minimal licence: %q, %q", m.Licence, m.LicenceNote())
 	}
 	if m.Box.Profile != "dev" || m.SetupTimeout != DefaultSetupTimeout || m.HasSetup() {
 		t.Errorf("minimal defaults: %+v", m)

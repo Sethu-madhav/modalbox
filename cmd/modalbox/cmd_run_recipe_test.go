@@ -20,6 +20,7 @@ const runRecipeTOML = `name = "demo"
 description = "d"
 status = "untested"
 status_note = "n"
+licence = "GPL"
 
 [box]
 profile = "gpu"
@@ -217,6 +218,9 @@ func TestRunRecipePreparesOnceThenReuses(t *testing.T) {
 	}
 	plan := h.errOut.String()
 	costAt, createAt := strings.Index(plan, "This costs extra"), strings.Index(plan, "creating to prepare")
+	if !strings.Contains(plan, "Licence of recipe \"demo\":\n  GPL\n") {
+		t.Errorf("the licence is not shown before preparing:\n%s", plan)
+	}
 	if costAt < 0 || createAt < costAt || !strings.Contains(plan, "at most 30m: up to ~$") {
 		t.Errorf("cost must be announced before the prepare sandbox is created:\n%s", plan)
 	}
@@ -230,7 +234,7 @@ func TestRunRecipePreparesOnceThenReuses(t *testing.T) {
 	h.requireNothingLeft(t)
 
 	// Second run, with batch, GPU, idle and comments edited: straight to work.
-	edited := strings.NewReplacer(`"L4", "A10G"`, `"A10G"`, "echo \"$MODALBOX", "echo  \"$MODALBOX", `description = "d"`, "description = \"e\" # c").Replace(runRecipeTOML)
+	edited := strings.NewReplacer(`"L4", "A10G"`, `"A10G"`, "echo \"$MODALBOX", "echo  \"$MODALBOX", `description = "d"`, "description = \"e\" # c", `"GPL"`, `"MIT"`).Replace(runRecipeTOML)
 	h.write(t, edited)
 	if err := h.run(t, func(o *runOptions) { o.Items = []string{"a.png"}; o.CollectDir = collect; o.RunID = "second" }); err != nil {
 		t.Fatalf("%v\n%s", err, h.errOut)
@@ -238,8 +242,8 @@ func TestRunRecipePreparesOnceThenReuses(t *testing.T) {
 	if h.rl.setups != 1 || len(h.rl.createOpts) != 4 || h.rl.createOpts[3].Image != "im-prepx" {
 		t.Errorf("second run prepared again: setups=%d creates=%d", h.rl.setups, len(h.rl.createOpts))
 	}
-	if strings.Contains(h.errOut.String(), "costs extra") {
-		t.Errorf("cached run announces a prepare cost:\n%s", h.errOut)
+	if s := h.errOut.String(); strings.Contains(s, "costs extra") || strings.Contains(s, "Licence") {
+		t.Errorf("cached run announces a prepare:\n%s", h.errOut)
 	}
 	if got := readFile(t, filepath.Join(collect, "second", "item-0-a.png", "r.txt")); got != "0/1 a.png {}\n" {
 		t.Errorf("item output = %q", got)

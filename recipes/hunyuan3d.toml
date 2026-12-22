@@ -16,15 +16,6 @@
 # added for pytorch-lightning; compile_mesh_painter.sh is replaced by its
 # c++ line with the extension suffix taken from the venv's Python.
 #
-# Licence: TENCENT HUNYUAN 3D 2.1 COMMUNITY LICENSE, covering code and weights.
-# It does not apply in the European Union, the United Kingdom or South Korea,
-# where use is unlicensed. Products with more than 1 million monthly active
-# users need a separate licence from Tencent, outputs may not be used to
-# improve other AI models, and an acceptable use policy applies. Some source
-# file headers still say "non-commercial"; the LICENSE file is the community
-# licence. Read https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/blob/main/LICENSE
-# before using this.
-#
 # GPU: the README gives 10 GB for shape, 21 GB for texture and 29 GB for both;
 # the Gradio app keeps both pipelines loaded.
 
@@ -32,6 +23,16 @@ name = "hunyuan3d"
 description = "Hunyuan3D-2.1 image-to-3D with PBR textures (A100 first): Gradio app on port 8080 and image->GLB batch; weights on the hunyuan3d-weights Volume"
 status = "untested"
 status_note = "Not yet brought up on Modal. Written 2026-12-13 against commit 82920d6; Python 3.11 with bpy 4.2.0 replaces upstream's uninstallable bpy==4.0 and has not been run."
+licence = '''
+TENCENT HUNYUAN 3D 2.1 COMMUNITY LICENSE, covering code and weights.
+It does not apply in the European Union, the United Kingdom or South Korea,
+where use is unlicensed. Products with more than 1 million monthly active
+users need a separate licence from Tencent, outputs may not be used to
+improve other AI models, and an acceptable use policy applies. Some source
+file headers still say "non-commercial"; the LICENSE file is the community
+licence. Read https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/blob/main/LICENSE
+before using this.
+'''
 
 [box]
 profile = "gpu"

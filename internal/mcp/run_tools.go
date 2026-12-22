@@ -323,7 +323,7 @@ func (m *runManager) plan(ctx context.Context, opts batch.Options) (runPlan, err
 		if r, err = recipe.Load(opts.Recipe); err != nil {
 			return p, err
 		}
-		p.Recipe = &planRecipe{Name: r.Name, Status: r.Status, StatusNote: r.StatusNote, Licence: licenceNote(r.Raw)}
+		p.Recipe = &planRecipe{Name: r.Name, Status: r.Status, StatusNote: r.StatusNote, Licence: r.LicenceNote()}
 		if r.Batch != nil && slices.Equal(opts.Command, r.Batch.Argv()) {
 			p.Command = nil
 			p.Notes = append(p.Notes, "Runs the recipe's own batch command.")

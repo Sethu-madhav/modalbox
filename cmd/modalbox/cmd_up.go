@@ -204,6 +204,9 @@ func newUpCmd() *cobra.Command {
 
 			if rec != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "Recipe %q (%s): %s\n", rec.Name, rec.Status, rec.StatusNote)
+				if rec.Licence != "" && !skipSetup {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Licence of recipe %q:\n%s\n", rec.Name, indentLines(rec.Licence, "  "))
+				}
 				if resolvedOpts.ImageBuild.IsSet() {
 					fmt.Fprintf(cmd.ErrOrStderr(), "Building the recipe image on Modal if it is not cached (the first build can take a long time; build logs are in the Modal dashboard)...\n")
 				} else if imageRef != "" || fromRef != "" {
