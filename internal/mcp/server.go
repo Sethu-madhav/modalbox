@@ -685,7 +685,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"force": map[string]any{
 						"type":        "boolean",
-						"description": "If true, remove the local box record even if remote termination fails.",
+						"description": "If true, drop the local record even if the sandbox could not be terminated. The sandbox may then keep running and billing with nothing on record to find it by; the result has a warning with its ID, which the user must be told. Try without force first.",
 					},
 				},
 				"required": []string{"name", "confirm"},
@@ -1447,6 +1447,8 @@ type rmArgs struct {
 type rmOutput struct {
 	Removed   string `json:"removed"`
 	SandboxID string `json:"sandbox_id"`
+	// Warnings name the sandbox if it may still be running.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (s *Server) toolRm(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
@@ -1475,25 +1477,27 @@ func (s *Server) toolRm(ctx context.Context, rawArgs json.RawMessage) toolCallRe
 		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
 	}
 
-	if err := s.lifecycle.Terminate(ctx, box); err != nil {
-		if !args.Force {
-			_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp rm terminate failed: %v", err))
-			return toolErrorResult(fmt.Sprintf("terminate box %q: %v (set force: true to remove local record anyway)", name, err))
+	termErr := s.lifecycle.Terminate(ctx, box)
+	if boxops.IsGone(termErr) {
+		termErr = nil
+	}
+	if termErr != nil && !args.Force {
+		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp rm terminate failed: %v", termErr))
+		return toolErrorResult(fmt.Sprintf("box %q was not removed: its sandbox %s could not be terminated (%v) and may still be running and billing. The box stays on record, so call modalbox_rm again to retry. "+
+			"force: true would only drop the record; it does not stop the sandbox", name, box.SandboxID, termErr))
+	}
+
+	out := rmOutput{Removed: box.Name, SandboxID: box.SandboxID}
+	if termErr != nil && box.SandboxID != "" {
+		out.Warnings = []string{types.LeftRunningError(box.SandboxID, termErr).Error()}
+	}
+	if err := boxops.Forget(ctx, box, s.store); err != nil {
+		if termErr != nil {
+			return toolErrorResult(fmt.Sprintf("delete the record of box %q: %v. Its sandbox %s could not be terminated (%v) and may still be running and billing", name, err, box.SandboxID, termErr))
 		}
+		return toolErrorResult(fmt.Sprintf("delete the record of box %q: %v (its sandbox %s was terminated)", name, err, box.SandboxID))
 	}
-
-	if err := s.store.DeleteBox(ctx, box.Name); err != nil {
-		return toolErrorResult(fmt.Sprintf("delete box %q: %v", box.Name, err))
-	}
-	if knownHostsPath, khErr := types.KnownHostsPath(); khErr == nil {
-		_ = ssh.RemoveKnownHost(knownHostsPath, box.SSHHost())
-	}
-	_ = s.store.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("removed via mcp (sandbox=%s)", box.SandboxID))
-
-	return toolJSONResult(rmOutput{
-		Removed:   box.Name,
-		SandboxID: box.SandboxID,
-	})
+	return toolJSONResult(out)
 }
 
 func isRecoverableExecStateError(err error) bool {
