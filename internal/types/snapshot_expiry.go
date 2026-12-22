@@ -120,6 +120,17 @@ type ImageDeleter interface {
 // help.
 var ErrExitSnapshotUnknown = errors.New("exit snapshot lookup failed")
 
+// BoxRemover is an optional LifecycleClient capability: to remove a box without
+// anyone waking it between the end of its sandbox and that of its record.
+type BoxRemover interface {
+	// TerminateThen is Terminate, but passes the result to then and returns what
+	// that returns. No wake, pause or snapshot of the box runs meanwhile. latest
+	// is the box that was terminated, which was possibly woken since box was
+	// read. If waiting for the box failed, then gets that error, without the
+	// protection.
+	TerminateThen(ctx context.Context, box *Box, then func(latest *Box, err error) error) error
+}
+
 // OlderSnapshotWaker is an optional LifecycleClient capability: EnsureRunning
 // for a caller who accepts losing what changed after the box's latest known
 // snapshot, when EnsureRunning fails with ErrExitSnapshotUnknown or because the

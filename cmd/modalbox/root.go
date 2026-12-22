@@ -86,6 +86,8 @@ func openLocalStore() (*store.SQLiteStore, error) {
 func newLifecycleClient(cfg *types.Config, st types.Store) (*core.ModalClient, error) {
 	opts := []core.ModalOption{
 		core.WithImageScripts(image.InitScript, image.DockerLazyScript),
+		// stdout can carry a protocol (ssh-proxy, mcp).
+		core.WithWaitNotice(func(msg string) { fmt.Fprintf(os.Stderr, "[modalbox] %s\n", msg) }),
 	}
 	if st != nil {
 		opts = append(opts, core.WithStore(st))

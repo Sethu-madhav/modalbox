@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,6 +116,17 @@ func PersistCreated(ctx context.Context, st types.Store, lifecycle types.Lifecyc
 	return nil
 }
 
+// SaveWoken records updated, which EnsureRunning returned for before. If only its
+// activity is new, nothing else is written: while the box runs, another process
+// can be saving a snapshot of it, which writing all of updated could undo.
+func SaveWoken(ctx context.Context, st types.Store, before types.Box, updated *types.Box) error {
+	if before.SandboxID == updated.SandboxID && before.Status == updated.Status &&
+		before.TunnelURL == updated.TunnelURL && maps.Equal(before.TunnelURLs, updated.TunnelURLs) {
+		return st.UpdateBoxStatus(ctx, updated.Name, updated.Status, updated.LastActiveAt)
+	}
+	return st.UpdateBox(ctx, updated)
+}
+
 // Pause parks the box at $0 and records it as paused. A caller whose user may
 // have an SSH session open closes it first (ssh.CloseControlMaster).
 func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) (*types.Box, error) {
@@ -144,18 +156,47 @@ func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.
 // forgets the box. When the terminate fails the record is kept, so the box can
 // still be found and removed later.
 func Remove(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) error {
-	if err := lifecycle.Terminate(ctx, box); err != nil && !IsGone(err) {
-		return fmt.Errorf("terminate sandbox %s: %w (the box stays on record so that it can be removed later; `modalbox rm --force` drops the record even if the sandbox keeps running)", box.SandboxID, err)
+	return terminateThen(ctx, box, lifecycle, func(latest *types.Box, err error) error {
+		if err != nil && !IsGone(err) {
+			return fmt.Errorf("terminate sandbox %s: %w (the box stays on record so that it can be removed later; `modalbox rm --force` drops the record even if the sandbox keeps running)", latest.SandboxID, err)
+		}
+		return Forget(ctx, latest, st)
+	})
+}
+
+// ForceRemove is Remove, but forgets the box even when the terminate fails. left
+// then tells which sandbox may still be running; it wraps
+// types.ErrSandboxLeftRunning.
+func ForceRemove(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) (left, err error) {
+	err = terminateThen(ctx, box, lifecycle, func(latest *types.Box, err error) error {
+		if err != nil && !IsGone(err) && latest.SandboxID != "" {
+			left = types.LeftRunningError(latest.SandboxID, err)
+		}
+		return Forget(ctx, latest, st)
+	})
+	return left, err
+}
+
+func terminateThen(ctx context.Context, box *types.Box, lifecycle types.LifecycleClient, then func(*types.Box, error) error) error {
+	if r, ok := lifecycle.(types.BoxRemover); ok {
+		return r.TerminateThen(ctx, box, then)
 	}
-	return Forget(ctx, box, st)
+	return then(box, lifecycle.Terminate(ctx, box))
 }
 
 // Forget deletes the box's local record and known_hosts entry without touching
 // its sandbox. If the name belongs to another box by now, that one's record,
-// which may be the only trace of a running sandbox, is kept.
+// which may be the only trace of a running sandbox, is kept. For the same reason
+// it fails if the box got a new sandbox since box was read. To end the sandbox
+// as well, use Remove or ForceRemove, which keep the box from being woken.
 func Forget(ctx context.Context, box *types.Box, st types.Store) error {
-	if cur, err := st.GetBox(ctx, box.Name); err == nil && !cur.SameBox(box) {
-		return nil
+	if cur, err := st.GetBox(ctx, box.Name); err == nil {
+		if !cur.SameBox(box) {
+			return nil
+		}
+		if cur.SandboxID != box.SandboxID {
+			return fmt.Errorf("box %q was woken in the meantime and now has sandbox %s, so it was not removed; remove it again", box.Name, cur.SandboxID)
+		}
 	}
 	if err := st.DeleteBox(ctx, box.Name); err != nil {
 		return err

@@ -317,6 +317,14 @@ func WithLockDir(dir string) ModalOption {
 	}
 }
 
+// WithWaitNotice makes the client call notify, possibly from another goroutine,
+// when an operation has been waiting for a while because the box is busy.
+func WithWaitNotice(notify func(msg string)) ModalOption {
+	return func(c *ModalClient) {
+		c.onWait = notify
+	}
+}
+
 // WithDisableFileLock disables cross-process advisory file locking and falls
 // back to in-process per-box mutex serialization only.
 func WithDisableFileLock() ModalOption {
@@ -358,6 +366,7 @@ type ModalClient struct {
 	store            types.Store
 	lockDir          string
 	disableFileLock  bool
+	onWait           func(msg string)
 
 	backendMu sync.Mutex
 	backend   sandboxBackend
@@ -447,6 +456,11 @@ func (c *ModalClient) ensureBackend() (sandboxBackend, error) {
 // lockBox serializes work on a box in this process and across processes. The
 // holder can be taking a long snapshot, so waiting ends when ctx does.
 func (c *ModalClient) lockBox(ctx context.Context, key string) (func(), error) {
+	defer c.announceWait(key)()
+	return c.lockBoxQuietly(ctx, key)
+}
+
+func (c *ModalClient) lockBoxQuietly(ctx context.Context, key string) (func(), error) {
 	if key == "" {
 		key = "_default"
 	}
@@ -1026,12 +1040,21 @@ func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, acceptO
 		return nil, fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, box.Name)
 	}
 
-	unlock, err := c.lockBox(ctx, boxLockKey(box))
-	if err != nil {
-		return nil, err
+	running, unlock, err := c.lockToWake(ctx, box)
+	if running != nil || err != nil {
+		return running, err
 	}
 	defer unlock()
 
+	// The box may have been removed while this waited for the lock. box must not
+	// be used then: it would start a sandbox that no record points at.
+	switch _, err := c.storedBox(ctx, box); {
+	case errors.Is(err, types.ErrBoxNotFound):
+		c.recentBoxes.Delete(box.Name)
+		return nil, fmt.Errorf("box %q was not woken, because it was removed: %w", box.Name, err)
+	case err != nil:
+		return nil, err
+	}
 	cur, err := c.refreshLatestBox(ctx, box)
 	if err != nil {
 		return nil, err
@@ -1114,8 +1137,8 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 			box:           cloneBox(cur),
 		})
 	}
-	if err := c.persistBox(ctx, cur); err != nil {
-		return nil, err
+	if err := c.saveRunning(ctx, cur); err != nil {
+		return nil, foundRunningError(cur, err)
 	}
 	return cur, nil
 }
@@ -1158,8 +1181,8 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 						box:           cloneBox(cur),
 					})
 				}
-				if err := c.persistBox(ctx, cur); err != nil {
-					return nil, err
+				if err := c.saveRunning(ctx, cur); err != nil {
+					return nil, foundRunningError(cur, err)
 				}
 				return cur, nil
 			}
@@ -1328,7 +1351,10 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	cur.Status = types.StatusRunning
 	cur.LastActiveAt = time.Now().UTC()
 	c.recordRefused(ctx, cur, refused)
-	if err := c.persistBox(ctx, cur); err != nil {
+	if err := c.saveRunning(ctx, cur); err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			err = fmt.Errorf("box %q was removed while it was being woken, so its new sandbox %s was discarded: %w", cur.Name, newSB.ID(), err)
+		}
 		return nil, discardSandbox(ctx, newSB, err)
 	}
 	if cur.Name != "" {
@@ -1595,7 +1621,9 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 	}
 
 	requestedAt := time.Now().UTC()
+	done := c.markSnapshotting(ctx, boxLockKey(cur))
 	imgID, err := sb.SnapshotFilesystem(ctx, ttl)
+	done()
 	if err != nil {
 		return "", fmt.Errorf("snapshot sandbox %s: %w", cur.SandboxID, err)
 	}
@@ -1632,7 +1660,9 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 	}
 
 	requestedAt := time.Now().UTC()
+	done := c.markSnapshotting(ctx, boxLockKey(cur))
 	imgID, err := sb.SnapshotFilesystem(ctx, ttl)
+	done()
 	if err != nil {
 		if isSandboxPausedError(err) {
 			boxHint := cur.Name
@@ -1673,11 +1703,16 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 // names, or a later one if the box was woken since box was read. A different box
 // that has the same name by now is not touched.
 func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
+	return c.TerminateThen(ctx, box, func(_ *types.Box, err error) error { return err })
+}
+
+// TerminateThen implements types.BoxRemover.
+func (c *ModalClient) TerminateThen(ctx context.Context, box *types.Box, then func(latest *types.Box, err error) error) error {
 	if box == nil {
-		return fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
+		return then(box, fmt.Errorf("%w: box is nil", types.ErrInvalidConfig))
 	}
 	if box.SandboxID == "" && box.Name == "" {
-		return nil
+		return then(box, nil)
 	}
 
 	key := boxLockKey(box)
@@ -1686,7 +1721,7 @@ func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
 	}
 	unlock, err := c.lockBox(ctx, key)
 	if err != nil {
-		return err
+		return then(box, err)
 	}
 	defer unlock()
 
@@ -1698,6 +1733,10 @@ func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
 	case cur.Name != "":
 		c.recentBoxes.Delete(cur.Name)
 	}
+	return then(cur, c.terminateSandboxOf(ctx, cur))
+}
+
+func (c *ModalClient) terminateSandboxOf(ctx context.Context, cur *types.Box) error {
 	if cur.SandboxID == "" {
 		return nil
 	}
@@ -1860,15 +1899,12 @@ func (c *ModalClient) TunnelURL(ctx context.Context, box *types.Box) (string, er
 // with errNameReused if the name now belongs to a different box: acting on that
 // one would hit the wrong sandbox, and saving box would overwrite its record.
 func (c *ModalClient) refreshLatestBox(ctx context.Context, box *types.Box) (*types.Box, error) {
-	cur := cloneBox(box)
-	if c.store != nil && cur.Name != "" {
-		if stored, err := c.store.GetBox(ctx, cur.Name); err == nil && stored != nil {
-			if !stored.SameBox(cur) {
-				return nil, fmt.Errorf("%w: %q now belongs to sandbox %s, not %s; nothing was done", errNameReused, cur.Name, stored.SandboxID, cur.SandboxID)
-			}
-			return cloneBox(stored), nil
-		}
+	if stored, err := c.storedBox(ctx, box); errors.Is(err, errNameReused) {
+		return nil, err
+	} else if err == nil && stored != nil {
+		return stored, nil
 	}
+	cur := cloneBox(box)
 	if cur.Name != "" {
 		if v, ok := c.recentBoxes.Load(cur.Name); ok {
 			tr := v.(cachedBoxTransition)
@@ -1878,6 +1914,45 @@ func (c *ModalClient) refreshLatestBox(ctx context.Context, box *types.Box) (*ty
 		}
 	}
 	return cur, nil
+}
+
+// storedBox returns box as it is on record, nil if this client keeps no records,
+// or an error, which is errNameReused if the record is another box's.
+func (c *ModalClient) storedBox(ctx context.Context, box *types.Box) (*types.Box, error) {
+	if c.store == nil || box.Name == "" {
+		return nil, nil
+	}
+	stored, err := c.store.GetBox(ctx, box.Name)
+	if err != nil {
+		return nil, fmt.Errorf("look up box %q: %w", box.Name, err)
+	}
+	if !stored.SameBox(box) {
+		return nil, fmt.Errorf("%w: %q now belongs to sandbox %s, not %s; nothing was done", errNameReused, box.Name, stored.SandboxID, box.SandboxID)
+	}
+	return cloneBox(stored), nil
+}
+
+// saveRunning is persistBox for a box with a running sandbox, for which it is an
+// error to have no record.
+func (c *ModalClient) saveRunning(ctx context.Context, box *types.Box) error {
+	if c.store == nil || box.Name == "" {
+		return nil
+	}
+	err := c.store.UpdateBox(ctx, box)
+	if errors.Is(err, types.ErrBoxNotFound) {
+		c.recentBoxes.Delete(box.Name)
+	}
+	return err
+}
+
+// foundRunningError explains err from saveRunning for a sandbox that was not
+// created just now. If the box was removed without its sandbox, nobody else
+// knows that it runs.
+func foundRunningError(box *types.Box, err error) error {
+	if !errors.Is(err, types.ErrBoxNotFound) {
+		return err
+	}
+	return fmt.Errorf("%w: box %q was removed while it was being woken, but its sandbox %s runs; stop it in the Modal dashboard: %w", types.ErrSandboxLeftRunning, box.Name, box.SandboxID, err)
 }
 
 func (c *ModalClient) persistBox(ctx context.Context, box *types.Box) error {

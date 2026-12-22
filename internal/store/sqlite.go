@@ -497,7 +497,9 @@ ORDER BY name ASC;`
 	return boxes, nil
 }
 
-// UpdateBox updates all mutable fields of an existing box. Returns types.ErrBoxNotFound if missing.
+// UpdateBox updates all mutable fields of an existing box. Returns
+// types.ErrBoxNotFound if it is missing or the name belongs to another box by now
+// (see types.Box.SameBox).
 func (s *SQLiteStore) UpdateBox(ctx context.Context, box *types.Box) error {
 	if box == nil {
 		return fmt.Errorf("%w: box must not be nil", types.ErrInvalidConfig)
@@ -563,7 +565,10 @@ UPDATE boxes SET
 	source_image_id = ?,
 	tags_rejected = ?,
 	exit_snapshot_rejected = ?
-WHERE name = ?;`
+WHERE name = ? AND (
+	(sandbox_id <> '' AND sandbox_id = ?) OR
+	CASE WHEN auth_token <> '' AND ? <> '' THEN auth_token = ? ELSE created_at = ? END
+);`
 
 	res, err := s.db.ExecContext(
 		ctx,
@@ -593,6 +598,7 @@ WHERE name = ?;`
 		box.TagsRejected,
 		box.ExitSnapshotRejected,
 		box.Name,
+		box.SandboxID, box.AuthToken, box.AuthToken, formatTime(createdAt),
 	)
 	if err != nil {
 		return fmt.Errorf("update box %q: %w", box.Name, err)
