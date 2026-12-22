@@ -49,7 +49,10 @@ func TestTerminateOnlyTouchesTheGivenBox(t *testing.T) {
 	}
 
 	// The recorded box may be busy for long, for example with a snapshot.
-	release := first.lockBox("prep")
+	release, err := first.lockBox(ctx, "prep")
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- second.Terminate(ctx, ours) }()
 	select {

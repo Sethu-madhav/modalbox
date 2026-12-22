@@ -224,11 +224,7 @@ func (s *modalSDKSandbox) Tunnels(ctx context.Context, timeout time.Duration) (m
 }
 
 func (s *modalSDKSandbox) SnapshotFilesystem(ctx context.Context, ttl time.Duration) (string, error) {
-	if ttl == 0 {
-		// The SDK would silently turn zero into a hard 30-day cutoff.
-		ttl = modal.NoExpiryTTL
-	}
-	img, err := s.sb.SnapshotFilesystem(ctx, &modal.SandboxSnapshotFilesystemParams{TTL: ttl})
+	img, err := s.sb.SnapshotFilesystem(ctx, snapshotParams(ttl))
 	if err != nil {
 		return "", err
 	}
@@ -236,6 +232,17 @@ func (s *modalSDKSandbox) SnapshotFilesystem(ctx context.Context, ttl time.Durat
 		return "", fmt.Errorf("modal SnapshotFilesystem returned empty image ID")
 	}
 	return img.ImageID, nil
+}
+
+// snapshotParams sets both the lifetime and the time limit, whose defaults do
+// not suit modalbox. The SDK turns the limit into a deadline for the RPC and its
+// retries; an earlier deadline of the context still applies.
+func snapshotParams(ttl time.Duration) *modal.SandboxSnapshotFilesystemParams {
+	if ttl == 0 {
+		// The SDK would silently turn zero into a hard 30-day cutoff.
+		ttl = modal.NoExpiryTTL
+	}
+	return &modal.SandboxSnapshotFilesystemParams{TTL: ttl, Timeout: types.SnapshotTimeout}
 }
 
 func (s *modalSDKSandbox) ExperimentalGetExitSnapshot(ctx context.Context, timeout time.Duration) (string, error) {
@@ -354,7 +361,7 @@ type ModalClient struct {
 	backendMu sync.Mutex
 	backend   sandboxBackend
 
-	boxLocks    sync.Map // map[string]*sync.Mutex
+	boxLocks    sync.Map // map[string]chan struct{}, which holds one value while locked
 	recentBoxes sync.Map // map[string]cachedBoxTransition
 }
 
@@ -436,19 +443,32 @@ func (c *ModalClient) ensureBackend() (sandboxBackend, error) {
 	return c.backend, nil
 }
 
-func (c *ModalClient) lockBox(key string) func() {
+// lockBox serializes work on a box in this process and across processes. The
+// holder can be taking a long snapshot, so waiting ends when ctx does.
+func (c *ModalClient) lockBox(ctx context.Context, key string) (func(), error) {
 	if key == "" {
 		key = "_default"
 	}
-	v, _ := c.boxLocks.LoadOrStore(key, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
+	v, _ := c.boxLocks.LoadOrStore(key, make(chan struct{}, 1))
+	mu := v.(chan struct{})
+	select {
+	case mu <- struct{}{}:
+	default:
+		select {
+		case mu <- struct{}{}:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("box %q is busy with another operation: %w", key, ctx.Err())
+		}
+	}
 
 	var fileUnlock func()
 	if lockDir := c.resolveLockDir(); lockDir != "" {
-		if fn, err := waitFileLock(context.Background(), lockDir, key, false); err == nil {
-			fileUnlock = fn
+		fn, err := waitFileLock(ctx, lockDir, key, false)
+		if errors.Is(err, errLockHeld) {
+			<-mu
+			return nil, fmt.Errorf("box %q is busy in another modalbox process: %w", key, ctx.Err())
 		}
+		fileUnlock = fn // nil if files cannot be locked here
 	}
 
 	var once sync.Once
@@ -457,9 +477,9 @@ func (c *ModalClient) lockBox(key string) func() {
 			if fileUnlock != nil {
 				fileUnlock()
 			}
-			mu.Unlock()
+			<-mu
 		})
-	}
+	}, nil
 }
 
 func (c *ModalClient) resolveLockDir() string {
@@ -987,7 +1007,10 @@ func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, acceptO
 		return nil, fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, box.Name)
 	}
 
-	unlock := c.lockBox(boxLockKey(box))
+	unlock, err := c.lockBox(ctx, boxLockKey(box))
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 
 	cur, err := c.refreshLatestBox(ctx, box)
@@ -1310,7 +1333,10 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		return nil, fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
 	}
 
-	unlock := c.lockBox(boxLockKey(box))
+	unlock, err := c.lockBox(ctx, boxLockKey(box))
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 
 	cur, err := c.refreshLatestBox(ctx, box)
@@ -1439,7 +1465,10 @@ func (c *ModalClient) snapshot(ctx context.Context, box *types.Box, ttl time.Dur
 		return "", fmt.Errorf("%w: box and sandbox_id or snapshot_image_id are required", types.ErrInvalidConfig)
 	}
 
-	unlock := c.lockBox(boxLockKey(box))
+	unlock, err := c.lockBox(ctx, boxLockKey(box))
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 
 	cur, err := c.refreshLatestBox(ctx, box)
@@ -1636,7 +1665,10 @@ func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
 	if _, err := c.refreshLatestBox(ctx, box); err != nil && box.SandboxID != "" {
 		key = box.SandboxID // the name's lock belongs to the other box
 	}
-	unlock := c.lockBox(key)
+	unlock, err := c.lockBox(ctx, key)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 
 	cur, err := c.refreshLatestBox(ctx, box)

@@ -24,7 +24,7 @@ const (
 
 	// prepareSlack is added to the setup timeout to give the hard lifetime of
 	// the sandbox that prepares a recipe: time to write files and snapshot.
-	prepareSlack = 15 * time.Minute
+	prepareSlack = finalizeTimeout + types.SnapshotTimeout + 5*time.Minute
 
 	// snapshotFormat is part of the cache key. Raise it when modalbox changes
 	// in a way that makes snapshots taken by older versions unusable.

@@ -52,7 +52,7 @@ func tryFileLock(lockDir, key string, shared bool) (func(), error) {
 	}, nil
 }
 
-// waitFileLock is tryFileLock, waiting while the lock is held until ctx is done.
+// waitFileLock is tryFileLock, waiting for a held lock until ctx is done.
 func waitFileLock(ctx context.Context, lockDir, key string, shared bool) (func(), error) {
 	for {
 		release, err := tryFileLock(lockDir, key, shared)
@@ -61,7 +61,7 @@ func waitFileLock(ctx context.Context, lockDir, key string, shared bool) (func()
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, err
 		case <-time.After(lockPollInterval):
 		}
 	}

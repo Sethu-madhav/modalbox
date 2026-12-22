@@ -30,8 +30,9 @@ const (
 	StateRmFailed    = "rm failed"
 )
 
-// DefaultAfterTimeout bounds the --after phase. It runs on a context detached
-// from Ctrl-C so an interrupted fan-out still parks or removes its sandboxes.
+// DefaultAfterTimeout bounds applying --after to one sandbox. It runs on a
+// context detached from Ctrl-C so an interrupted fan-out still parks or removes
+// its sandboxes. A pause gets at least types.PauseTimeout.
 const DefaultAfterTimeout = 5 * time.Minute
 
 // ErrNotStarted is the CreateError of a member whose create never began
@@ -94,7 +95,8 @@ type Deps struct {
 	Pause func(ctx context.Context, box *types.Box) (*types.Box, error)
 	// Remove terminates a sandbox and deletes its local record.
 	Remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
-	// AfterTimeout bounds each --after phase (default DefaultAfterTimeout).
+	// AfterTimeout bounds --after for each sandbox (default
+	// DefaultAfterTimeout). A pause gets at least types.PauseTimeout.
 	AfterTimeout time.Duration
 }
 
@@ -127,11 +129,15 @@ type Fleet struct {
 	ReportKept bool
 }
 
-func (f *Fleet) afterTimeout() time.Duration {
-	if f.AfterTimeout > 0 {
-		return f.AfterTimeout
+func (f *Fleet) afterTimeout(after string) time.Duration {
+	timeout := f.AfterTimeout
+	if timeout <= 0 {
+		timeout = DefaultAfterTimeout
 	}
-	return DefaultAfterTimeout
+	if after == AfterPause {
+		timeout = max(timeout, types.PauseTimeout)
+	}
+	return timeout
 }
 
 // Create creates every member with at most f.Parallel creates in flight,
@@ -224,15 +230,12 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 
 // ApplyAfter pauses, keeps, or removes every created member that has not had
 // --after applied yet (see ApplyAfterOne). It uses a context detached from ctx
-// (bounded by AfterTimeout) so Ctrl-C during the run still parks or removes
+// (bounded per sandbox by AfterTimeout) so Ctrl-C during the run still parks or removes
 // the sandboxes instead of leaving them billing.
 func (f *Fleet) ApplyAfter(ctx context.Context, after string) {
 	if after == AfterKeep {
 		return
 	}
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.afterTimeout())
-	defer cancel()
-
 	sem := make(chan struct{}, max(f.Parallel, 1))
 	var wg sync.WaitGroup
 	for _, m := range f.Members {
@@ -242,7 +245,7 @@ func (f *Fleet) ApplyAfter(ctx context.Context, after string) {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			f.applyAfter(actx, m, after)
+			f.applyAfter(ctx, m, after)
 		})
 	}
 	wg.Wait()
@@ -255,13 +258,13 @@ func (f *Fleet) ApplyAfterOne(ctx context.Context, m *Member, after string) {
 	if after == AfterKeep || !m.Created() || m.afterDone {
 		return
 	}
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.afterTimeout())
-	defer cancel()
-	f.applyAfter(actx, m, after)
+	f.applyAfter(ctx, m, after)
 }
 
-func (f *Fleet) applyAfter(actx context.Context, m *Member, after string) {
+func (f *Fleet) applyAfter(ctx context.Context, m *Member, after string) {
 	m.afterDone = true
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.afterTimeout(after))
+	defer cancel()
 	switch after {
 	case AfterPause:
 		updated, err := f.Pause(actx, m.Box)

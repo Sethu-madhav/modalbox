@@ -182,7 +182,7 @@ func TestRunRecipePreparesOnceThenReuses(t *testing.T) {
 	}
 	prep := h.rl.createOpts[0]
 	if !strings.HasPrefix(prep.Name, "prep-demo-") || !prep.ImageBuild.IsSet() || prep.GPU != "L4,A10G" || len(prep.Services) != 0 ||
-		prep.Tags["modalbox_run"] != "first" || prep.SessionSecs != 45*60 || len(prep.ExtraPorts) != 0 {
+		prep.Tags["modalbox_run"] != "first" || prep.SessionSecs != 60*60 || len(prep.ExtraPorts) != 0 {
 		t.Errorf("prepare create opts = %+v", prep)
 	}
 	for _, c := range h.rl.createOpts[1:] {

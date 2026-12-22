@@ -11,8 +11,6 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-const recipeCleanupTimeout = 3 * time.Minute
-
 // provisionRecipe runs once after the box is created and saved: it writes
 // the recipe and generated scripts into the box, runs setup (unless
 // skipSetup), and installs the service. On failure the box is paused (or,
@@ -48,7 +46,7 @@ func provisionRecipe(ctx context.Context, lc types.LifecycleClient, st types.Sto
 }
 
 func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.Store, box *types.Box, r *recipe.Recipe, cause error, errOut io.Writer) error {
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recipeCleanupTimeout)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.PauseTimeout)
 	defer cancel()
 
 	fmt.Fprintf(errOut, "\nSetup of recipe %q failed: %v\n", r.Name, cause)
@@ -67,6 +65,9 @@ func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.S
 		fmt.Fprintf(errOut, "  Remove:     modalbox rm %s\n", box.Name)
 	} else {
 		fmt.Fprintf(errOut, "Could not pause box %q: %v\nTerminating its sandbox so it stops billing.\n", box.Name, perr)
+		// The pause may have used up its time.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+		defer cancel()
 		if terr := lc.Terminate(cctx, box); terr != nil {
 			fmt.Fprintf(errOut, "Could not terminate sandbox %s either: %v\n", box.SandboxID, terr)
 			fmt.Fprintf(errOut, "It keeps billing until its idle timeout (%s). Remove it with: modalbox rm %s --force\n", formatDurationShort(box.IdleSecs), box.Name)

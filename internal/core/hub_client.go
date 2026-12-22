@@ -17,7 +17,10 @@ import (
 const (
 	hubMetaTimeout   = 10 * time.Second
 	hubActionTimeout = 90 * time.Second
-	maxHubBodyBytes  = 4 << 20 // 4 MiB
+	// The hub stops pausing when the request is given up, so this has to outlast
+	// the snapshot it takes.
+	hubPauseTimeout = types.PauseTimeout + time.Minute
+	maxHubBodyBytes = 4 << 20 // 4 MiB
 )
 
 // Compile-time check that HTTPHubClient implements types.HubClient.
@@ -43,6 +46,7 @@ type HTTPHubClient struct {
 	token        string
 	metaClient   *http.Client
 	actionClient *http.Client
+	pauseClient  *http.Client
 }
 
 // NewHubClient creates an HTTPHubClient targeting baseURL with an optional Bearer token.
@@ -52,6 +56,7 @@ func NewHubClient(baseURL, token string) *HTTPHubClient {
 		token:        strings.TrimSpace(token),
 		metaClient:   &http.Client{Timeout: hubMetaTimeout},
 		actionClient: &http.Client{Timeout: hubActionTimeout},
+		pauseClient:  &http.Client{Timeout: hubPauseTimeout},
 	}
 }
 
@@ -140,7 +145,7 @@ func (c *HTTPHubClient) WakeBox(ctx context.Context, name string) (*types.Box, e
 // PauseBox calls POST /api/v1/boxes/{name}/pause.
 func (c *HTTPHubClient) PauseBox(ctx context.Context, name string) (*types.Box, error) {
 	path := fmt.Sprintf("/api/v1/boxes/%s/pause", url.PathEscape(name))
-	body, err := c.do(ctx, c.actionClient, http.MethodPost, path)
+	body, err := c.do(ctx, c.pauseClient, http.MethodPost, path)
 	if err != nil {
 		return nil, err
 	}

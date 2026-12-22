@@ -255,3 +255,39 @@ func TestFleetReportsASandboxItCouldNotTerminate(t *testing.T) {
 		t.Errorf("leftover report:\n%s", got)
 	}
 }
+
+func TestFleetGivesEachPauseTimeForItsSnapshot(t *testing.T) {
+	f, _ := newTestFleet(&fakeLC{}, 3, 1)
+	var left []time.Duration
+	remaining := func(ctx context.Context) time.Duration {
+		d, _ := ctx.Deadline()
+		return time.Until(d)
+	}
+	f.Pause = func(ctx context.Context, b *types.Box) (*types.Box, error) {
+		left = append(left, remaining(ctx))
+		time.Sleep(200 * time.Millisecond)
+		return b, nil
+	}
+	f.AfterTimeout = DefaultAfterTimeout // what fork passes
+	f.Create(context.Background(), nil)
+	f.ApplyAfter(context.Background(), AfterPause)
+	for i, d := range left {
+		// Waiting for the others must not use up a sandbox's time.
+		if d <= types.SnapshotTimeout || d < types.PauseTimeout-150*time.Millisecond {
+			t.Errorf("pause %d has %s", i, d)
+		}
+	}
+	if len(left) != 3 {
+		t.Errorf("%d pauses", len(left))
+	}
+
+	f, _ = newTestFleet(&fakeLC{}, 1, 1)
+	f.Remove = func(ctx context.Context, _ *types.Box, _ io.Writer) error {
+		if d := remaining(ctx); d > DefaultAfterTimeout {
+			t.Errorf("rm has %s", d)
+		}
+		return nil
+	}
+	f.Create(context.Background(), nil)
+	f.ApplyAfterOne(context.Background(), f.Members[0], AfterRm)
+}
