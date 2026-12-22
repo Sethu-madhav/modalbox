@@ -45,6 +45,8 @@ curl -fsSL https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/script
 irm https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.ps1 | iex          # Windows PowerShell
 ```
 
+After an update, restart `modalbox serve` and the clients that run `modalbox mcp`. Processes of an older version don't take part in all of the locking that keeps two modalbox processes from changing the same box at once.
+
 modalbox finds Modal credentials in `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, in `~/.modal.toml` (written by `modal token set`), or in the macOS Keychain (service `modalbox` or `modal`). Then:
 
 ```bash
@@ -242,7 +244,7 @@ modalbox setup all --dry-run                         # preview; --uninstall remo
 
 `setup` changes only modalbox's own entry in a client's config and keeps an `env` block and arguments you added to it. In Codex's `config.toml`, comments and layout stay as they are. The exception is Claude Code with the `claude` command installed: if the entry has to be replaced, `env` and other settings in it are lost. `setup` names them first, and `--dry-run` shows this without changing anything. Config files are written with mode 0600, and symlinks, including `~/.ssh/config`, are followed rather than replaced.
 
-One server allows 3 active runs and 16 sandboxes at a time. Its runs end when the client disconnects. Use `modalbox run` for work that must outlive the client. Tools report problems such as an expiring snapshot in `warnings`, and `modalbox_run_status` shows output that couldn't be copied as `unsaved_output`.
+One server allows 3 active runs and 16 sandboxes at a time. Its runs end when the client disconnects: their sandboxes are removed, or paused if they hold finished output that isn't copied yet. If the client kills the server before such a pause is done, the sandbox stays in `modalbox ls` and is billed until its [maximum runtime](#how-sandboxes-get-shut-down) unless you pause or remove it. Use `modalbox run` for work that must outlive the client. Tools report problems such as an expiring snapshot in `warnings`, and `modalbox_run_status` shows output that couldn't be copied as `unsaved_output`.
 
 ## HTTP proxy and hub
 
@@ -263,7 +265,9 @@ A hub client can list, wake, pause and connect to boxes. `up`, `run`, `recipe pr
 
 ### Authentication
 
-The proxy adds each box's own token when it forwards to the main port, so whoever can reach the proxy can use your boxes. It tells requests apart as follows.
+The proxy adds each box's own token when it forwards to the main port, so whoever can reach the proxy can use your boxes. One case needs a new snapshot: a persistent (`sx-`) box cloned from a T3 box that was created with v0.1.0 accepts the source's token instead of its own. Create the T3 box again with a newer version, not from the old snapshot, and clone that one.
+
+The proxy tells requests apart as follows.
 
 | Request | Box URLs | `/api/v1/*` |
 | :--- | :--- | :--- |

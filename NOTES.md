@@ -28,7 +28,12 @@ Each platform statement has one of these sources:
 
 **Tunnels.** URLs belong to the `sx-` object, so they stay the same across a pause and can be read without waking it (SDK).
 
-**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. The stopping matters because PID 1 has by then already started whatever the source snapshot had on record. On each resume, `modalbox-init` reads `config.env` again.
+**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. It restarts the auth proxy only if its token or port changed, because a restart ends the sessions that go through it. On each resume, `modalbox-init` reads `config.env` again.
+
+**Whose configuration is it?** A clone starts with the `config.env` of its source and runs with it until its own bootstrap. If PID 1 started services in that time, the source's token would open T3 and SSH in the clone. So `Create` puts a random `--box-id` into the sandbox's command and sends the same value to the bootstrap as `MODALBOX_BOX_ID`, which saves it in `config.env`. While the two differ, PID 1 starts no services. Without `--box-id` it starts them.
+
+- We assume that a resumed sandbox gets the same command again (not observed). If it didn't, its services would start without this check, or not at all if the id were different.
+- `init.sh` is part of the snapshot, so a clone runs its source's version. Versions without `--box-id` have already started what was on record when the bootstrap arrives. The one in v0.1.0 also leaves a running auth proxy alone, so the clone keeps accepting the source's token and rejects its own.
 
 **`MODALBOX_SERVICES`** has three meanings for `image/init.sh`, on every kind of sandbox:
 
@@ -88,18 +93,22 @@ Several modalbox processes often run at once; desktop clients start one `ssh-pro
 
 | Lock | Kind | Purpose |
 | :--- | :--- | :--- |
-| `<box>` | Exclusive | `lockBox`: one wake, pause, snapshot or terminate at a time. Waiting ends with the caller's context, because a snapshot can hold the lock for minutes. |
+| `<box>` | Exclusive | `lockBox`: one wake, pause, snapshot or removal at a time. Waiting ends with the caller's context, because a snapshot can hold the lock for minutes. |
+| `snapshot_<box>` | Exclusive; checked with a shared lock | `markSnapshotting`: the holder of `<box>` is only taking a snapshot of a running sandbox. A wake that finds the sandbox running then returns without `<box>`, so new connections don't wait. A pause doesn't take it. |
 | `create_<box>` | Shared | `markCreating`: tells `reap` that a sandbox may exist before its record does. `Create` holds it until 2 minutes after it returns, so save the box within that time. |
 | `reserve_<box>` | Exclusive | `core.ReserveName`: claims a name before a long create. `recipe prepare` uses it so that two processes don't pay for the same setup. |
 
 - After you get a reservation, look at local state again: the previous holder may just have finished.
 - The age of a sandbox doesn't tell `reap` whether its create is over, because the creation tag is set before the image build and the wait for a GPU. Call `BoxInProgress` first and read local state after it, not the other way round. Neither covers other machines.
+- **Removing.** `boxops.Remove` and `ForceRemove` delete the record while `<box>` is still locked, through the optional interface `types.BoxRemover`. A wake that gets the lock afterwards finds no record and fails, instead of starting a sandbox that nothing points at.
+- **Saving after a wake.** Use `boxops.SaveWoken` after `EnsureRunning`. If the wake changed nothing it writes only the status and the activity time, because writing the whole record could undo a snapshot that another process is saving. `internal/ssh/proxy.go` does the same by hand, because `boxops` imports `ssh`.
+- **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does.
 
 ### A name is not an identity
 
 Another process can take a box name, or remove a box and reuse its name. Use `Box.SameBox` before you act on a record found by name. It compares the sandbox ID, then the auth token, which is random per create and survives a wake, and the creation time only if a token is missing. Don't change the token of an existing box.
 
-`refreshLatestBox` returns `errNameReused` when the name now belongs to another box. Wake, pause and snapshot then refuse. `Terminate` acts on the sandbox it was given, and `boxops.Forget` keeps the other box's record.
+`refreshLatestBox` returns `errNameReused` when the name now belongs to another box. Wake, pause and snapshot then refuse. `Terminate` acts on the sandbox it was given, and `boxops.Forget` keeps the other box's record. `Forget` fails if the same box has a new sandbox since it was read.
 
 ### Sandboxes that must not be left behind
 
@@ -122,7 +131,7 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 **Command time limits** must be whole seconds; the SDK refuses to start an exec otherwise. `fanout.CheckTimeout` checks this before any sandbox is created.
 
-**SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. `auth-proxy.js` in `image/init.sh` has a similar handler at `/__modalbox/ssh` on port 3773.
+**SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. The connection itself carries only SSH bytes, so a warning about the wake, such as lost files, travels in the handshake response as `X-Modalbox-Warning` (`ssh.EncodeWarning`), and the client prints it to stderr. Older clients ignore it. If the hub refuses the handshake, the client shows the `error` from its JSON body. `auth-proxy.js` in `image/init.sh` has a similar handler at `/__modalbox/ssh` on port 3773.
 
 ### Copying results out
 
@@ -132,7 +141,15 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
 - `RetryTransfer` tries three times. Wrap an error in `fanout.Permanent` if another try can't help, such as a full local disk.
-- If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. After an interrupt or when there is no output directory, `Unsaved` stays unset and `--after` applies as usual. The MCP server's `boxTracker` leaves paused sandboxes alone when it shuts down.
+- If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. If there is no output directory, `Unsaved` stays unset and `--after` applies as usual.
+
+### Interrupts
+
+The first Ctrl-C cancels the context. The output of a command that was still running isn't copied, but one that had finished counts as above: if its output isn't completely copied, `Unsaved` is set.
+
+- `fanout.Live` knows at any moment what each sandbox is doing and, from the exit of a command until its output is copied, that it has the only copy (`Hold`, `Release`).
+- `finishOrQuit` in `cmd/modalbox/interrupt.go` handles further Ctrl-Cs in `run` and `fork`. The second lists what is still going on. The third exits with status 130, leaves the rest as it is, and prints how to save or remove each sandbox. It is ignored within a second of the list, so that pressing the keys several times in a row doesn't leave sandboxes behind.
+- When the MCP server stops, its client may kill it within seconds. `beginStop` therefore removes the sandboxes at once, except those with the only copy of an output, which are paused. `pauseToKeep` sets `keep` on a sandbox before it pauses it, and the mark stays even if the pause fails. `removeOnce` refuses a sandbox that is marked or held in `Live`; both are checked under one lock. The server waits up to 5 minutes, and `types.PauseTimeout` longer for such a pause. It logs these sandboxes first, in case it is killed.
 
 ## 7. Tags, listing and cost
 
