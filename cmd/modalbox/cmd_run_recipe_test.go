@@ -171,11 +171,30 @@ func (h *recipeRunHarness) run(t *testing.T, mut func(*runOptions)) error {
 	return runRun(context.Background(), h.deps(), o)
 }
 
+func (h *recipeRunHarness) planPrepare(t *testing.T) *batch.PreparePlan {
+	t.Helper()
+	plan, err := batch.PlanPrepare(context.Background(), h.deps(), runOptions{Recipe: h.path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
 func TestRunRecipePreparesOnceThenReuses(t *testing.T) {
 	h := newRecipeRunHarness(t)
 	collect := t.TempDir()
+	before := h.planPrepare(t)
+	if before.Saved != nil || len(before.Notice) != 4 || len(h.rl.createOpts) != 0 {
+		t.Errorf("plan before = %+v", before)
+	}
 	if err := h.run(t, func(o *runOptions) { o.Count = 2; o.CollectDir = collect; o.RunID = "first" }); err != nil {
 		t.Fatalf("%v\n%s", err, h.errOut)
+	}
+	if !strings.Contains(h.errOut.String(), strings.Join(before.Notice, "\n")) {
+		t.Errorf("the run did not announce what was planned, %q:\n%s", before.Notice, h.errOut)
+	}
+	if after := h.planPrepare(t); after.Saved == nil || after.Saved.ImageID != "im-prepx" || after.Notice != nil {
+		t.Errorf("plan after = %+v", after)
 	}
 	if h.rl.setups != 1 || len(h.rl.createOpts) != 3 {
 		t.Fatalf("setups=%d creates=%d", h.rl.setups, len(h.rl.createOpts))

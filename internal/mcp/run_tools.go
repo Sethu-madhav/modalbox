@@ -332,7 +332,7 @@ func (m *runManager) plan(ctx context.Context, opts batch.Options) (runPlan, err
 	// Normalize accepted opts, so an error of CheckPrepare can only mean that
 	// the run starts without a prepared snapshot.
 	if r != nil && opts.CheckPrepare() == nil {
-		prep, err := m.checkPrepared(ctx, r, opts)
+		prep, err := m.checkPrepared(ctx, opts)
 		if err != nil {
 			return p, err
 		}
@@ -350,72 +350,28 @@ func (m *runManager) plan(ctx context.Context, opts batch.Options) (runPlan, err
 	if opts.CollectDir == "" {
 		p.Notes = append(p.Notes, "No collect_dir: everything the sandboxes write is deleted with them.")
 	}
+	for _, n := range types.GPUNotes(opts.GPU) {
+		p.Notes = append(p.Notes, n+".")
+	}
 	if opts.Profile == string(types.ProfileGPU) {
 		p.Notes = append(p.Notes, "GPU sandboxes have an idle timeout of at most 10 minutes. Whether a running command counts as activity is unverified; if a long command is cut off, suspect this first.")
 	}
 	return p, nil
 }
 
-var errPlanOnly = errors.New("planning only")
-
-// planLifecycle refuses every call and remembers whether a sandbox was asked
-// for.
-type planLifecycle struct {
-	onCreate func()
-}
-
-func (l planLifecycle) Create(context.Context, types.CreateOpts) (*types.Box, error) {
-	l.onCreate()
-	return nil, errPlanOnly
-}
-func (planLifecycle) EnsureRunning(context.Context, *types.Box) (*types.Box, error) {
-	return nil, errPlanOnly
-}
-func (planLifecycle) Pause(context.Context, *types.Box) (*types.Box, error) { return nil, errPlanOnly }
-func (planLifecycle) Snapshot(context.Context, *types.Box) (string, error)  { return "", errPlanOnly }
-func (planLifecycle) Terminate(context.Context, *types.Box) error           { return errPlanOnly }
-func (planLifecycle) ExecStream(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error) {
-	return nil, errPlanOnly
-}
-func (planLifecycle) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
-	return "", errPlanOnly
-}
-func (planLifecycle) TunnelURL(context.Context, *types.Box) (string, error) { return "", errPlanOnly }
-func (planLifecycle) CheckAuth(context.Context) error                       { return errPlanOnly }
-
-// checkPrepared finds out whether opts' recipe has a usable snapshot. Package
-// batch has no function for that and its cache key is private, so this calls
-// batch.Prepare with a lifecycle client that cannot create anything: Prepare
-// either returns the saved snapshot or gets as far as asking for a sandbox,
-// having said what that would cost. It changes nothing in local state either
-// way, because it saves only after a successful create.
-func (m *runManager) checkPrepared(ctx context.Context, r *recipe.Recipe, opts batch.Options) (*planPrepare, error) {
-	var out bytes.Buffer
-	detail, needed := "", false
-	deps := batch.Deps{
-		Store: m.cfg.Deps.Store, BaseOpts: m.cfg.Deps.BaseOpts, Workspace: m.cfg.Deps.Workspace,
-		NewRunID: m.cfg.Deps.NewRunID, ErrOut: &out,
-		Lifecycle: planLifecycle{onCreate: func() { detail, needed = out.String(), true }},
-	}
-	opts.JSON = true
-	p, err := batch.Prepare(ctx, deps, opts)
-	switch {
-	case needed:
-		// Leave out the recipe's status, which the plan has already, and
-		// "[box] creating ...".
-		var lines []string
-		for _, l := range strings.Split(strings.TrimSpace(detail), "\n") {
-			if !strings.HasPrefix(l, "[") && l != fmt.Sprintf("Recipe %q (%s): %s", r.Name, r.Status, r.StatusNote) {
-				lines = append(lines, l)
-			}
-		}
-		return &planPrepare{Needed: true, Detail: strings.Join(lines, "\n")}, nil
-	case err != nil:
+// checkPrepared says whether a run with opts starts from a saved snapshot of
+// its recipe or has to prepare it first.
+func (m *runManager) checkPrepared(ctx context.Context, opts batch.Options) (*planPrepare, error) {
+	plan, err := batch.PlanPrepare(ctx, m.cfg.Deps, opts)
+	if err != nil {
 		return nil, err
 	}
-	d := fmt.Sprintf("Starts from saved snapshot %s of %s.", p.SnapshotID, p.CreatedAt.UTC().Format("2006-01-02"))
-	if p.UsableUntil != nil {
-		d += fmt.Sprintf(" It is prepared again after %s.", p.UsableUntil.UTC().Format("2006-01-02"))
+	if plan.Saved == nil {
+		return &planPrepare{Needed: true, Detail: strings.Join(plan.Notice, "\n")}, nil
+	}
+	d := fmt.Sprintf("Starts from saved snapshot %s of %s.", plan.Saved.SnapshotID, plan.Saved.CreatedAt.UTC().Format("2006-01-02"))
+	if until := plan.Saved.UsableUntil; until != nil {
+		d += fmt.Sprintf(" It is prepared again after %s.", until.UTC().Format("2006-01-02"))
 	}
 	return &planPrepare{Detail: d + " Whether Modal still has the image was not checked."}, nil
 }

@@ -29,7 +29,7 @@ func TestBuiltinRecipesNormalize(t *testing.T) {
 		if len(o.warnings) != 1 || !strings.Contains(o.warnings[0], "--collect") {
 			t.Errorf("%s: warnings %q", r.Name, o.warnings)
 		}
-		c, err := prepareCreateOpts(context.Background(), Deps{}, &o, "x")
+		c, err := prepareCreateOpts(context.Background(), Deps{}, &o)
 		if err != nil {
 			t.Fatal(err)
 		}

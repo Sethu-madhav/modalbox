@@ -136,12 +136,95 @@ func Prepare(ctx context.Context, deps Deps, opts Options) (*Prepared, error) {
 	return p, nil
 }
 
+// PreparePlan says whether a recipe has to be prepared before a run.
+type PreparePlan struct {
+	// Saved is the snapshot a run starts from, nil if there is no usable one.
+	Saved *Prepared
+	// Notice says, in lines, why the recipe must be prepared and what that
+	// costs; nil with Saved.
+	Notice []string
+
+	snapshotID string
+	outdated   *types.Snapshot  // the unusable record with that ID, if any
+	create     types.CreateOpts // resolved, without the run tag
+}
+
+// PlanPrepare finds out from local state what Prepare would do with the same
+// options. It creates and changes nothing. Whether Modal still has the image of
+// a saved snapshot is not checked.
+func PlanPrepare(ctx context.Context, deps Deps, opts Options) (*PreparePlan, error) {
+	if err := opts.CheckPrepare(); err != nil {
+		return nil, err
+	}
+	return planPrepare(ctx, deps, &opts)
+}
+
+// planPrepare is PlanPrepare for options that were already checked.
+func planPrepare(ctx context.Context, deps Deps, opts *Options) (*PreparePlan, error) {
+	r, st := opts.recipe, deps.Store
+	c, err := prepareCreateOpts(ctx, deps, opts)
+	if err != nil {
+		return nil, err
+	}
+	key := snapshotKey(opts, c, deps.Workspace)
+	plan := &PreparePlan{snapshotID: "recipe-" + r.Name + "-" + key}
+
+	saved, err := st.GetSnapshot(ctx, plan.snapshotID)
+	if err != nil && !errors.Is(err, types.ErrSnapshotNotFound) {
+		return nil, fmt.Errorf("look up saved snapshot %s: %w", plan.snapshotID, err)
+	}
+	why := "there is no saved snapshot of it on this machine"
+	if err == nil && saved != nil && strings.TrimSpace(saved.ImageID) != "" {
+		usableUntil := usableUntil(saved)
+		switch {
+		case opts.Rebuild:
+			why = "--rebuild was given"
+		case usableUntil != nil && time.Now().After(*usableUntil):
+			why = fmt.Sprintf("its saved snapshot from %s has expired on Modal or is about to", saved.CreatedAt.Format("2006-01-02"))
+		default:
+			plan.Saved = &Prepared{
+				Name: r.Name, Source: r.Source, Status: r.Status, SnapshotID: plan.snapshotID,
+				ImageID: saved.ImageID, Cached: true, CreatedAt: saved.CreatedAt, UsableUntil: usableUntil,
+			}
+			return plan, nil
+		}
+		plan.outdated = saved
+	}
+
+	c.Name = prepareBoxName(r.Name, key)
+	if plan.create, _, err = core.ResolveCreateOpts(c); err != nil {
+		return nil, fmt.Errorf("recipe %s: %w", r.Name, err)
+	}
+	// The name is the same for every prepare of this snapshot, so a second
+	// modalbox process finds the first one's box and does not pay as well.
+	if other, err := st.GetBox(ctx, c.Name); err == nil {
+		return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox process on this machine, or an earlier one was killed: box %s, created %s ago, %s. Run this again once it is done, or remove the box with `modalbox rm --force %s`",
+			types.ErrBoxExists, r.Name, other.Name, fanout.FormatDuration(time.Since(other.CreatedAt).Round(time.Second)), other.Status, other.Name)
+	} else if !errors.Is(err, types.ErrBoxNotFound) {
+		return nil, fmt.Errorf("look up box %s: %w", c.Name, err)
+	}
+
+	rate := hourlyRate(plan.create)
+	machine := "profile " + string(plan.create.Profile)
+	if plan.create.GPU != "" {
+		machine = "GPU " + plan.create.GPU
+	}
+	plan.Notice = append(plan.Notice, fmt.Sprintf("Recipe %q must be prepared first: %s. This costs extra, once:", r.Name, why))
+	if plan.create.ImageBuild.IsSet() {
+		plan.Notice = append(plan.Notice, "  - Modal builds the recipe's image if it is not cached. That can take a long time and is not in the estimate below.")
+	}
+	plan.Notice = append(plan.Notice,
+		fmt.Sprintf("  - One sandbox (%s, box %s) then runs setup for at most %s: up to ~$%.2f at the list price of $%.2f/hr, plus CPU/memory used above the profile floor.", machine, c.Name, shortDuration(r.SetupTimeout), rate*r.SetupTimeout.Hours(), rate),
+		"  - It is snapshotted and removed. Later runs on this machine start from the snapshot.")
+	return plan, nil
+}
+
 // prepareCreateOpts describes the sandbox that runs the recipe's setup. It
 // has no service (Services is empty): one that is running would hold GPU
 // memory during setup, and its name would be saved in the snapshot's box
 // configuration and start it in every sandbox of every run.
-func prepareCreateOpts(ctx context.Context, deps Deps, opts *Options, runID string) (types.CreateOpts, error) {
-	c := withRunTag(deps.template(opts.create), runID)
+func prepareCreateOpts(ctx context.Context, deps Deps, opts *Options) (types.CreateOpts, error) {
+	c := deps.template(opts.create)
 	c.ExtraPorts = nil
 	c.SessionSecs = int((opts.recipe.SetupTimeout + prepareSlack) / time.Second)
 	if opts.From != "" {
@@ -210,62 +293,20 @@ func snapshotKey(opts *Options, c types.CreateOpts, workspace string) string {
 // prepareRecipe returns the saved snapshot of opts.recipe, or creates it.
 func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts *Options, runID string) (*Prepared, error) {
 	r, st := opts.recipe, deps.Store
-	c, err := prepareCreateOpts(ctx, deps, opts, runID)
+	plan, err := planPrepare(ctx, deps, opts)
 	if err != nil {
 		return nil, err
 	}
-	key := snapshotKey(opts, c, deps.Workspace)
-	p := &Prepared{Name: r.Name, Source: r.Source, Status: r.Status, SnapshotID: "recipe-" + r.Name + "-" + key}
-
-	saved, err := st.GetSnapshot(ctx, p.SnapshotID)
-	if err != nil && !errors.Is(err, types.ErrSnapshotNotFound) {
-		return nil, fmt.Errorf("look up saved snapshot %s: %w", p.SnapshotID, err)
+	if p := plan.Saved; p != nil {
+		console.Progressf("Using the saved snapshot %s of recipe %q (%s, prepared %s); setup is not run again.", p.SnapshotID, r.Name, p.ImageID, p.CreatedAt.Format("2006-01-02 15:04 MST"))
+		return p, nil
 	}
-	why := "there is no saved snapshot of it on this machine"
-	if err == nil && saved != nil && strings.TrimSpace(saved.ImageID) != "" {
-		usableUntil := usableUntil(saved)
-		switch {
-		case opts.Rebuild:
-			why = "--rebuild was given"
-		case usableUntil != nil && time.Now().After(*usableUntil):
-			why = fmt.Sprintf("its saved snapshot from %s has expired on Modal or is about to", saved.CreatedAt.Format("2006-01-02"))
-		default:
-			p.ImageID, p.Cached, p.CreatedAt, p.UsableUntil = saved.ImageID, true, saved.CreatedAt, usableUntil
-			console.Progressf("Using the saved snapshot %s of recipe %q (%s, prepared %s); setup is not run again.", p.SnapshotID, r.Name, p.ImageID, saved.CreatedAt.Format("2006-01-02 15:04 MST"))
-			return p, nil
-		}
-	} else {
-		saved = nil
-	}
-
-	c.Name = prepareBoxName(r.Name, key)
-	resolved, _, err := core.ResolveCreateOpts(c)
-	if err != nil {
-		return nil, fmt.Errorf("recipe %s: %w", r.Name, err)
-	}
-	// The name is the same for every prepare of this snapshot, so a second
-	// modalbox process finds the first one's box and does not pay as well.
-	if other, err := st.GetBox(ctx, c.Name); err == nil {
-		return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox process on this machine, or an earlier one was killed: box %s, created %s ago, %s. Run this again once it is done, or remove the box with `modalbox rm --force %s`",
-			types.ErrBoxExists, r.Name, other.Name, fanout.FormatDuration(time.Since(other.CreatedAt).Round(time.Second)), other.Status, other.Name)
-	} else if !errors.Is(err, types.ErrBoxNotFound) {
-		return nil, fmt.Errorf("look up box %s: %w", c.Name, err)
-	}
-
-	rate := hourlyRate(resolved)
-	machine := "profile " + string(resolved.Profile)
-	if resolved.GPU != "" {
-		machine = "GPU " + resolved.GPU
-	}
-	console.Progressf("Recipe %q must be prepared first: %s. This costs extra, once:", r.Name, why)
-	if resolved.ImageBuild.IsSet() {
-		console.Progressf("  - Modal builds the recipe's image if it is not cached. That can take a long time and is not in the estimate below.")
-	}
-	console.Progressf("  - One sandbox (%s, box %s) then runs setup for at most %s: up to ~$%.2f at the list price of $%.2f/hr, plus CPU/memory used above the profile floor.", machine, c.Name, shortDuration(r.SetupTimeout), rate*r.SetupTimeout.Hours(), rate)
-	console.Progressf("  - It is snapshotted and removed. Later runs on this machine start from the snapshot.")
+	console.Progressf("%s", strings.Join(plan.Notice, "\n"))
+	p := &Prepared{Name: r.Name, Source: r.Source, Status: r.Status, SnapshotID: plan.snapshotID}
+	saved, c := plan.outdated, withRunTag(plan.create, runID)
 
 	start := time.Now()
-	m := fanout.NewMember(0, c.Name, resolved)
+	m := fanout.NewMember(0, c.Name, c)
 	fleet := &fanout.Fleet{
 		Deps:         deps.fleetDeps(),
 		Console:      console,
