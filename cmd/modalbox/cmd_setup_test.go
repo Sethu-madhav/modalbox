@@ -52,4 +52,11 @@ func TestSetupAllowDir(t *testing.T) {
 	if out, err := run("--uninstall"); err != nil || strings.Contains(out, "Hint: ") {
 		t.Errorf("uninstall: %v\n%s", err, out)
 	}
+
+	if err := os.WriteFile(config, []byte(`{"mcpServers":{"modalbox":{"command":"op","args":["run","s3cret"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("--dry-run"); err != nil || !strings.Contains(out, "Warning: claude-desktop: would replace") || strings.Contains(out, "s3cret") {
+		t.Errorf("what is lost: %v\n%s", err, out)
+	}
 }

@@ -456,6 +456,7 @@ type runView struct {
 	// MayStillBeBilled lists sandboxes a finished run could not remove.
 	MayStillBeBilled []string      `json:"may_still_be_billed,omitempty"`
 	Problems         []string      `json:"problems,omitempty"`
+	Warnings         []string      `json:"warnings,omitempty"`
 	Sandboxes        []sandboxView `json:"sandboxes"`
 	Items            []itemView    `json:"items,omitempty"`
 
@@ -552,6 +553,7 @@ func (r *managedRun) view(outputLines int) runView {
 		runSummary: r.summary(now), MaxRuntimeSecs: r.plan.MaxRuntimeSecs, CollectDir: r.plan.CollectDir,
 		Sandboxes:         []sandboxView{},
 		BilledCostCommand: fanout.BilledCostCommand(fanout.TagRun, r.id),
+		Warnings:          r.boxes.sourceWarnings(),
 	}
 	v.Output, v.OutputTruncated = r.log.tail(outputLines, maxOutputReplyBytes)
 	// The summary decides, so that one answer does not mix two states.

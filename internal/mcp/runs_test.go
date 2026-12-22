@@ -587,3 +587,20 @@ func TestOutputLog(t *testing.T) {
 		t.Errorf("empty tail = %q, %v", got, more)
 	}
 }
+
+// The warning is also printed, but output is cut to the last lines.
+func TestRunStatusWarnsAboutOutdatedSource(t *testing.T) {
+	h := newRunHarness(t)
+	close(h.release)
+	if err := h.st.CreateBox(context.Background(), &types.Box{
+		Name: "src", SandboxID: "sb-second", Profile: types.ProfileGPU, GPU: "T4", Status: types.StatusPaused,
+		SnapshotImageID: "im-first", SnapshotInfo: &types.ImageInfo{ImageID: "im-first", SandboxID: "sb-first"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.lc.snapshotF = func(context.Context, *types.Box) (string, error) { return "im-first", nil }
+	st := h.waitDone(t, h.start(t, map[string]any{"from": "src"}))
+	if w, _ := st["warnings"].([]any); len(w) != 1 || !strings.Contains(w[0].(string), "im-first was taken before that") {
+		t.Errorf("warnings = %v", st["warnings"])
+	}
+}

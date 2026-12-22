@@ -483,6 +483,14 @@ func toolErrorResult(msg string) toolCallResult {
 	}
 }
 
+// withWarnings adds warnings to an error, which has no field for them.
+func withWarnings(res toolCallResult, warnings []string) toolCallResult {
+	for _, w := range warnings {
+		res.Content[0].Text += "\nWarning: " + w
+	}
+	return res
+}
+
 // --- Tool Definitions ---
 
 func (s *Server) allToolDefinitions() []toolDefinition {
@@ -744,6 +752,16 @@ type boxSummary struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
+// boxWarnings returns what the user should know about the wake or pause that
+// returned b, and about its sandbox.
+func boxWarnings(b *types.Box) []string {
+	var warnings []string
+	if b.Warning != "" {
+		warnings = append(warnings, b.Warning)
+	}
+	return append(warnings, types.SandboxWarnings(b)...)
+}
+
 func (s *Server) summarizeBox(b *types.Box) boxSummary {
 	var previewURLs map[int]string
 	if len(b.ExtraPorts) > 0 {
@@ -757,12 +775,6 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 			previewURLs = nil
 		}
 	}
-
-	var warnings []string
-	if b.Warning != "" {
-		warnings = append(warnings, b.Warning)
-	}
-	warnings = append(warnings, types.SandboxWarnings(b)...)
 
 	return boxSummary{
 		Name:               b.Name,
@@ -781,7 +793,7 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 		EstimatedHourlyUSD: types.EstimateHourlyRate(b),
 		EstimateUpperBound: b.Status == types.StatusRunning && types.EstimateIsUpperBound(b),
 		LastActiveAt:       b.LastActiveAt,
-		Warnings:           warnings,
+		Warnings:           boxWarnings(b),
 	}
 }
 
@@ -793,9 +805,20 @@ func (s *Server) toolList(ctx context.Context) toolCallResult {
 	if err != nil {
 		return toolErrorResult(fmt.Sprintf("list boxes: %v", err))
 	}
+	snaps, err := s.store.ListSnapshots(ctx, "")
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("list snapshots: %v", err))
+	}
+	ofBox := map[string][]*types.Snapshot{}
+	for _, snap := range snaps {
+		ofBox[snap.BoxName] = append(ofBox[snap.BoxName], snap)
+	}
+	now := time.Now()
 	summaries := make([]boxSummary, 0, len(boxes))
 	for _, b := range boxes {
-		summaries = append(summaries, s.summarizeBox(b))
+		summary := s.summarizeBox(b)
+		summary.Warnings = append(summary.Warnings, types.SnapshotWarnings([]*types.Box{b}, ofBox[b.Name], now)...)
+		summaries = append(summaries, summary)
 	}
 	return toolJSONResult(summaries)
 }
@@ -996,7 +1019,7 @@ func (s *Server) toolWake(ctx context.Context, rawArgs json.RawMessage) toolCall
 	}
 	updated.LastActiveAt = time.Now().UTC()
 	if err := s.store.UpdateBox(ctx, updated); err != nil {
-		return toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err))
+		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err)), boxWarnings(updated))
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, "woken via mcp")
 
@@ -1037,7 +1060,7 @@ func (s *Server) toolPause(ctx context.Context, rawArgs json.RawMessage) toolCal
 		updated.Status = types.StatusPaused
 	}
 	if err := s.store.UpdateBox(ctx, updated); err != nil {
-		return toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err))
+		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err)), boxWarnings(updated))
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventPaused, "paused via mcp")
 
@@ -1056,6 +1079,8 @@ type execOutput struct {
 	ExitCode int    `json:"exit_code"`
 	Stdout   string `json:"stdout"`
 	Stderr   string `json:"stderr"`
+	// Warnings are those of the wake, if the box had to be woken.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func parseCommandArg(raw json.RawMessage) ([]string, error) {
@@ -1130,6 +1155,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
 	}
 
+	var warnings []string
 	wakeForExec := func(detail string) (*types.Box, *toolCallResult) {
 		updated, wakeErr := s.lifecycle.EnsureRunning(ctx, box)
 		if wakeErr != nil {
@@ -1144,8 +1170,9 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 			updated.Status = types.StatusRunning
 		}
 		updated.LastActiveAt = time.Now().UTC()
+		warnings = boxWarnings(updated)
 		if err := s.store.UpdateBox(ctx, updated); err != nil {
-			res := toolErrorResult(fmt.Sprintf("update woken box %q: %v", updated.Name, err))
+			res := withWarnings(toolErrorResult(fmt.Sprintf("update woken box %q: %v", updated.Name, err)), warnings)
 			return nil, &res
 		}
 		_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, detail)
@@ -1189,10 +1216,10 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 	}
 	defer cancel()
 	if err != nil {
-		return toolErrorResult(fmt.Sprintf("exec in box %q: %v", name, err))
+		return withWarnings(toolErrorResult(fmt.Sprintf("exec in box %q: %v", name, err)), warnings)
 	}
 	if pipes == nil {
-		return toolErrorResult(fmt.Sprintf("exec in box %q returned nil pipes", name))
+		return withWarnings(toolErrorResult(fmt.Sprintf("exec in box %q returned nil pipes", name)), warnings)
 	}
 	if pipes.Stdin != nil {
 		_ = pipes.Stdin.Close()
@@ -1226,7 +1253,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		if errors.As(waitErr, &exitErr) {
 			exitCode = exitErr.Code
 		} else {
-			return toolErrorResult(fmt.Sprintf("wait exec in box %q: %v", name, waitErr))
+			return withWarnings(toolErrorResult(fmt.Sprintf("wait exec in box %q: %v", name, waitErr)), warnings)
 		}
 	}
 
@@ -1237,6 +1264,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		ExitCode: exitCode,
 		Stdout:   stdoutBuf.String(),
 		Stderr:   stderrBuf.String(),
+		Warnings: warnings,
 	})
 }
 
@@ -1284,6 +1312,10 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 			return toolErrorResult(fmt.Sprintf("persist status for box %q: %v", name, err))
 		}
 	}
+	// A refresh can also record a new snapshot for the box.
+	if latest, err := s.store.GetBox(ctx, name); err == nil {
+		box = latest
+	}
 
 	limit := args.EventLimit
 	if limit <= 0 {
@@ -1297,7 +1329,13 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 		events = []*types.Event{}
 	}
 
+	snaps, err := s.store.ListSnapshots(ctx, box.Name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("list snapshots of box %q: %v", name, err))
+	}
+
 	summary := s.summarizeBox(box)
+	summary.Warnings = append(summary.Warnings, types.SnapshotWarnings([]*types.Box{box}, snaps, time.Now())...)
 	return toolJSONResult(statusOutput{
 		Box:      summary,
 		Events:   events,
@@ -1318,6 +1356,8 @@ type snapshotOutput struct {
 	BoxName      string `json:"box_name"`
 	Note         string `json:"note"`
 	CloneCommand string `json:"clone_command"`
+	// Warnings say when the snapshot is not of the box's last state.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (s *Server) toolSnapshot(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
@@ -1385,12 +1425,17 @@ func (s *Server) toolSnapshot(ctx context.Context, rawArgs json.RawMessage) tool
 	}
 	_ = s.store.LogEvent(ctx, box.Name, types.EventSnapshot, detail)
 
+	var warnings []string
+	if w := boxops.SourceWarning(ctx, s.store, box.Name, imageID); w != "" {
+		warnings = append(warnings, w)
+	}
 	return toolJSONResult(snapshotOutput{
 		ID:           snap.ID,
 		ImageID:      snap.ImageID,
 		BoxName:      snap.BoxName,
 		Note:         snap.Note,
 		CloneCommand: fmt.Sprintf("modalbox up <new-name> --from %s", snap.ID),
+		Warnings:     warnings,
 	})
 }
 
