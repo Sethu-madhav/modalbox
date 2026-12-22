@@ -17,15 +17,9 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-// Help shared by the commands that take --gpu and --tag.
-const (
-	gpuFlagHelp = "GPU type (T4, L4, A10, A10G, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H100!, H200, B200, B200+, B300), with an optional count (A100:2), " +
-		"or a comma-separated list in order of preference (L4,A10G,A100) that Modal picks from by availability. " +
-		"Modal may run H100 on an H200 and A100 on an 80 GB card at the same price; H100! (quote it in a shell) asks for no upgrade. " +
-		"B200+ is a B200 or B300 at the B200 price. B300 needs an image with CUDA 13.1 or newer"
-	tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for 'modalbox cost --filter KEY=VALUE'. " +
-		"Persistent (sx-) sandboxes cannot carry tags"
-)
+// tagFlagHelp is shared by the commands that take --tag.
+const tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for 'modalbox cost --filter KEY=VALUE'. " +
+	"Persistent (sx-) sandboxes cannot carry tags"
 
 func newUpCmd() *cobra.Command {
 	var (
@@ -256,7 +250,7 @@ func newUpCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&profileName, "profile", "p", string(types.ProfileDev), "Machine profile: dev (vm+docker), lite (gvisor), or gpu (gvisor+GPU)")
-	cmd.Flags().StringVar(&gpu, "gpu", "", gpuFlagHelp+"; implies --profile gpu")
+	cmd.Flags().StringVar(&gpu, "gpu", "", types.GPUHelp+"; implies --profile gpu")
 	cmd.Flags().StringVar(&idleStr, "idle", "", "Idle auto-pause timeout (e.g. 30m, 10m; defaults to profile setting)")
 	cmd.Flags().BoolVar(&enableT3, "t3", false, "Enable T3 Code HTTP/WebSocket service on encrypted port 3773")
 	cmd.Flags().StringArrayVar(&secrets, "secret", nil, "Modal named secret to attach (repeatable)")

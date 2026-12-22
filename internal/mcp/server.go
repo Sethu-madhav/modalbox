@@ -521,7 +521,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"gpu": map[string]any{
 						"type":        "string",
-						"description": "GPU type for the gpu profile (T4, L4, A10G, L40S, A100, H100, H200, B200), optionally with a memory size (A100-80GB) or count (A100:2), or a comma-separated list in order of preference (L4,A10G,A100) from which Modal picks by availability.",
+						"description": "For the gpu profile: " + types.GPUHelp + ".",
 					},
 					"idle_secs": map[string]any{
 						"type":        "integer",
@@ -740,6 +740,8 @@ type boxSummary struct {
 	EstimatedHourlyUSD float64             `json:"estimated_hourly_usd"`
 	EstimateUpperBound bool                `json:"estimated_hourly_usd_is_upper_bound,omitempty"` // granted GPU of a preference list unknown
 	LastActiveAt       time.Time           `json:"last_active_at"`
+	// Warnings are what the CLI prints as "Warning: ...", such as lost work.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (s *Server) summarizeBox(b *types.Box) boxSummary {
@@ -755,6 +757,12 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 			previewURLs = nil
 		}
 	}
+
+	var warnings []string
+	if b.Warning != "" {
+		warnings = append(warnings, b.Warning)
+	}
+	warnings = append(warnings, types.SandboxWarnings(b)...)
 
 	return boxSummary{
 		Name:               b.Name,
@@ -773,6 +781,7 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 		EstimatedHourlyUSD: types.EstimateHourlyRate(b),
 		EstimateUpperBound: b.Status == types.StatusRunning && types.EstimateIsUpperBound(b),
 		LastActiveAt:       b.LastActiveAt,
+		Warnings:           warnings,
 	}
 }
 
@@ -899,9 +908,10 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 		opts.SSHPubKey = strings.TrimSpace(pubKey)
 	}
 
+	var sourceWarning string
 	if from := strings.TrimSpace(args.From); from != "" {
 		var err error
-		if opts.Image, err = s.resolveFromImage(ctx, from); err != nil {
+		if opts.Image, sourceWarning, err = s.resolveFromImage(ctx, from); err != nil {
 			return toolErrorResult(err.Error())
 		}
 	}
@@ -924,18 +934,27 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 	}
 	_ = s.store.LogEvent(ctx, box.Name, types.EventCreated, fmt.Sprintf("created via mcp (profile=%s)", box.Profile))
 
-	return toolJSONResult(s.summarizeBox(box))
+	summary := s.summarizeBox(box)
+	if sourceWarning != "" {
+		summary.Warnings = append(summary.Warnings, sourceWarning)
+	}
+	return toolJSONResult(summary)
 }
 
-// resolveFromImage resolves from by the same rules as `modalbox up --from`: a
-// stored image is used only if it is the box's last state, otherwise the box is
-// snapshotted. The image is protected from `modalbox snapshot prune` by the lifecycle client's Create.
-func (s *Server) resolveFromImage(ctx context.Context, from string) (string, error) {
+// resolveFromImage resolves from by the same rules as `modalbox up --from`: the
+// image on record is used unless it may be older than the box's last state, in
+// which case the box is snapshotted. warning says when Modal has no snapshot of
+// that state. The lifecycle client's Create protects the image from
+// `modalbox snapshot prune`.
+func (s *Server) resolveFromImage(ctx context.Context, from string) (imageID, warning string, err error) {
 	imageID, src, err := boxops.ResolveSource(ctx, from, s.store)
 	if err != nil || src == nil {
-		return imageID, err
+		return imageID, "", err
 	}
-	return boxops.SnapshotSource(ctx, s.lifecycle, src)
+	if imageID, err = boxops.SnapshotSource(ctx, s.lifecycle, src); err != nil {
+		return "", "", err
+	}
+	return imageID, boxops.SourceWarning(ctx, s.store, src.Name, imageID), nil
 }
 
 type nameArgs struct {

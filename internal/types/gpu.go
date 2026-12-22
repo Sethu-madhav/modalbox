@@ -51,6 +51,12 @@ var SupportedGPUs = func() []string {
 	return names
 }()
 
+// GPUHelp describes the values --gpu and the MCP tools' gpu argument accept.
+var GPUHelp = "GPU type (" + strings.Join(SupportedGPUs, ", ") + "), with an optional count (A100:2), " +
+	"or a comma-separated list in order of preference (L4,A10G,A100) that Modal picks from by availability. " +
+	"Modal may run H100 on an H200 and A100 on an 80 GB card at the same price; H100! (quote it in a shell) asks for no upgrade. " +
+	"B200+ is a B200 or B300 at the B200 price. B300 needs an image with CUDA 13.1 or newer"
+
 // LookupGPU finds a GPU type by its exact, upper-case name.
 func LookupGPU(name string) (GPUType, bool) {
 	for _, g := range gpuTypes {

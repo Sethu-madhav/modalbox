@@ -13,6 +13,7 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/batch"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newRecipeCmd() *cobra.Command {
@@ -122,7 +123,7 @@ func newRecipePrepareCmd() *cobra.Command {
 	f := cmd.Flags()
 	f.BoolVar(&opts.Rebuild, "rebuild", false, "Prepare again even if a usable snapshot exists, and replace it")
 	f.StringVarP(&opts.Profile, "profile", "p", "", "Machine profile instead of the recipe's: dev, lite, or gpu")
-	f.StringVar(&opts.GPU, "gpu", "", gpuFlagHelp+"; replaces the recipe's list")
+	f.StringVar(&opts.GPU, "gpu", "", types.GPUHelp+"; replaces the recipe's list")
 	f.StringVar(&opts.Image, "image", "", "Container image ref or Modal image ID (im-...) to run setup on, instead of the recipe's image")
 	f.StringVar(&opts.From, "from", "", "Saved snapshot, paused box, or Modal image ID (im-...) to run setup on, instead of the recipe's image")
 	f.StringArrayVar(&opts.Volumes, "volume", nil, "Mount a Modal Volume as <name>:</abs/path> (repeatable); replaces the recipe's volume at the same path")

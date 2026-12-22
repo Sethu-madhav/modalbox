@@ -92,7 +92,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 				"count":            integer(1, batch.MaxCount, fmt.Sprintf("Number of sandboxes. Default 1, or with items the smaller of %d and the number of items.", batch.DefaultItemWorkers)),
 				"items":            list(fmt.Sprintf("Work items, one command run each, shared between the sandboxes (at most %d).", maxRunItems)),
 				"retries":          integer(0, batch.MaxRetries, "How often to run a failed item again, on another sandbox if possible."),
-				"gpu":              str("GPU type per sandbox (T4, L4, A10G, L40S, A100, H100, H200, B200; A100-80GB; A100:2), or a comma-separated list in order of preference (L4,A10G,A100) from which Modal picks by availability. For a list, estimates use the most expensive type."),
+				"gpu":              str("For each sandbox: " + types.GPUHelp + ". For a list, estimates use the most expensive type."),
 				"profile":          map[string]any{"type": "string", "enum": []string{"dev", "lite", "gpu"}, "description": "Machine profile. Default gpu if gpu is given, else the recipe's, else dev."},
 				"from":             str("Start from a box (snapshotted once), a saved snapshot, or a Modal image ID (im-...)."),
 				"image":            str("Start from this container image or Modal image ID."),

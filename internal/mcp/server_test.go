@@ -102,6 +102,7 @@ func (s *memStore) UpdateBox(_ context.Context, box *types.Box) error {
 		return types.ErrBoxNotFound
 	}
 	s.boxes[box.Name] = cloneBox(box)
+	s.boxes[box.Name].Warning = "" // as in the real store
 	return nil
 }
 
@@ -229,6 +230,8 @@ type mockLifecycle struct {
 	createdOpts    []types.CreateOpts
 	ensureCalls    int
 	pauseCalls     int
+	createdF       func(box *types.Box) // changes what Create returns
+	pausedWarning  string
 	snapshotCalls  int
 	refreshCalls   int
 	terminateCalls int
@@ -260,7 +263,7 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 	for _, p := range opts.ExtraPorts {
 		tunnelURLs[p] = fmt.Sprintf("https://%s-%d.modal.host", opts.Name, p)
 	}
-	return &types.Box{
+	box := &types.Box{
 		Name:          opts.Name,
 		SandboxID:     "sx-" + opts.Name,
 		Profile:       opts.Profile,
@@ -279,7 +282,11 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 		Status:        types.StatusRunning,
 		CreatedAt:     now,
 		LastActiveAt:  now,
-	}, nil
+	}
+	if m.createdF != nil {
+		m.createdF(box)
+	}
+	return box, nil
 }
 
 func (m *mockLifecycle) EnsureRunning(ctx context.Context, box *types.Box) (*types.Box, error) {
@@ -302,6 +309,7 @@ func (m *mockLifecycle) Pause(_ context.Context, box *types.Box) (*types.Box, er
 	m.pauseCalls++
 	cp := cloneBox(box)
 	cp.Status = types.StatusPaused
+	cp.Warning = m.pausedWarning
 	return cp, nil
 }
 
@@ -1265,6 +1273,20 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	}
 	lc.mu.Unlock()
 
+	var fromStopped boxSummary
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &fromStopped); err != nil || fromStopped.Warnings != nil {
+		t.Errorf("warnings = %q, %v", fromStopped.Warnings, err)
+	}
+	// When Modal has no snapshot of that state, the older image is used and the
+	// answer says so.
+	lc.mu.Lock()
+	lc.snapshotF = func(context.Context, *types.Box) (string, error) { return "im-first-pause", nil }
+	lc.mu.Unlock()
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-older","from":"stopped-itself"}`))
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &fromStopped); err != nil || len(fromStopped.Warnings) != 1 || !strings.Contains(fromStopped.Warnings[0], "im-first-pause was taken before that") {
+		t.Errorf("warnings = %q, %v", fromStopped.Warnings, err)
+	}
+
 	// 7. `from` with unknown source -> returns clear tool error.
 	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-missing","from":"does-not-exist"}`))
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "does-not-exist") {
@@ -1604,5 +1626,70 @@ func TestMCPExecRejectsNonAbsoluteWorkdir(t *testing.T) {
 	defer lc.mu.Unlock()
 	if len(lc.execCmds) != 0 || lc.ensureCalls != 0 {
 		t.Fatalf("ExecStream calls = %d, EnsureRunning calls = %d; want 0 and 0", len(lc.execCmds), lc.ensureCalls)
+	}
+}
+
+func TestMCPReportsWarnings(t *testing.T) {
+	store := newMemStore()
+	lc := &mockLifecycle{pausedWarning: "work was lost at pause", createdF: func(b *types.Box) { b.TagsRejected = true }}
+	lc.ensureRunningF = func(_ context.Context, box *types.Box) (*types.Box, error) {
+		cp := cloneBox(box)
+		cp.Status, cp.Warning, cp.ExitSnapshotRejected = types.StatusRunning, "work was lost at wake", true
+		return cp, nil
+	}
+	srv := NewServerWithOptions(store, lc, nil, WithPublicKeyProvider(func(*types.Config) (string, error) { return "ssh-ed25519 AAAA test", nil }))
+	warnings := func(tool string) string {
+		t.Helper()
+		res := srv.callTool(context.Background(), tool, json.RawMessage(`{"name":"ml"}`))
+		if res.IsError {
+			t.Fatalf("%s: %s", tool, res.Content[0].Text)
+		}
+		var out struct {
+			boxSummary
+			Box boxSummary `json:"box"`
+		}
+		if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(append(out.Warnings, out.Box.Warnings...), "\n")
+	}
+	for _, step := range []struct {
+		tool string
+		want []string
+	}{
+		{"modalbox_create", []string{"rejected the tags"}},
+		{"modalbox_status", []string{"rejected the tags"}},
+		{"modalbox_pause", []string{"work was lost at pause"}},
+		{"modalbox_status", nil},
+		{"modalbox_wake", []string{"work was lost at wake", "rejected the tags", "rejected enable_exit_snapshot"}},
+	} {
+		got := warnings(step.tool)
+		if n := strings.Count(got, "\n") + 1; (len(step.want) == 0) != (got == "") || got != "" && n != len(step.want) {
+			t.Errorf("%s: warnings %q, want %d", step.tool, got, len(step.want))
+		}
+		for _, w := range step.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: warnings %q lack %q", step.tool, got, w)
+			}
+		}
+	}
+}
+
+func TestMCPGPUDescriptionsListEveryType(t *testing.T) {
+	h := newRunHarness(t)
+	seen := 0
+	for _, d := range h.srv.allToolDefinitions() {
+		props, _ := d.InputSchema["properties"].(map[string]any)
+		gpu, ok := props["gpu"].(map[string]any)
+		if !ok {
+			continue
+		}
+		seen++
+		if !strings.Contains(gpu["description"].(string), strings.Join(types.SupportedGPUs, ", ")) {
+			t.Errorf("%s: gpu is described as %q", d.Name, gpu["description"])
+		}
+	}
+	if seen != 2 {
+		t.Errorf("%d tools take a gpu, want 2", seen)
 	}
 }
