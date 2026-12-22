@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/userfile"
 )
 
 const (
@@ -154,22 +155,18 @@ func UpdateSSHConfig(configPath string, opts ConfigBlockOptions) error {
 		return fmt.Errorf("create ssh config directory %s: %w", dir, err)
 	}
 
-	var existing string
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read ssh config %s: %w", path, err)
-	}
-	if err == nil {
-		existing = string(data)
+	existing, err := userfile.Read(path)
+	if err != nil {
+		return err
 	}
 
 	block := RenderSSHConfigBlock(opts)
-	updated, err := replaceManagedBlock(existing, block)
+	updated, err := replaceManagedBlock(string(existing), block)
 	if err != nil {
 		return fmt.Errorf("update ssh config %s: %w", path, err)
 	}
 
-	return writeFileAtomic(path, []byte(updated), 0o600)
+	return userfile.Write(path, []byte(updated))
 }
 
 // RemoveSSHConfigBlock removes the modalbox-managed block from configPath
@@ -196,7 +193,7 @@ func RemoveSSHConfigBlock(configPath string) error {
 		return nil
 	}
 
-	return writeFileAtomic(path, []byte(updated), 0o600)
+	return userfile.Write(path, []byte(updated))
 }
 
 // CheckSSHConfig reports whether configPath (defaulting to ~/.ssh/config)
@@ -334,43 +331,6 @@ func joinAroundRemovedBlock(before, after string) string {
 		}
 		return before + after
 	}
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmpFile, err := os.CreateTemp(dir, ".modalbox-ssh-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmpFile.Chmod(perm); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("sync temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
-	}
-
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename %s to %s: %w", tmpPath, path, err)
-	}
-	cleanup = false
-	return nil
 }
 
 // EnsureSSHKeypair discovers an existing SSH keypair or generates a new ed25519
@@ -708,7 +668,7 @@ func RemoveKnownHost(knownHostsPath, host string) error {
 		return nil
 	}
 
-	return writeFileAtomic(path, []byte(out.String()), 0o600)
+	return userfile.Write(path, []byte(out.String()))
 }
 
 func splitLinesPreserveEnding(s string) []string {

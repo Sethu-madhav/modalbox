@@ -19,6 +19,7 @@ import (
 
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
+	"github.com/Sethu-madhav/modalbox/internal/userfile"
 )
 
 // ClientName identifies a supported local AI/editor client for one-command setup.
@@ -679,7 +680,7 @@ func setupCodex(opts resolvedOptions) ([]Result, error) {
 	results = append(results, sshRes)
 
 	if !opts.dryRun {
-		if err := writeConfigFileAtomic(target, preparedTOML); err != nil {
+		if err := writeConfigFile(target, preparedTOML); err != nil {
 			return nil, err
 		}
 	}
@@ -715,7 +716,7 @@ func setupCursor(opts resolvedOptions) ([]Result, error) {
 	results = append(results, sshRes)
 
 	if !opts.dryRun {
-		if err := writeConfigFileAtomic(target, preparedJSON); err != nil {
+		if err := writeConfigFile(target, preparedJSON); err != nil {
 			return nil, err
 		}
 	}
@@ -795,7 +796,7 @@ func patchJSONMCPConfig(client ClientName, target string, opts resolvedOptions) 
 			}, nil
 		}
 
-		if err := writeConfigFileAtomic(target, updated); err != nil {
+		if err := writeConfigFile(target, updated); err != nil {
 			return Result{}, err
 		}
 		return Result{
@@ -811,7 +812,7 @@ func patchJSONMCPConfig(client ClientName, target string, opts resolvedOptions) 
 		return Result{}, err
 	}
 	if !opts.dryRun {
-		if err := writeConfigFileAtomic(target, updated); err != nil {
+		if err := writeConfigFile(target, updated); err != nil {
 			return Result{}, err
 		}
 	}
@@ -819,7 +820,7 @@ func patchJSONMCPConfig(client ClientName, target string, opts resolvedOptions) 
 }
 
 func prepareJSONMCPInstall(client ClientName, target string, opts resolvedOptions) ([]byte, registration, error) {
-	data, err := readConfigFile(target)
+	data, err := userfile.Read(target)
 	if err != nil {
 		return nil, registration{}, err
 	}
@@ -914,7 +915,7 @@ func marshalJSONCompact(v any) ([]byte, error) {
 }
 
 func prepareCodexTOMLInstall(target string, opts resolvedOptions) ([]byte, registration, error) {
-	data, err := readConfigFile(target)
+	data, err := userfile.Read(target)
 	if err != nil {
 		return nil, registration{}, err
 	}
@@ -1007,7 +1008,7 @@ func uninstallCodexTOML(target string, dryRun bool) (Result, error) {
 		}, nil
 	}
 
-	if err := writeConfigFileAtomic(target, updated); err != nil {
+	if err := writeConfigFile(target, updated); err != nil {
 		return Result{}, err
 	}
 	return Result{
@@ -1040,73 +1041,18 @@ func parseCodexTOMLDoc(target string, data []byte) (map[string]any, map[string]a
 	return doc, servers, nil
 }
 
-// readConfigFile reads a client's configuration, which is empty if there is no
-// file yet. A symlink to nothing is an error, since the file cannot be created
-// without guessing what the link is for.
-func readConfigFile(target string) ([]byte, error) {
-	data, err := os.ReadFile(target)
-	if errors.Is(err, os.ErrNotExist) {
-		if _, statErr := os.Lstat(target); statErr != nil {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("%s is a symlink to a file that does not exist; create that file or remove the link", target)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", target, err)
-	}
-	return data, nil
-}
-
-// writeConfigFileAtomic replaces the content of target and makes it private,
-// since such files often hold API keys. A symlink stays one: this is done to the
-// file it points to. A file that has this content already is left as it is.
-func writeConfigFileAtomic(target string, data []byte) error {
+// writeConfigFile replaces the content of target and makes it private, since
+// such files often hold API keys. A file that has this content already is left
+// as it is.
+func writeConfigFile(target string, data []byte) error {
 	if old, err := os.ReadFile(target); err == nil && bytes.Equal(old, data) {
 		return nil
 	}
-	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		if target, err = filepath.EvalSymlinks(target); err != nil {
-			return fmt.Errorf("resolve symlink: %w", err)
-		}
-	}
-
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config directory %s: %w", dir, err)
 	}
-
-	tmpFile, err := os.CreateTemp(dir, ".modalbox-setup-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("sync temp file %s: %w", tmpPath, err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return fmt.Errorf("rename %s to %s: %w", tmpPath, target, err)
-	}
-	cleanup = false
-	return nil
+	return userfile.Write(target, data)
 }
 
 func defaultCommandRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
