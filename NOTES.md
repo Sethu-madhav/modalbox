@@ -1,52 +1,119 @@
-# Modal Go SDK (`github.com/modal-labs/modal-client/go v0.12.0`) & Architecture Notes
+# Notes on the Modal Go SDK and modalbox internals
 
-Inspected directly via `go doc` on `github.com/modal-labs/modal-client/go@v0.12.0` during Phase 0 and kept synchronized with the final hardened architecture.
+For people working on the code. SDK statements are about `github.com/modal-labs/modal-client/go` v0.12.0; check them again when you upgrade.
 
-## Key Modal Go SDK Findings
+Each platform statement has one of these sources:
 
-1. **Package Import Path**
-   - The active Go module and package import path is `github.com/modal-labs/modal-client/go` (package `modal`), not a `/modal` subpackage.
-   - Client construction: `modal.NewClient()` or `modal.NewClientWithOptions(&modal.ClientParams{TokenID, TokenSecret, Environment})`.
+- **Observed:** seen in a real call to Modal.
+- **SDK:** read in the SDK's source, doc comments or changelog, not tried.
+- **Docs:** from Modal's documentation, not tried.
+- **Unknown:** we could not find out.
 
-2. **Persistent Sandboxes (`ExperimentalPersistent: true`, ID prefix `sx-`) & Workspace Fallback**
-   - Supported natively on `v0.12.0` via:
-     - `SandboxCreateParams.ExperimentalPersistent = true`
-     - `sb.ExperimentalPause(ctx, &modal.SandboxExperimentalPauseParams{DrainTimeout: ...})`
-     - `sb.ExperimentalResume(ctx, &modal.SandboxExperimentalResumeParams{})`
-     - `client.Sandboxes.FromID(ctx, "sx-...", nil)` automatically instantiates `sandboxImplPersistent`.
-   - **Live workspace gate fallback (verified against Modal):** Workspaces without Alpha Persistent Sandbox access return `rpc error: code = PermissionDenied desc = Persistent Sandboxes are not available for this workspace yet.` When this occurs during `Create`, `internal/core` automatically falls back to a V1 sandbox (`sb-*`) with `enable_exit_snapshot: true`, `CPU`/`MemoryMiB` floors, `IdleTimeout`, and `Env`, seamlessly sharing the exact same snapshot-on-pause + auto-idle exit-snapshot recovery lifecycle used for `gpu` profiles without leaking any details into `ssh`, `proxy`, `mcp`, or `cli`. Once Modal enables Persistent Sandboxes on a workspace, new boxes automatically use native `sx-*` sandboxes.
-   - `Tunnels(ctx, timeout, nil)` and `CreateConnectToken(ctx, params)` on persistent sandboxes address the persistent `sx-*` object directly — tunnel URLs remain stable across pause/resume sessions and can be queried without waking the sandbox.
-   - **SDK v0.12.0 validation rules in `createSandboxPersistent`:**
-     - `Timeout` and `IdleTimeout` must be left as `0` on `SandboxCreateParams` (the SDK rejects non-zero values with `InvalidError` because persistent sandboxes manage session timeouts separately; internally v0.12.0 sets 60m session timeout and 5m idle timeout on the definition, and supports `"drain_timeout_secs"` as an `int` in `ExperimentalOptions`).
-     - Additional `ExperimentalOptions` values (other than `drain_timeout_secs`) must be `bool` or `string` (encoded into `ExperimentalOptionsV2: map[string]string`). We pass `resume_on_connect: true`, `persistent_sandbox_session_idle_timeout: strconv.Itoa(idleSecs)`, and `persistent_sandbox_session_timeout: strconv.Itoa(sessionSecs)`, with an automatic fallback retry omitting unknown experimental options if the Modal control plane rejects them.
-     - `Env`, `Tags`, `Name`, `PTY`, `ExperimentalEnableSnapshot`, and ephemeral `Secret.FromMap(...)` are rejected by `createSandboxPersistent` in v0.12.0.
-     - Server-side named secrets (`client.Secrets.FromName(ctx, name, nil)`) **are** supported.
-     - **Bootstrap & PID 1 supervision pattern for persistent sandboxes:** Right after `Create` returns, `internal/core` runs a fast idempotent `sb.Exec(ctx, []string{"/usr/local/bin/modalbox-init", "--bootstrap"}, &modal.SandboxExecParams{Env: ...})` (note: `Sandbox.Exec` *does* support `params.Env` via the Task Command Router). The bootstrap writes `/home/dev/.ssh/authorized_keys` (`0600`) and `/etc/modalbox/config.env` (`0600`, holding `MODALBOX_AUTH_TOKEN`, `MODALBOX_SERVICES`, `MODALBOX_PORT`, and `MODALBOX_RUNTIME`) to the persistent root filesystem and signals PID 1 (`/run/modalbox/init.pid`) via `SIGUSR1` so optional services run under PID 1 rather than inside the transient exec process group. On every subsequent resume, `modalbox-init` reads `/etc/modalbox/config.env` automatically.
+## 1. Client
 
-3. **Paused State Detection on Persistent Sandboxes**
-   - `sb.Poll(ctx, nil)` on a persistent sandbox (`sx-*`) returns `(nil, nil)` for *both* running and paused sandboxes (it only returns a non-nil exit code once terminated).
-   - `sb.WaitUntilReady(ctx, timeout, nil)` returns `nil` when running and `modal.SandboxPaused` when the session is paused.
-   - `RefreshStatus` uses `Poll` (to detect termination) + short `WaitUntilReady` (to distinguish `running` vs `paused`).
-   - `EnsureRunning` checks `WaitUntilReady` first (honoring expired caller contexts without resuming) and calls `sb.ExperimentalResume` if `modal.SandboxPaused` is returned (or status is paused).
+- The module path is also the package path: `github.com/modal-labs/modal-client/go`, package `modal`. There is no `/modal` subpackage.
+- Create a client with `modal.NewClient()` or `modal.NewClientWithOptions(&modal.ClientParams{TokenID, TokenSecret, Environment})`.
 
-4. **GPU Profile Fallback & Auto-Idle Exit Snapshot Recovery (`gpu` profile)**
-   - In v0.12.0, `createSandboxPersistent` explicitly rejects GPU requests (`"GPUs and PTYs are not supported by persistent Sandboxes yet."`) and `buildSandboxCreateV2RequestProto` routes GPU sandboxes to the V1 backend (`implCreateForParams`).
-   - Behind the exact same `types.LifecycleClient` interface, `internal/core` handles the `gpu` profile seamlessly:
-     - `Create`: creates a V1 sandbox (`ExperimentalPersistent: false`, `Runtime: modal.SandboxRuntimeGVisor`, `GPU: opts.GPU`, `IdleTimeout: idleSecs`, `Timeout: sessionSecs`, `EncryptedPorts: [3773]`, `Env` including `MODALBOX_RUNTIME`, persisted named `Secrets`, and `ExperimentalOptions: {"enable_exit_snapshot": true}` with automatic fallback retry if rejected).
-     - `Pause`: calls `sb.SnapshotFilesystem(ctx, nil)` to capture the entire disk as a Modal Image (`im-...`), stores `SnapshotImageID` on the `Box` record, and terminates the GPU container ($0 idle). Pausing an already-paused or auto-idle-exited GPU box is idempotent and preserves/recovers its snapshot.
-     - `EnsureRunning` (including auto-idle recovery): if the GPU sandbox exited due to Modal's 5–10m idle timeout, `internal/core` queries `sb.ExperimentalGetExitSnapshot(ctx, params)` first and prefers that fresh exit snapshot image ID over any older `SnapshotImageID` so GPU work survives unattended idle shutdowns. It then recreates the V1 GPU sandbox from `client.Images.FromID(...)` with `enable_exit_snapshot: true`, re-attaches persisted `Box.Secrets` and `MODALBOX_RUNTIME`, refreshes `SandboxID` and `TunnelURL`, persists to SQLite, and terminates the newly created sandbox cleanly on any tunnel/persistence error to prevent orphan GPU billing.
-   - As strictly required, `gpu` + `runtime="vm"` is hard-rejected during profile validation.
+## 2. Persistent sandboxes (`sx-`)
 
-5. **Cross-Process Per-Box Locking (`flock` / `LockFileEx`)**
-   - Multi-client desktop apps (Claude Desktop, Codex Desktop, Cursor) frequently launch concurrent `modalbox ssh-proxy` OS processes before OpenSSH `ControlMaster` is established.
-   - `ModalClient.lockBox` layers an in-process per-box `*sync.Mutex` (`sync.Map`) with a cross-process advisory file lock (`syscall.Flock` on Unix via `flock_unix.go`, `windows.LockFileEx` on Windows via `flock_windows.go`) on `<StateDir>/locks/<box>.lock`, followed by re-reading the latest row from SQLite (`refreshLatestBox`). This strictly serializes concurrent wakes/pauses/terminates across separate OS processes so paused persistent and snapshot-backed boxes never double-wake or double-bill.
+`dev` and `lite` boxes ask for a persistent sandbox (`ExperimentalPersistent: true`) and are paused and resumed with `ExperimentalPause` and `ExperimentalResume`.
 
-6. **Binary-Safe `Exec` Streaming (`sshd -i`) & Hub WebSocket SSH Transport**
-   - `sb.Exec(ctx, []string{"/usr/sbin/sshd", "-i", "-e"}, &modal.SandboxExecParams{Stdout: modal.Pipe, Stderr: modal.Pipe})` uses `execViaTcr` (Task Command Router).
-   - `cp.Stdin` (`*cpStdin`) streams raw `[]byte` chunks with explicit byte offsets and sends EOF on `Close()` (`eof=true`), supporting full-duplex binary SSH/SFTP traffic and clean half-close without running an idle `sshd` daemon.
-   - **Multi-Mac Hub SSH (`GET /api/v1/boxes/{name}/ssh`):** When a secondary Mac points at an always-on hub (`modalbox init --hub <url> --hub-token <tok>`) without local Modal credentials, `modalbox ssh-proxy` dials the hub's authenticated WebSocket SSH endpoint (`wss://<hub>/api/v1/boxes/<name>/ssh`). The hub enforces Bearer auth + strict CSWSH/DNS-rebinding `Origin` validation, auto-wakes the box, runs `ExecStream(..., ["/usr/sbin/sshd", "-i", "-e"], nil)`, and streams binary WebSocket frames with pooled 32KiB buffers and clean half-close — working for every box regardless of `--t3`.
-   - **Direct Tunnel Fallback (`/__modalbox/ssh`):** `image/init.sh`'s embedded `auth-proxy.js` also implements an authenticated RFC 6455 binary WebSocket handler on `GET /__modalbox/ssh` spawning `/usr/sbin/sshd -i -e` when port `3773` is active.
+**Fallback.** A workspace without access gets `PermissionDenied: Persistent Sandboxes are not available for this workspace yet.` (observed). `Create` then makes an ordinary V1 sandbox (`sb-`) with `enable_exit_snapshot`, and the box follows the snapshot lifecycle in section 4. Code outside `internal/core` should not depend on which kind it got.
 
-7. **Image Building**
-   - `client.Images.FromRegistry("ubuntu:24.04", nil).DockerfileCommands(...)` builds and caches the universal devbox image directly on Modal without requiring local Docker or pushing to an external registry, staying in parity with `image/Dockerfile`, `image/init.sh`, and `image/docker-lazy.sh`.
-   - Users can also override with a pre-built registry image or Modal image ID (`im-...`) via `--image` or `config.toml`.
+**What `createSandboxPersistent` rejects (SDK).** Non-zero `Timeout` and `IdleTimeout`, `Env`, `Tags`, `Name`, PTY, GPUs, memory snapshots, and ephemeral secrets (`Secret.FromMap`). Named secrets work. `SetTags` is rejected too.
+
+**Session limits.** The SDK always puts a 60-minute session timeout and a 5-minute idle timeout in the definition (SDK). modalbox asks for its own limits through the experimental options `persistent_sandbox_session_idle_timeout` and `persistent_sandbox_session_timeout`. The SDK forwards them without interpreting them, so a successful create does **not** show that Modal applies them (unknown). If Modal rejects the options, the create is retried without them, and the box records the SDK's limits (300 s and 3600 s) and a warning event.
+
+**Draining.** `drain_timeout_secs` must be an `int` from 1 to 600 and defaults to 60 (SDK). modalbox sends 30. Other experimental options must be `bool` or `string`.
+
+**Tunnels.** URLs belong to the `sx-` object, so they stay the same across a pause and can be read without waking it (SDK).
+
+**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 starts the services, so they don't belong to the exec's process group. On each resume, `modalbox-init` reads `config.env` again.
+
+## 3. Paused or running
+
+For an `sx-` sandbox, `Poll` returns `(nil, nil)` both when it is running and when it is paused; it returns an exit code only after termination. `WaitUntilReady` returns `modal.SandboxPaused` when it is paused. So:
+
+- `RefreshStatus` uses `Poll` to detect termination, then a short `WaitUntilReady`.
+- `EnsureRunning` calls `WaitUntilReady` first and resumes only if the sandbox is paused. An expired caller context returns without resuming.
+
+Pausing is not an exit. Only termination produces an exit snapshot (SDK).
+
+## 4. Snapshot-backed boxes
+
+These are all GPU boxes, and `dev` and `lite` boxes after the fallback. The SDK creates GPU sandboxes on the V1 backend only. `gpu` with `runtime=vm` is rejected in profile validation.
+
+**Image lifetime.** `SnapshotFilesystem` with nil params or a zero `TTL` gives an image with a hard 30-day cutoff. `modal.NoExpiryTTL` (-1) keeps it (SDK; the default changed for `SnapshotFilesystem` in an earlier SDK release). The backend wrapper turns a zero TTL into `NoExpiryTTL`. Go through it rather than calling the SDK directly.
+
+**Time limit.** `SnapshotFilesystem` gives up after 55 seconds unless `Timeout` is set (SDK). modalbox does not set it. Whether that is enough for a disk with many gigabytes of setup is unknown.
+
+**Pause** takes a snapshot with `NoExpiryTTL`, records it, and then terminates the sandbox.
+
+**Exit snapshots.** With `enable_exit_snapshot`, Modal also saves the disk whenever the sandbox exits. We can't choose the lifetime of that image; it is 30 days (docs). If Modal rejects the option, the box is created without it and gets `ExitSnapshotRejected`, because its files are then lost if it stops by itself.
+
+**Which snapshot a wake uses:**
+
+1. If `pause` stopped the box, the pause snapshot (`Box.SnapshotIsFinal`). The exit snapshot of the same sandbox is only a fallback for when the pause image is gone, because it expires.
+2. If the sandbox stopped by itself, for example at its idle timeout, the exit snapshot, which is newer than anything on record.
+
+**Looking up an exit snapshot has three outcomes** (`findExitSnapshot`). Keep them apart:
+
+| Outcome | SDK result | What modalbox does |
+| :--- | :--- | :--- |
+| Found | An image ID | Uses it |
+| Certainly none | `SnapshotCreationError`, `InvalidError`, `NotFoundError` | Continues from the older snapshot and warns |
+| Unknown | `TimeoutError`, internal and transport errors | Returns `types.ErrExitSnapshotUnknown`; the wake fails |
+
+In the unknown case the box keeps its sandbox ID, which is the only way to ask again. `wake --accept-older-snapshot` is the user's decision to give up the newer state. Don't add a silent fallback here.
+
+**Expired images.** `isImageGoneError` needs the image ID in the error text, because a missing secret, Volume or app is also a `NotFoundError`. How Modal reports an expired image is unknown.
+
+### Snapshot images on record
+
+The SDK has no call to list snapshots or to read an image's expiry. The `snapshot_images` table in `state.db` is therefore the only index, and it covers only what this machine took. The first record of an image wins. `snapshot prune` works from this table.
+
+**Code that starts a sandbox from an image must call `noteImageUse(ctx, imageID)` before the create call.** Until the box is saved, nothing else shows that the image is in use, and a `snapshot prune --delete` in another process could delete it. `Create` and the wake path already do this.
+
+## 5. Locking
+
+Desktop clients often start several `modalbox ssh-proxy` processes at once. `ModalClient.lockBox` takes an in-process mutex and then a file lock on `<state dir>/locks/<box>.lock` (`flock` on Unix, `LockFileEx` on Windows), and rereads the box from SQLite. This keeps two processes from waking, and paying for, the same box twice.
+
+## 6. Exec, stdin and SSH
+
+SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for stdout and stderr, so no `sshd` daemon runs in the box. Execs go through the Task Command Router.
+
+**Stdin is not a stream.** Each `cpStdin.Write` is one unary `TaskExecStdinWrite` RPC with a byte offset, and the call returns only after the response (SDK). `Close` sends EOF. Throughput is therefore at most the write size divided by the round-trip time. With 32 KiB writes and about 35 ms that is 0.9 MiB/s; the benchmark measured 0.79 MiB/s (observed).
+
+**Batching.** `stream.WrapExecStdin` keeps one write in flight, sends at once when none is, and collects what arrives meanwhile into the next write, up to 256 KiB. A full buffer blocks the writer. The SSH proxy, the hub's SSH bridge and `run --input` use it, and new code that sends bulk data to stdin should too. `MODALBOX_EXEC_STDIN_CHUNK` sets the size (4 KiB to 3 MiB) or turns batching off (`0` or `off`). The effect on Modal is not measured. The router's size limit for this RPC is undocumented; 256 KiB is the SDK's own `streamingStdinChunkSize`.
+
+**The streaming alternative.** The SDK has a client-streaming `TaskExecStdinWriteStream`, but reaches it only through `Sandbox.Filesystem` writes, which need an `io.ReadSeeker`. That rules it out for SSH. It could suit `run --input`, which does not use it today.
+
+**Running as `dev`.** `core.DevArgv` wraps a command so that it runs as an SSH login would: user, `PATH`, `~/.modalbox_env` and working directory. Arguments are passed as argv and never joined into a string. Exit code 127 with a `modalbox:` message means that the directory could not be entered.
+
+**SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. `auth-proxy.js` in `image/init.sh` has a similar handler at `/__modalbox/ssh` on port 3773.
+
+## 7. Tags, listing and cost
+
+**Tags.** Every V1 or V2 sandbox gets the tags in `internal/core/tags.go`; `run`, `fork` and `recipe prepare` add `modalbox_run`, and recipes `modalbox_recipe`. If Modal rejects the tags, the sandbox is created without them and the box gets `TagsRejected`. `reap` can't find such a sandbox, or any `sx-` one, and `cost` counts them as "(untagged)".
+
+**Listing** (SDK). `Sandboxes.List` asks a single backend: V2 by default since SDK 0.11.0, or V1 when the client was created with `MODAL_SANDBOX_V2=0`. GPU sandboxes are always V1, so a V2 listing may leave them out. `ListSandboxes` therefore lists through two clients and merges by ID. We inferred this from the source and have not confirmed that one listing would miss them. The list gives only IDs, so there is one `GetTags` call per sandbox, and `modalbox_created` holds the creation time.
+
+**Cost** (SDK). `App.Sandboxes.Stats` covers at most 7 days. The start must be on a UTC hour, so modalbox rounds it down. Amounts are decimal strings; add them with `math/big`, not as floats. How soon usage appears is unknown.
+
+## 8. GPUs
+
+- One type is sent as `SandboxCreateParams.GPU` and a preference list as `GPUs`. The SDK doesn't allow both.
+- The SDK drops the control plane's `TaskInfo.gpu_type`, so the granted GPU is not exposed. For preference lists, modalbox runs `nvidia-smi` in the sandbox with a 20-second limit. If that fails, the type stays unknown and the cost estimate is an upper bound.
+- Prices in `internal/types` were copied from modal.com/pricing on 2026-12-13.
+- Whether a running exec counts as activity for a sandbox's idle timeout is unknown. The SDK's documentation doesn't say.
+
+## 9. Images
+
+The default image is `ubuntu:24.04` plus `DefaultImageCommands`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step.
+
+A recipe image is built in this order:
+
+1. **The recipe's base**, which must be Ubuntu 22.04 or 24.04; the first step checks this and fails the build otherwise.
+2. **The portable modalbox layer.** It clears `ENTRYPOINT`, because Modal replaces only `CMD` and an entrypoint in the base would wrap `modalbox-init`. It keeps the base image's `PATH` and picks the Docker apt suite from `/etc/os-release`.
+3. **The recipe's commands**, one `DockerfileCommands` call each, so that each is cached as its own layer. Only `RUN`, `ENV` and `WORKDIR` are allowed. Modal ignores `USER` and builds as root.
+4. **Environment capture** into `/etc/profile.d/00-modalbox-image-env.sh`. SSH logins and `sudo` don't inherit the container's `ENV`, so without this a CUDA image's `PATH` and `LD_LIBRARY_PATH` would be missing.
