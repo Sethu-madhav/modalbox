@@ -249,6 +249,9 @@ func resolveAndWakeBox(
 		if box.Name == "" {
 			box.Name = boxName
 		}
+		if box.Warning != "" {
+			_, _ = fmt.Fprintf(stderr, "[modalbox] warning: %s\n", box.Warning)
+		}
 		return box, nil
 	}
 
@@ -286,6 +289,9 @@ func resolveAndWakeBox(
 	}
 	if updated.Name == "" {
 		updated.Name = boxName
+	}
+	if updated.Warning != "" {
+		_, _ = fmt.Fprintf(stderr, "[modalbox] warning: %s\n", updated.Warning)
 	}
 	if updated.Status == "" {
 		updated.Status = types.StatusRunning

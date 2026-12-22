@@ -371,6 +371,9 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 	}
 	console.Progressf("Plan: fork %q into %d clone(s) [%s] profile=%s parallel=%d after=%s run=%s (%s); est. ~$%.2f/hr combined while running",
 		src.Name, len(clones), strings.Join(names, ", "), clones[0].Opts.Profile, opts.Parallel, opts.After, runID, mode, hourly)
+	for _, n := range types.GPUNotes(clones[0].Opts.GPU) {
+		console.Progressf("Note: %s.", n)
+	}
 
 	imageID, err := forkSourceImage(ctx, st, lc, src, len(clones), console)
 	if err != nil {
@@ -534,6 +537,9 @@ func forkSourceImage(ctx context.Context, st types.Store, lc types.LifecycleClie
 	if err != nil {
 		_ = st.LogEvent(ctx, src.Name, types.EventError, fmt.Sprintf("fork snapshot failed: %v", err))
 		return "", err
+	}
+	if w := boxops.SourceWarning(ctx, st, src.Name, imageID); w != "" {
+		console.Progressf("Warning: %s.", w)
 	}
 	_ = st.LogEvent(ctx, src.Name, types.EventSnapshot, fmt.Sprintf("image=%s fork clones=%d", imageID, clones))
 	return imageID, nil

@@ -379,7 +379,7 @@ func TestRenderBoxListGPUListAndTags(t *testing.T) {
 	text := buf.String()
 	for _, want := range []string{
 		"TAGS", "run=r1,team=vfx", "L4,A10G,A100", "<=$2.19/hr (up 5m)", "A10G (of L4,A10G)", "~$0.99/hr (up 5m)", "T4",
-		"est. up to ~$3.18/hr (1 with a GPU preference list whose granted type is unknown",
+		"est. up to ~$3.18/hr (1 with a GPU preference list where the billed type is not certain",
 		"see 'modalbox cost' for what Modal billed",
 	} {
 		if !strings.Contains(text, want) {

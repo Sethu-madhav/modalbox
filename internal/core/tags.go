@@ -36,6 +36,16 @@ const (
 	TagProfile = "modalbox_profile"
 )
 
+// Tags that `modalbox run`, `fork` and `recipe prepare` add through
+// CreateOpts.Tags. They do not count towards MaxUserTags, so that a box with
+// the maximum can still be forked.
+const (
+	// TagRun holds the id of the `run` or `fork` that created a sandbox.
+	TagRun = "modalbox_run"
+	// TagRecipe holds the recipe a sandbox was created from.
+	TagRecipe = "modalbox_recipe"
+)
+
 // MaxUserTags caps the number of caller-supplied tags on one box.
 const MaxUserTags = 16
 
@@ -89,8 +99,14 @@ func NormalizeUserTags(tags map[string]string) (map[string]string, error) {
 		}
 		out[key] = val
 	}
-	if len(out) > MaxUserTags {
-		return nil, fmt.Errorf("%w: %d tags given (at most %d)", types.ErrInvalidConfig, len(out), MaxUserTags)
+	count := len(out)
+	for _, key := range []string{TagRun, TagRecipe} {
+		if _, ok := out[key]; ok {
+			count--
+		}
+	}
+	if count > MaxUserTags {
+		return nil, fmt.Errorf("%w: %d tags given (at most %d)", types.ErrInvalidConfig, count, MaxUserTags)
 	}
 	return out, nil
 }

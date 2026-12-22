@@ -2,6 +2,7 @@ package types
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type ImageInfo struct {
 	ImageID   string    `json:"image_id"`
 	Kind      ImageKind `json:"kind"`
 	SandboxID string    `json:"sandbox_id,omitempty"` // sandbox the image was taken from
+	BoxName   string    `json:"box_name,omitempty"`   // box of that sandbox, when recorded
 	CreatedAt time.Time `json:"created_at,omitzero"`
 	// ExpiresAt is when Modal deletes the image. For ImageKindExit it is the
 	// earliest possible time: the sandbox exited at some point after it was
@@ -59,6 +61,48 @@ type SnapshotImageStore interface {
 	AdoptSnapshotImage(ctx context.Context, box *Box, info *ImageInfo) (adopted bool, err error)
 }
 
+// SnapshotImageRecord is an ImageInfo with what decides whether the image may
+// be deleted.
+type SnapshotImageRecord struct {
+	ImageInfo
+	// LastUsedAt is when the image was recorded or a sandbox was last about to
+	// start from it, whichever is later. It is zero for records from before
+	// this was tracked.
+	LastUsedAt time.Time `json:"last_used_at,omitzero"`
+	// Keep is set when the user asked to keep the image without a local
+	// snapshot record (`snapshot rm --keep-image`).
+	Keep bool `json:"keep,omitempty"`
+}
+
+// maxExitDelay bounds how long after LastActiveAt a sandbox with an exit
+// snapshot can have stopped: Modal's longest sandbox session.
+const maxExitDelay = 24 * time.Hour
+
+// LatestUse returns the latest time the image was known to be created or used,
+// or a zero time when nothing is known.
+func (r *SnapshotImageRecord) LatestUse() time.Time {
+	latest := r.CreatedAt
+	if r.Kind == ImageKindExit && !r.ExpiresAt.IsZero() {
+		latest = r.ExpiresAt.Add(maxExitDelay - ModalDefaultImageTTL)
+	}
+	if r.LastUsedAt.After(latest) {
+		latest = r.LastUsedAt
+	}
+	return latest
+}
+
+// SnapshotImageIndex is implemented by stores that can list the snapshot images
+// they have a record of. It is separate from Store, and optional.
+type SnapshotImageIndex interface {
+	// ListSnapshotImages returns every record, oldest first.
+	ListSnapshotImages(ctx context.Context) ([]*SnapshotImageRecord, error)
+	// TouchSnapshotImage notes that a sandbox is about to start from the image.
+	// An image without a record is ignored.
+	TouchSnapshotImage(ctx context.Context, imageID string) error
+	// KeepSnapshotImage sets Keep. An image without a record is ignored.
+	KeepSnapshotImage(ctx context.Context, imageID string) error
+}
+
 // TTLSnapshotter is an optional LifecycleClient capability: a snapshot of a
 // live box that Modal deletes after ttl.
 type TTLSnapshotter interface {
@@ -69,6 +113,19 @@ type TTLSnapshotter interface {
 // a snapshot image on Modal. Deleting an image that is already gone succeeds.
 type ImageDeleter interface {
 	DeleteImage(ctx context.Context, imageID string) error
+}
+
+// ErrExitSnapshotUnknown means that a sandbox stopped and Modal may have saved
+// its last state in an exit snapshot, but the lookup failed. Trying again can
+// help.
+var ErrExitSnapshotUnknown = errors.New("exit snapshot lookup failed")
+
+// OlderSnapshotWaker is an optional LifecycleClient capability: EnsureRunning
+// for a caller who accepts losing what changed after the box's latest known
+// snapshot, when EnsureRunning fails with ErrExitSnapshotUnknown or because the
+// exit snapshot is gone. The last state is still used if it can be had.
+type OlderSnapshotWaker interface {
+	WakeFromOlderSnapshot(ctx context.Context, box *Box) (*Box, error)
 }
 
 // SnapshotIsFinal reports whether SnapshotImageID holds the last state of the
@@ -137,16 +194,38 @@ func boxSnapshotExpiry(box *Box) imageExpiry {
 	return expiryOf(info, box.LastActiveAt)
 }
 
+// LastStateMissing reports whether a paused box's sandbox stopped by itself and
+// modalbox has no snapshot from after that. Wake asks Modal for one again. A
+// snapshot without a record may be the last state, so it does not count.
+func LastStateMissing(box *Box) bool {
+	if box == nil || box.Status != StatusPaused || box.IsPersistent() || box.SandboxID == "" || box.SnapshotIsFinal() {
+		return false
+	}
+	return box.SnapshotImageID == "" || box.SnapshotInfo != nil
+}
+
 // BoxSnapshotWarning returns a warning when a paused box depends on a snapshot
-// image that expires within SnapshotExpiryWarnWindow or already has, and ""
-// otherwise. Native persistent boxes do not depend on a snapshot image.
+// image that expires within SnapshotExpiryWarnWindow or already has, or when
+// its last state is missing, and "" otherwise. Native persistent boxes do not
+// depend on a snapshot image.
 func BoxSnapshotWarning(box *Box, now time.Time) string {
-	if box == nil || box.Status == StatusRunning || box.IsPersistent() || strings.TrimSpace(box.SnapshotImageID) == "" {
+	if box == nil || box.Status == StatusRunning || box.IsPersistent() {
 		return ""
 	}
-	text, past := boxSnapshotExpiry(box).problem(now)
+	var text string
+	var past bool
+	if strings.TrimSpace(box.SnapshotImageID) != "" {
+		text, past = boxSnapshotExpiry(box).problem(now)
+	}
 	if text == "" {
-		return ""
+		if !LastStateMissing(box) {
+			return ""
+		}
+		known := "It has no older one."
+		if box.SnapshotImageID != "" {
+			known = "The one it has, " + box.SnapshotImageID + ", is older."
+		}
+		return fmt.Sprintf("box %q: its sandbox stopped by itself and modalbox has no snapshot of its last state. %s `modalbox wake %s` asks Modal for it again.", box.Name, known, box.Name)
 	}
 	if past {
 		return fmt.Sprintf("box %q: its pause snapshot %s %s. Try `modalbox wake %s`; if that fails, the box cannot be recovered.", box.Name, box.SnapshotImageID, text, box.Name)

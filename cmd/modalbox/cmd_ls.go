@@ -80,6 +80,7 @@ func newLsCmd() *cobra.Command {
 				return err
 			}
 			printSnapshotWarnings(cmd.ErrOrStderr(), boxes, snaps, now)
+			printSandboxWarnings(cmd.ErrOrStderr(), boxes...)
 			return nil
 		},
 	}
@@ -172,7 +173,7 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 			formatRelativeTime(b.LastActiveAt, now),
 		)
 		if showTags {
-			fmt.Fprintf(tw, "\t%s", formatTagsCell(b.Tags))
+			fmt.Fprintf(tw, "\t%s", formatTagsCell(b))
 		}
 		fmt.Fprintln(tw)
 	}
@@ -182,7 +183,7 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 
 	if runningCount, totalRate := types.TotalActiveHourlyRate(boxes); runningCount > 0 {
 		if upper := types.CountUpperBoundEstimates(boxes); upper > 0 {
-			fmt.Fprintf(w, "\nActive spend: %d running box(es), est. up to ~$%.2f/hr (%d with a GPU preference list whose granted type is unknown; priced at the most expensive choice). Run 'modalbox pause --all' for $0/hr idle.\n", runningCount, totalRate, upper)
+			fmt.Fprintf(w, "\nActive spend: %d running box(es), est. up to ~$%.2f/hr (%d with a GPU preference list where the billed type is not certain; priced at the most expensive possible choice). Run 'modalbox pause --all' for $0/hr idle.\n", runningCount, totalRate, upper)
 		} else {
 			fmt.Fprintf(w, "\nActive spend: %d running box(es), est. ~$%.2f/hr (run 'modalbox pause --all' for $0/hr idle)\n", runningCount, totalRate)
 		}

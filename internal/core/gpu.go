@@ -149,8 +149,13 @@ func modalGPUFamilyFromName(name string) string {
 		return "H100"
 	case "H200":
 		return "H200"
-	case "B200":
-		return "B200"
+	case "B200", "B300":
+		return fields[0]
+	case "RTX":
+		// "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+		if len(fields) >= 3 && fields[1] == "PRO" && fields[2] == "6000" {
+			return "RTX-PRO-6000"
+		}
 	}
 	return ""
 }

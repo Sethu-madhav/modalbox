@@ -62,6 +62,9 @@ type Member struct {
 	EndedAt    time.Time
 	HourlyUSD  float64
 	UpperBound bool
+	// TagsRejected is set when the sandbox runs without tags because Modal
+	// refused them.
+	TagsRejected bool
 
 	afterDone bool
 }
@@ -206,6 +209,9 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 	m.SandboxID = box.SandboxID
 	m.Status = StateRunning
 	f.Console.Progressf("[%s] created (sandbox %s)", m.Name, box.SandboxID)
+	for _, w := range types.SandboxWarnings(box) {
+		f.Console.Progressf("[%s] Warning: %s", m.Name, w)
+	}
 }
 
 // ApplyAfter pauses, keeps, or removes every created member that has not had

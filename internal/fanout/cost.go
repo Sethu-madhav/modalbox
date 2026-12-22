@@ -6,16 +6,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 // Tag keys the fan-out commands put on their sandboxes, next to the system
 // tags core adds.
 const (
-	// TagRun holds the id of the `run` or `fork` that created a sandbox.
-	TagRun = "modalbox_run"
-	// TagRecipe holds the recipe a sandbox was created from.
-	TagRecipe = "modalbox_recipe"
+	TagRun    = core.TagRun
+	TagRecipe = core.TagRecipe
 )
 
 const runIDLength = 6
@@ -40,7 +39,8 @@ const CostNote = "List-price estimate from how long each sandbox existed as seen
 type CostEstimate struct {
 	USD float64 `json:"usd"`
 	// UpperBound is set when a sandbox asked for a GPU preference list and
-	// the type it got is unknown, so the most expensive choice was priced.
+	// which entry Modal bills is not certain, so the most expensive possible
+	// one was priced.
 	UpperBound bool `json:"upper_bound"`
 	// SandboxSeconds is the running time summed over all sandboxes.
 	SandboxSeconds float64 `json:"sandbox_seconds"`
@@ -113,18 +113,25 @@ func BilledCostCommand(key, value string) string {
 }
 
 // BilledCostNote is what to know before running BilledCostCommand: how soon
-// Modal reports usage is not documented, and persistent sandboxes are missing
-// because they cannot carry tags.
+// Modal reports usage is not documented, and sandboxes without tags are missing:
+// persistent ones, which cannot carry any, and those whose tags Modal rejected.
 func BilledCostNote(members []*Member) string {
 	note := "Modal does not document how soon recent usage appears there"
-	persistent := 0
+	persistent, rejected := 0, 0
 	for _, m := range members {
-		if m != nil && strings.HasPrefix(m.SandboxID, "sx-") {
+		switch {
+		case m == nil:
+		case strings.HasPrefix(m.SandboxID, "sx-"):
 			persistent++
+		case m.TagsRejected:
+			rejected++
 		}
 	}
 	if persistent > 0 {
 		note += fmt.Sprintf("; %s cannot carry tags and will be missing from it", Plural(persistent, "persistent (sx-) sandbox", "persistent (sx-) sandboxes"))
+	}
+	if rejected > 0 {
+		note += fmt.Sprintf("; Modal rejected the tags of %s, so that cost is missing from it too and appears as \"(untagged)\" in plain `modalbox cost`", Plural(rejected, "sandbox", "sandboxes"))
 	}
 	return note
 }
@@ -136,4 +143,5 @@ func (m *Member) markStarted(box *types.Box, now time.Time) {
 	m.StartedAt = now
 	m.HourlyUSD = types.EstimateHourlyRate(&running)
 	m.UpperBound = types.EstimateIsUpperBound(&running)
+	m.TagsRejected = box.TagsRejected
 }

@@ -9,7 +9,10 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-var _ types.SnapshotImageStore = (*SQLiteStore)(nil)
+var (
+	_ types.SnapshotImageStore = (*SQLiteStore)(nil)
+	_ types.SnapshotImageIndex = (*SQLiteStore)(nil)
+)
 
 // snapshot_images holds one row per snapshot image modalbox took or found on
 // Modal. Images from before this table existed have no row. Empty timestamps
@@ -21,8 +24,18 @@ CREATE TABLE IF NOT EXISTS snapshot_images (
 	sandbox_id TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL DEFAULT '',
 	expires_at TEXT NOT NULL DEFAULT '',
-	no_expiry INTEGER NOT NULL DEFAULT 0
+	no_expiry INTEGER NOT NULL DEFAULT 0,
+	box_name TEXT NOT NULL DEFAULT '',
+	last_used_at TEXT NOT NULL DEFAULT '',
+	keep_image INTEGER NOT NULL DEFAULT 0
 );`
+
+// snapshotImageColumns were added after the table first existed.
+var snapshotImageColumns = []struct{ name, ddl string }{
+	{"box_name", `ALTER TABLE snapshot_images ADD COLUMN box_name TEXT NOT NULL DEFAULT '';`},
+	{"last_used_at", `ALTER TABLE snapshot_images ADD COLUMN last_used_at TEXT NOT NULL DEFAULT '';`},
+	{"keep_image", `ALTER TABLE snapshot_images ADD COLUMN keep_image INTEGER NOT NULL DEFAULT 0;`},
+}
 
 func formatOptionalTime(t time.Time) string {
 	if t.IsZero() {
@@ -37,11 +50,12 @@ func (s *SQLiteStore) RecordSnapshotImage(ctx context.Context, info *types.Image
 		return fmt.Errorf("%w: snapshot image ID is required", types.ErrInvalidConfig)
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO snapshot_images (image_id, kind, sandbox_id, created_at, expires_at, no_expiry)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO snapshot_images (image_id, kind, sandbox_id, created_at, expires_at, no_expiry, box_name, last_used_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (image_id) DO NOTHING;`,
 		info.ImageID, string(info.Kind), info.SandboxID,
-		formatOptionalTime(info.CreatedAt), formatOptionalTime(info.ExpiresAt), info.NoExpiry)
+		formatOptionalTime(info.CreatedAt), formatOptionalTime(info.ExpiresAt), info.NoExpiry,
+		info.BoxName, formatTime(time.Now()))
 	if err != nil {
 		return fmt.Errorf("record snapshot image %s: %w", info.ImageID, err)
 	}
@@ -73,31 +87,69 @@ WHERE name = ? AND sandbox_id = ? AND snapshot_image_id = ?;`,
 	return n > 0, err
 }
 
-func (s *SQLiteStore) loadSnapshotImages(ctx context.Context) (map[string]*types.ImageInfo, error) {
+// ListSnapshotImages implements types.SnapshotImageIndex.
+func (s *SQLiteStore) ListSnapshotImages(ctx context.Context) ([]*types.SnapshotImageRecord, error) {
+	return s.querySnapshotImages(ctx, "")
+}
+
+// TouchSnapshotImage implements types.SnapshotImageIndex.
+func (s *SQLiteStore) TouchSnapshotImage(ctx context.Context, imageID string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE snapshot_images SET last_used_at = ? WHERE image_id = ?;`, formatTime(time.Now()), imageID); err != nil {
+		return fmt.Errorf("note use of snapshot image %s: %w", imageID, err)
+	}
+	return nil
+}
+
+// KeepSnapshotImage implements types.SnapshotImageIndex.
+func (s *SQLiteStore) KeepSnapshotImage(ctx context.Context, imageID string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE snapshot_images SET keep_image = 1 WHERE image_id = ?;`, imageID); err != nil {
+		return fmt.Errorf("keep snapshot image %s: %w", imageID, err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) querySnapshotImages(ctx context.Context, where string) ([]*types.SnapshotImageRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT image_id, kind, sandbox_id, created_at, expires_at, no_expiry
-FROM snapshot_images
-WHERE image_id IN (SELECT snapshot_image_id FROM boxes UNION SELECT image_id FROM snapshots);`)
+SELECT image_id, kind, sandbox_id, created_at, expires_at, no_expiry, box_name, last_used_at, keep_image
+FROM snapshot_images `+where+`
+ORDER BY rowid;`)
 	if err != nil {
 		return nil, fmt.Errorf("list snapshot images: %w", err)
 	}
 	defer rows.Close()
-	out := map[string]*types.ImageInfo{}
+	var out []*types.SnapshotImageRecord
 	for rows.Next() {
-		var info types.ImageInfo
-		var created, expires string
-		if err := rows.Scan(&info.ImageID, &info.Kind, &info.SandboxID, &created, &expires, &info.NoExpiry); err != nil {
+		var rec types.SnapshotImageRecord
+		var created, expires, used string
+		if err := rows.Scan(&rec.ImageID, &rec.Kind, &rec.SandboxID, &created, &expires, &rec.NoExpiry, &rec.BoxName, &used, &rec.Keep); err != nil {
 			return nil, fmt.Errorf("scan snapshot image: %w", err)
 		}
-		if info.CreatedAt, err = parseTime(created); err != nil {
-			return nil, fmt.Errorf("parse created_at of snapshot image %s: %w", info.ImageID, err)
+		if rec.CreatedAt, err = parseTime(created); err != nil {
+			return nil, fmt.Errorf("parse created_at of snapshot image %s: %w", rec.ImageID, err)
 		}
-		if info.ExpiresAt, err = parseTime(expires); err != nil {
-			return nil, fmt.Errorf("parse expires_at of snapshot image %s: %w", info.ImageID, err)
+		if rec.ExpiresAt, err = parseTime(expires); err != nil {
+			return nil, fmt.Errorf("parse expires_at of snapshot image %s: %w", rec.ImageID, err)
 		}
-		out[info.ImageID] = &info
+		if rec.LastUsedAt, err = parseTime(used); err != nil {
+			return nil, fmt.Errorf("parse last_used_at of snapshot image %s: %w", rec.ImageID, err)
+		}
+		out = append(out, &rec)
 	}
 	return out, rows.Err()
+}
+
+// loadSnapshotImages returns the records of images that boxes or saved
+// snapshots refer to.
+func (s *SQLiteStore) loadSnapshotImages(ctx context.Context) (map[string]*types.ImageInfo, error) {
+	recs, err := s.querySnapshotImages(ctx, "WHERE image_id IN (SELECT snapshot_image_id FROM boxes UNION SELECT image_id FROM snapshots)")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*types.ImageInfo, len(recs))
+	for _, rec := range recs {
+		out[rec.ImageID] = &rec.ImageInfo
+	}
+	return out, nil
 }
 
 func (s *SQLiteStore) fillSnapshotInfo(ctx context.Context, boxes ...*types.Box) error {

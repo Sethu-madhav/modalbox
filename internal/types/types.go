@@ -66,28 +66,6 @@ const (
 	SSHHostPrefix        = "modalbox-"
 )
 
-// SupportedGPUs lists GPU families allowed for the gpu profile.
-// Multi-GPU counts (e.g. "A100:2") and memory variants (e.g. "A100-80GB")
-// are validated by matching their base family prefix.
-//
-// Modal Go SDK v0.12.0 does not validate GPU types: it upper-cases the string
-// and lets the server decide. T4, L4, A10G, A100, A100-80GB and H100 appear as
-// GPU strings in its source; L40S and H200 only in the protobuf GPUType enum
-// (L40S and A100-40GB are also strings in the Python SDK). B200 appears in
-// neither SDK and is kept from earlier versions unconfirmed. "RTX PRO 6000" and
-// B300 are on Modal's price list but absent from both SDKs, so they are left
-// out until their spelling is confirmed.
-var SupportedGPUs = []string{
-	"T4",
-	"L4",
-	"A10G",
-	"L40S",
-	"A100",
-	"H100",
-	"H200",
-	"B200",
-}
-
 // CPU and memory each profile reserves. Boxes may burst above these floors.
 const (
 	DevCPUFloor      = 0.5 // physical cores
@@ -191,7 +169,8 @@ type Box struct {
 	// GPUGranted is the GPU type the current sandbox actually received, as
 	// read from nvidia-smi inside it (e.g. "A10G" or "A100-80GB:2"). It is
 	// only probed when GPU holds a preference list, and is empty when the
-	// type is unknown; estimates then use the most expensive preference.
+	// type is unknown. It can be better than what was asked for and is not
+	// what Modal bills; see BilledGPU.
 	GPUGranted string `json:"gpu_granted,omitempty"`
 	// Tags are the caller-supplied Modal sandbox tags. modalbox adds its own
 	// marker tags (see core.SystemTagKeys) on top of these at create time and
@@ -205,6 +184,16 @@ type Box struct {
 	// from, when it was started from one: `--from`, `fork`, or a wake from a
 	// pause snapshot. Empty when unknown, including for older boxes.
 	SourceImageID string `json:"source_image_id,omitempty"`
+	// TagsRejected is set when Modal refused the tags of the current sandbox,
+	// so that it runs without any, including modalbox's own. Persistent (sx-)
+	// sandboxes never carry tags and do not set it.
+	TagsRejected bool `json:"tags_rejected,omitempty"`
+	// ExitSnapshotRejected is set when Modal refused enable_exit_snapshot for
+	// the current sandbox: nothing saves its files if it stops by itself.
+	ExitSnapshotRejected bool `json:"exit_snapshot_rejected,omitempty"`
+	// Warning is something the user should know about the wake or pause that
+	// returned this box. It is not stored.
+	Warning string `json:"warning,omitempty"`
 }
 
 // GPUPreferences returns the box's GPU request as an ordered preference list

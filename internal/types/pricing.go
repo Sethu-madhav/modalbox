@@ -30,11 +30,8 @@ const (
 
 // gpuUSDPerSecond is the list price of one GPU of each type.
 //
-// Being in this table does not make a type valid for --gpu; SupportedGPUs
-// decides that. The page calls the A10G "A10"; both names are priced so that a
-// card reporting itself as an A10 is priced too. RTX PRO 6000 and B300 are
-// priced for reference, but the spelling Modal accepts for them is not
-// confirmed.
+// The price page calls the A10G "A10". Modal bills "B200+" as a B200 whichever
+// card it grants. "H100!" has no price of its own there and is priced as an H100.
 var gpuUSDPerSecond = map[string]float64{
 	"T4":           0.000150,
 	"L4":           0.000206,
@@ -46,8 +43,10 @@ var gpuUSDPerSecond = map[string]float64{
 	"A100-80GB":    0.000747,
 	"RTX-PRO-6000": 0.000942,
 	"H100":         0.001192,
+	"H100!":        0.001192,
 	"H200":         0.001386,
 	"B200":         0.002081,
+	"B200+":        0.002081,
 	"B300":         0.002497,
 }
 
@@ -70,33 +69,25 @@ func FloorHourlyRate(profile ProfileName) float64 {
 // the CPU and memory its profile reserves plus its GPU, if any.
 // Returns 0 when the box is nil, paused, or stopped.
 //
-// For a GPU preference list ("L4,A10G,A100") the rate of the granted type is
-// used when it is known (Box.GPUGranted); otherwise the most expensive entry
-// of the list is used, so the GPU part is an upper bound (see
-// EstimateIsUpperBound).
+// The GPU is priced as the entry of the request that Modal bills (see
+// BilledGPU). For a preference list ("L4,A10G,A100") that takes knowing the
+// granted type (Box.GPUGranted); when it is unknown or fits several entries,
+// the most expensive possible entry is used and the GPU part is an upper bound
+// (see EstimateIsUpperBound).
 func EstimateHourlyRate(box *Box) float64 {
 	if box == nil || box.Status != StatusRunning {
 		return 0
 	}
-	var gpuRate float64
-	if granted := strings.TrimSpace(box.GPUGranted); granted != "" {
-		gpuRate = GPUHourlyRate(granted)
-	} else {
-		for _, p := range box.GPUPreferences() {
-			gpuRate = math.Max(gpuRate, GPUHourlyRate(p))
-		}
-	}
-	return math.Round((FloorHourlyRate(box.Profile)+gpuRate)*1e6) / 1e6
+	gpu, _ := BilledGPU(box)
+	return math.Round((FloorHourlyRate(box.Profile)+GPUHourlyRate(gpu))*1e6) / 1e6
 }
 
 // EstimateIsUpperBound reports whether EstimateHourlyRate(box) is a ceiling
 // rather than a point estimate: the box asked for a GPU preference list and
-// the type it was granted is not known.
+// which entry Modal bills is not certain.
 func EstimateIsUpperBound(box *Box) bool {
-	if box == nil || strings.TrimSpace(box.GPUGranted) != "" {
-		return false
-	}
-	return len(box.GPUPreferences()) > 1
+	_, exact := BilledGPU(box)
+	return !exact
 }
 
 // GPUHourlyRate returns the approximate hourly USD rate for a single GPU spec
@@ -127,7 +118,7 @@ func GPUHourlyRate(spec string) float64 {
 
 // FormatBurnEstimate formats a concise human-readable burn rate for `modalbox ls`
 // (e.g. "$0/hr" when paused/stopped, or "~$0.74/hr (up 14m)" when running).
-// An upper-bound estimate (GPU preference list, granted type unknown) is
+// An upper-bound estimate (see EstimateIsUpperBound) is
 // written as "<=$2.19/hr".
 func FormatBurnEstimate(box *Box, now time.Time) string {
 	if box == nil || box.Status != StatusRunning {

@@ -62,9 +62,11 @@ func ResolveSource(ctx context.Context, from string, st types.Store) (imageID st
 // so cloning from it does not need to wake it. It returns "" when a live
 // snapshot is required. Persistent (sx-*) boxes always need a live snapshot:
 // native pause never refreshes SnapshotImageID, so any stored image there is
-// left over from an earlier `snapshot`/`--from` and may be stale.
+// left over from an earlier `snapshot`/`--from` and may be stale. So may the
+// image of a box whose sandbox stopped by itself: taking a snapshot of such a box
+// asks Modal for its last state first, without waking it.
 func StoredSnapshotImage(box *types.Box) string {
-	if box == nil || box.Status == types.StatusRunning || box.IsPersistent() {
+	if box == nil || box.Status == types.StatusRunning || box.IsPersistent() || types.LastStateMissing(box) {
 		return ""
 	}
 	return strings.TrimSpace(box.SnapshotImageID)
@@ -82,6 +84,16 @@ func SnapshotSource(ctx context.Context, lifecycle types.LifecycleClient, box *t
 		return "", fmt.Errorf("snapshot source box %q returned empty image ID", box.Name)
 	}
 	return imageID, nil
+}
+
+// SourceWarning returns a warning when imageID, just returned by SnapshotSource
+// for the named box, is not the box's last state, and "" otherwise.
+func SourceWarning(ctx context.Context, st types.Store, boxName, imageID string) string {
+	box, err := st.GetBox(ctx, boxName)
+	if err != nil || box.SnapshotImageID != imageID || !types.LastStateMissing(box) {
+		return ""
+	}
+	return fmt.Sprintf("the sandbox of box %q stopped by itself and Modal has no snapshot of its last state; %s was taken before that", boxName, imageID)
 }
 
 // PersistCreated saves a freshly created box and logs its created event. If
@@ -127,12 +139,18 @@ func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.
 }
 
 // Remove terminates the box's sandbox (one that is already gone is fine) and
-// deletes its local record and known_hosts entry. When the terminate fails the record is kept, so the box can still be
-// found and removed later.
+// forgets the box. When the terminate fails the record is kept, so the box can
+// still be found and removed later.
 func Remove(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) error {
 	if err := lifecycle.Terminate(ctx, box); err != nil && !IsGone(err) {
 		return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, err)
 	}
+	return Forget(ctx, box, st)
+}
+
+// Forget deletes the box's local record and known_hosts entry without touching
+// its sandbox.
+func Forget(ctx context.Context, box *types.Box, st types.Store) error {
 	if err := st.DeleteBox(ctx, box.Name); err != nil {
 		return err
 	}

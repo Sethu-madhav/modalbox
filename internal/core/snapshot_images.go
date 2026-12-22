@@ -53,8 +53,8 @@ func (c *ModalClient) DeleteImage(ctx context.Context, imageID string) error {
 
 // takenImageInfo describes an image modalbox just took with SnapshotFilesystem.
 // requestedAt is from before the call, so ExpiresAt is never too late.
-func takenImageInfo(imageID string, kind types.ImageKind, sandboxID string, requestedAt time.Time, ttl time.Duration) *types.ImageInfo {
-	info := &types.ImageInfo{ImageID: imageID, Kind: kind, SandboxID: sandboxID, CreatedAt: requestedAt}
+func takenImageInfo(imageID string, kind types.ImageKind, box *types.Box, requestedAt time.Time, ttl time.Duration) *types.ImageInfo {
+	info := &types.ImageInfo{ImageID: imageID, Kind: kind, SandboxID: box.SandboxID, BoxName: box.Name, CreatedAt: requestedAt}
 	if ttl == modal.NoExpiryTTL {
 		info.NoExpiry = true
 	} else {
@@ -67,7 +67,7 @@ func takenImageInfo(imageID string, kind types.ImageKind, sandboxID string, requ
 // exited is not known, only that it was after LastActiveAt, so CreatedAt stays
 // unknown and ExpiresAt is the earliest possible expiry.
 func exitImageInfo(imageID string, box *types.Box) *types.ImageInfo {
-	info := &types.ImageInfo{ImageID: imageID, Kind: types.ImageKindExit, SandboxID: box.SandboxID}
+	info := &types.ImageInfo{ImageID: imageID, Kind: types.ImageKindExit, SandboxID: box.SandboxID, BoxName: box.Name}
 	if !box.LastActiveAt.IsZero() {
 		info.ExpiresAt = box.LastActiveAt.UTC().Add(types.ModalDefaultImageTTL)
 	}
@@ -82,6 +82,15 @@ func (c *ModalClient) recordImage(ctx context.Context, info *types.ImageInfo) {
 	}
 }
 
+// noteImageUse protects imageID from `modalbox snapshot prune`, possibly run by
+// another process, while a sandbox is created from it: only the box record
+// written afterwards shows that it is in use. Best effort, like recordImage.
+func (c *ModalClient) noteImageUse(ctx context.Context, imageID string) {
+	if images, ok := c.store.(types.SnapshotImageIndex); ok && imageID != "" {
+		_ = images.TouchSnapshotImage(ctx, imageID)
+	}
+}
+
 // setSnapshot makes info the box's snapshot, in memory and in the image record.
 // The caller persists the box.
 func (c *ModalClient) setSnapshot(ctx context.Context, box *types.Box, info *types.ImageInfo) {
@@ -92,19 +101,21 @@ func (c *ModalClient) setSnapshot(ctx context.Context, box *types.Box, info *typ
 
 // adoptExitSnapshot points a box whose sandbox exited by itself at Modal's exit
 // snapshot, so its expiry is known and clones start from the latest state. It
-// does nothing without a store that supports it. The caller does not hold the
-// box lock; the store ignores the update if the box changed meanwhile.
-func (c *ModalClient) adoptExitSnapshot(ctx context.Context, sb sandboxHandle, box *types.Box) bool {
-	images, ok := c.store.(types.SnapshotImageStore)
-	if !ok || box.Name == "" || box.SnapshotIsFinal() {
-		return false
+// needs a store that supports it. The caller does not hold the box lock; the
+// store ignores the update if the box changed meanwhile. Errors are those of
+// findExitSnapshot, or nil when the box already has its last state.
+func (c *ModalClient) adoptExitSnapshot(ctx context.Context, sb sandboxHandle, box *types.Box) error {
+	if box.SnapshotIsFinal() {
+		return nil
 	}
-	id, err := sb.ExperimentalGetExitSnapshot(ctx, readyStatusCheckTimeout)
-	if err != nil || strings.TrimSpace(id) == "" {
-		return false
+	id, err := findExitSnapshot(ctx, sb, readyStatusCheckTimeout)
+	if err != nil {
+		return err
 	}
-	adopted, err := images.AdoptSnapshotImage(ctx, box, exitImageInfo(strings.TrimSpace(id), box))
-	return err == nil && adopted
+	if images, ok := c.store.(types.SnapshotImageStore); ok && box.Name != "" {
+		_, _ = images.AdoptSnapshotImage(ctx, box, exitImageInfo(id, box))
+	}
+	return nil
 }
 
 // isImageGoneError reports whether a create failed because imageID no longer
@@ -144,7 +155,7 @@ func wakeImageGoneError(box *types.Box, info *types.ImageInfo, imageID, older st
 	}
 	remedy := fmt.Sprintf("remove its record with `modalbox rm %s`", box.Name)
 	if older != "" && older != imageID {
-		remedy = fmt.Sprintf("an older snapshot of it may still exist: `modalbox up <new-box> --from %s`", older)
+		remedy = fmt.Sprintf("an older snapshot of it may still exist: `modalbox wake %s --accept-older-snapshot` continues from it, and `modalbox up <new-box> --from %s` starts a new box from it", box.Name, older)
 	}
 	return fmt.Errorf("%w: box %q cannot be recovered because its snapshot image %s no longer exists on Modal (%s); %s: %w",
 		types.ErrSnapshotExpired, box.Name, imageID, detail, remedy, err)
