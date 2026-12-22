@@ -31,9 +31,6 @@ type Sandbox struct {
 	Output       string
 	CollectNote  string
 	CollectError string
-	// Unsaved is set when output could not be copied and is only in the sandbox,
-	// which then is not removed and takes no more items.
-	Unsaved *fanout.Unsaved
 }
 
 func (s *Sandbox) MarshalJSON() ([]byte, error) {
@@ -132,6 +129,8 @@ func (res *Result) problems() []string {
 		}
 		if s.Unsaved != nil {
 			problems = append(problems, s.Unsaved.Problem(s.Member))
+		} else if s.LostOutput != nil {
+			problems = append(problems, s.LostOutput.LostProblem(s.Member))
 		}
 		if s.AfterError != "" && s.Unsaved != nil {
 			problems = append(problems, fmt.Sprintf("%s: pausing it failed (%s)", s.Name, s.AfterError))

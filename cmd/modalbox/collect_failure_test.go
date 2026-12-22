@@ -343,23 +343,6 @@ func TestRunFailedCollectWhenPauseFailsOrIsNotWanted(t *testing.T) {
 	}
 }
 
-// Ctrl-C still means --after, but what was not copied is reported.
-func TestRunInterruptDuringCollect(t *testing.T) {
-	h := newRunHarness(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h.lc.onExec = func(_ *types.Box, argv []string) {
-		if slices.Contains(argv, "modalbox-run-collect") {
-			cancel()
-		}
-	}
-	err := runRun(ctx, h.deps(), runOptions{Count: 1, CollectDir: t.TempDir(), Command: []string{"/bin/sh", "-c", `echo hi > "$MODALBOX_OUTPUT/f.txt"`}})
-	if err == nil || !strings.Contains(err.Error(), "run-abc123-0: collect failed (interrupted") {
-		t.Errorf("err = %v", err)
-	}
-	h.requireNoBoxesLeft(t)
-}
-
 func TestForkFailedCollectKeepsTheClone(t *testing.T) {
 	requireGit(t)
 	for _, failures := range []int{2, always} {

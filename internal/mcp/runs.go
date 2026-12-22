@@ -30,6 +30,9 @@ const (
 	maxRunOutputBytes = 256 << 10 // kept per run
 	defaultStopWait   = 5 * time.Minute
 	stopRemoveTimeout = time.Minute
+	// defaultKeepWait is how much longer the server stays when it stops while a
+	// sandbox with the only copy of finished output is being paused.
+	defaultKeepWait = types.PauseTimeout
 )
 
 // Run states.
@@ -68,7 +71,7 @@ func WithRuns(cfg RunsConfig) ServerOption {
 		if cfg.Deps.NewRunID == nil {
 			cfg.Deps.NewRunID = fanout.NewRunID
 		}
-		s.runs = &runManager{cfg: cfg, paths: localPaths{dirs: cfg.AllowedDirs}, stopWait: defaultStopWait, stopping: make(chan struct{})}
+		s.runs = &runManager{cfg: cfg, paths: localPaths{dirs: cfg.AllowedDirs}, stopWait: defaultStopWait, keepWait: defaultKeepWait, stopping: make(chan struct{})}
 	}
 }
 
@@ -78,6 +81,7 @@ type runManager struct {
 	cfg      RunsConfig
 	paths    localPaths
 	stopWait time.Duration
+	keepWait time.Duration
 
 	mu       sync.Mutex
 	runs     []*managedRun // oldest first
@@ -212,7 +216,11 @@ func (m *runManager) forgetOld() {
 // It removes their sandboxes itself instead of leaving that to batch.Run,
 // which first waits for the interrupted commands: MCP clients typically give
 // a server a few seconds between closing its stdin and killing it, and every
-// sandbox still there at that point is billed until its max_runtime.
+// sandbox still there at that point is billed until its max_runtime. It leaves
+// alone those with finished output that is not copied yet: batch.Run pauses them.
+// If the server is killed before that is done, such a sandbox goes on billing, but
+// it stays on record and the log has said so, while removing it would destroy
+// results that were paid for.
 func (m *runManager) beginStop() {
 	if m == nil {
 		return
@@ -228,11 +236,19 @@ func (m *runManager) beginStop() {
 				r.boxes.removeAll(&m.wg)
 			}
 		}
+		for _, r := range runs {
+			if !r.finished() {
+				for _, name := range r.boxes.live.Holding() {
+					fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: %s has the only copy of finished output and is being paused. If this server is killed first, it stays running and billed until its maximum runtime; `modalbox pause %s` saves it\n", r.id, name, name)
+				}
+			}
+		}
 	})
 }
 
-// waitStopped waits up to stopWait for beginStop to take effect and reports
-// sandboxes that may still be running.
+// waitStopped waits up to stopWait for beginStop to take effect, and keepWait
+// longer if a sandbox is being paused to keep its output. It reports sandboxes
+// that may still be running and those that were paused.
 func (m *runManager) waitStopped() {
 	if m == nil {
 		return
@@ -242,22 +258,54 @@ func (m *runManager) waitStopped() {
 		m.wg.Wait()
 		close(done)
 	}()
-	timer := time.NewTimer(m.stopWait)
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-		fmt.Fprintf(m.cfg.Log, "[modalbox mcp] gave up waiting for runs to stop after %s\n", m.stopWait)
+	start := time.Now()
+	wait := func(d time.Duration) bool {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+			return false
+		}
+	}
+	if !wait(m.stopWait) && !(m.holding() && wait(m.keepWait)) {
+		fmt.Fprintf(m.cfg.Log, "[modalbox mcp] gave up waiting for runs to stop after %s\n", time.Since(start).Round(time.Second))
 	}
 	for _, r := range m.list() {
-		if left := r.boxes.running(); len(left) > 0 {
+		if r.finished() && r.stopped.Load() {
+			for _, s := range r.outcome.sandboxes {
+				if s.UnsavedOutput != nil && s.Status == fanout.StatePaused {
+					fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: %s is paused ($0/hr) and has the only copy of finished output. Copy it with: %s. Discard it with: %s\n", r.id, s.Name, s.UnsavedOutput.CopyCommand, s.UnsavedOutput.RemoveCommand)
+				}
+			}
+		}
+		var left []string
+		for _, name := range r.boxes.running() {
+			if r.boxes.live.Holds(name) {
+				fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: %s is still running and billed, and has the only copy of finished output. Save it with `modalbox pause %s`; Modal ends it at its maximum runtime\n", r.id, name, name)
+			} else {
+				left = append(left, name)
+			}
+		}
+		if len(left) > 0 {
 			fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: may still be running and billed: %s (remove each with `modalbox rm NAME`, which can be repeated if it fails; Modal ends them at their maximum runtime)\n", r.id, strings.Join(left, ", "))
 		}
 	}
 }
 
-// StopRuns cancels every active run, removes its sandboxes and waits for that
-// (at most a few minutes). No run can be started afterwards.
+func (m *runManager) holding() bool {
+	for _, r := range m.list() {
+		if !r.finished() && len(r.boxes.live.Holding()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// StopRuns cancels every active run, removes its sandboxes and waits for that:
+// at most a few minutes, or about half an hour if the disk of a sandbox with
+// finished output has to be saved. No run can be started afterwards.
 func (s *Server) StopRuns() {
 	s.runs.beginStop()
 	s.runs.waitStopped()
@@ -356,6 +404,7 @@ func (r *managedRun) finish(res *batch.Result, err error, cancelled bool) {
 type boxTracker struct {
 	remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
 	pause  func(ctx context.Context, box *types.Box) (*types.Box, error)
+	live   *fanout.Live // knows which sandboxes have finished output
 
 	mu       sync.Mutex
 	boxes    []*trackedBox
@@ -372,7 +421,8 @@ type trackedBox struct {
 
 // trackBoxes makes deps report to a new tracker.
 func trackBoxes(deps *batch.Deps) *boxTracker {
-	t := &boxTracker{remove: deps.Remove, pause: deps.Pause}
+	t := &boxTracker{remove: deps.Remove, pause: deps.Pause, live: &fanout.Live{}}
+	deps.Live = t.live
 	st, lc := deps.Store, deps.Lifecycle
 	if t.remove == nil {
 		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error { return boxops.Remove(ctx, b, st, lc) }
@@ -492,7 +542,7 @@ func (t *boxTracker) pauseToKeep(ctx context.Context, box *types.Box) (*types.Bo
 	b.removeMu.Lock()
 	defer b.removeMu.Unlock()
 	if b.removed {
-		return nil, errors.New("the sandbox was already removed, because the server is stopping")
+		return nil, fmt.Errorf("%w, because the server is stopping", fanout.ErrAlreadyRemoved)
 	}
 	updated, err := t.pause(ctx, box)
 	if err == nil {
@@ -502,10 +552,11 @@ func (t *boxTracker) pauseToKeep(ctx context.Context, box *types.Box) (*types.Bo
 	return updated, err
 }
 
-// removeAll starts removing every sandbox that is still running.
+// removeAll starts removing every sandbox that is still running, except those
+// with finished output that is not copied.
 func (t *boxTracker) removeAll(wg *sync.WaitGroup) {
 	for _, m := range t.snapshot() {
-		if !m.EndedAt.IsZero() {
+		if !m.EndedAt.IsZero() || t.live.Holds(m.Name) {
 			continue
 		}
 		wg.Go(func() {

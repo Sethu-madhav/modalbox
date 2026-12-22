@@ -27,6 +27,56 @@ type (
 	runDeps    = batch.Deps
 )
 
+const runHelp = `Creates -n sandboxes in parallel, copies --input files in, runs the command after
+'--' in each (as user dev, in --workdir), copies the outputs back to --collect DIR,
+and removes each sandbox as soon as its work ends, whether that succeeded, failed
+or timed out (--after rm, the default).
+
+Dividing the work:
+  Without items, the command runs once per sandbox. It splits the work itself, for
+  example into frame ranges, by MODALBOX_RUN_INDEX (0 to N-1) and
+  MODALBOX_RUN_COUNT. MODALBOX_RUN_NAME and MODALBOX_RUN_ID are set too.
+  With --items FILE or --item X, the sandboxes take items from one queue. The
+  command runs once per item, which is in MODALBOX_ITEM (its index in
+  MODALBOX_ITEM_INDEX) and replaces every {} in the arguments.
+
+Results:
+  Write them to MODALBOX_OUTPUT (--output). modalbox empties that directory before
+  work starts and before each item, so it cannot be on a Volume. Without --collect
+  it is deleted with the sandbox. If it cannot be copied, the sandbox is paused
+  ($0/hr) instead of removed and takes no more items, and the summary shows how to
+  copy or discard the output.
+
+Stopping early:
+  Ctrl-C, closing the terminal, and ending the program that reads the output (as
+  in '| head') all stop the commands and remove the sandboxes. Outputs already
+  copied stay. If a command had finished but its output was not completely copied,
+  its sandbox is paused as described above. Output of commands that were still
+  running is lost, unless --after is pause or keep.
+  Pausing can take many minutes. Press Ctrl-C again to see what is still going on,
+  and once more to exit without waiting.
+  Start the run with nohup if it is to go on after the terminal is closed.
+
+If this machine crashes or goes offline:
+  Modal ends gpu sandboxes, and any others that are not persistent, after
+  --max-runtime. For persistent ones (IDs starting with sx-, profiles dev and lite)
+  modalbox requests the same limit but cannot confirm that Modal applies it.
+  'modalbox ls' shows sandboxes that were left behind and 'modalbox rm' removes them.
+
+Recipes:
+  --recipe NAME|PATH supplies the machine, image, Volumes, Secrets and env, and the
+  command from its [batch] section if there is none after '--'. Its service is not
+  started. The first run says what that costs, runs the recipe's setup in one extra
+  sandbox and saves a snapshot, from which later runs on this machine start.
+  Changing the image, setup, service, env, Volumes or Secrets prepares it again.
+  The snapshot stays on Modal until 'modalbox snapshot rm'. 'modalbox recipe
+  prepare' does only this step.
+
+The summary has a cost estimate at list price, and the 'modalbox cost' command that
+shows what Modal billed.
+
+`
+
 func newRunCmd() *cobra.Command {
 	var opts runOptions
 	var tagSpecs []string
@@ -34,34 +84,13 @@ func newRunCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run [flags] -- command [args...]",
 		Short: "Create N short-lived sandboxes, run a command in each, collect outputs, and remove them",
-		Long: "Creates -n sandboxes in parallel, runs the command after `--` in each (as user dev, in --workdir), " +
-			"optionally copies --input files in first and fetches --output from each into --collect DIR, and then " +
-			"removes the sandboxes (--after rm, the default) whether the commands succeeded, failed, timed out, or were " +
-			"interrupted with Ctrl-C. Only a sandbox whose output cannot be copied to --collect is paused instead of removed ($0 while paused), " +
-			"takes no more items, and is listed at the end with the command that copies its output.\n\n" +
-			"Without items, the command runs once per sandbox with MODALBOX_RUN_INDEX (0..N-1), MODALBOX_RUN_COUNT, " +
-			"MODALBOX_RUN_NAME, MODALBOX_RUN_ID, and MODALBOX_OUTPUT set, for static sharding (e.g. a frame range per sandbox). " +
-			"With --items FILE or --item X, the sandboxes are workers pulling from one shared queue: the command runs once per " +
-			"item with the item in MODALBOX_ITEM (index in MODALBOX_ITEM_INDEX) and every `{}` in the arguments replaced by it.\n\n" +
-			"Every sandbox is created with a hard lifetime (--max-runtime) so Modal ends it even if this process dies, and is " +
-			"recorded in local state while it exists, so `modalbox ls` shows it and `modalbox rm` removes it.\n\n" +
-			"With --recipe NAME|PATH the machine, image, Volumes, Secrets and env come from the recipe, and so does the command when " +
-			"none is given after `--`: the recipe's [batch] section. The recipe's setup runs once: the first run creates one extra sandbox, " +
-			"runs setup in it, saves a snapshot and removes it, and says what that costs before it starts. Later runs start from the " +
-			"snapshot. Snapshots are recorded in this machine's local state, so another machine prepares its own, and they stay on Modal " +
-			"until removed (`modalbox snapshot ls`, `modalbox snapshot rm`). Editing what shapes the snapshot (image, setup, service, env, Volumes, Secrets) " +
-			"prepares a new one; editing [batch], the GPU list, ports or idle does not. `modalbox recipe prepare` does only this step. " +
-			"modalbox does not start the recipe's service in the sandboxes of a run.\n\n" +
-			"Results belong in MODALBOX_OUTPUT (--output, or the recipe's batch.output_dir). modalbox empties that directory before work " +
-			"starts, so it must be on the sandbox's own disk, never on a Volume.\n\n" +
-			"At the end the summary has a list-price cost estimate and the `modalbox cost` command that shows what Modal billed for this run.\n\n" +
-			recipe.PrecedenceHelp,
+		Long:  runHelp + recipe.PrecedenceHelp,
 		Example: "  # Set a box up once, snapshot it, fan out from the snapshot\n" +
 			"  modalbox snapshot ml --name render-base\n" +
 			"  modalbox run --from render-base --gpu L4 -n 4 --collect ./renders -- \\\n" +
 			"    sh -c 'blender -b scene.blend -o \"$MODALBOX_OUTPUT/f_####\" -s $((MODALBOX_RUN_INDEX*25+1)) -e $((MODALBOX_RUN_INDEX*25+25)) -a'\n\n" +
 			"  # One shared queue of inputs over 3 GPU workers, each failure retried once on another worker\n" +
-			"  modalbox run --from hunyuan-base --gpu A10G -n 3 --items images.txt --retries 1 \\\n" +
+			"  modalbox run --from hunyuan-base --gpu A100,H100 -n 3 --items images.txt --retries 1 \\\n" +
 			"    --input ./images:/home/dev/images --collect ./meshes -- python gen.py --image {} --out /home/dev/outputs\n\n" +
 			"  # A recipe's own batch command, sharded over 4 GPUs; the first run prepares the recipe\n" +
 			"  modalbox run --recipe blender -n 4 --input ./scene.blend:/home/dev/batch-in/scene.blend --collect ./renders",
@@ -97,8 +126,11 @@ func newRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer closeDeps()
-			return runRun(ctx, deps, opts)
+			deps.Live = &fanout.Live{}
+			return finishOrQuit(ctx, deps.ErrOut, deps.Live, repeatedSignals, func() error {
+				defer closeDeps()
+				return runRun(ctx, deps, opts)
+			})
 		},
 	}
 
@@ -128,9 +160,9 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.CollectDir, "collect", "", "Fetch --output from each sandbox (or after each item) into DIR/<run id>/<sandbox or item>/")
 	f.StringVar(&opts.OutputPath, "output", fanout.DefaultOutputDir, "Output directory inside each sandbox (MODALBOX_OUTPUT), not on a Volume. modalbox owns it: it is emptied before work starts and before each item. With --recipe the default is its batch.output_dir")
 	f.StringVar(&opts.Workdir, "workdir", core.WorkspaceDir, "Directory the command runs in. With --recipe the default is its batch.workdir")
-	f.StringVar(&opts.After, "after", fanout.AfterRm, "What to do with each sandbox when its work is done, failed, or interrupted: rm, pause, or keep (rm pauses a sandbox whose output could not be copied)")
+	f.StringVar(&opts.After, "after", fanout.AfterRm, "What to do with each sandbox when its work is done, failed, or interrupted: rm, pause, or keep (rm pauses a sandbox that has the only copy of finished output)")
 	f.DurationVar(&opts.Timeout, "timeout", 0, "Time limit per command run (per item with items) in whole seconds, e.g. 30m; default none")
-	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (its Modal session timeout), enforced by Modal even if this process dies (1m-24h)")
+	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h). Modal enforces it for gpu sandboxes even if this process dies; for persistent ones (dev, lite) it is only requested")
 	f.BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
 	return cmd
 }

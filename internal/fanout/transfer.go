@@ -135,6 +135,11 @@ func (u *Unsaved) Problem(m *Member) string {
 	return fmt.Sprintf("%s: %s was not copied and exists only in this sandbox, in %s; the sandbox is %s", m.Name, u.what(), u.Path, unsavedState(m))
 }
 
+// LostProblem is Problem for results that are gone.
+func (u *Unsaved) LostProblem(m *Member) string {
+	return fmt.Sprintf("%s: %s is lost, because the sandbox was removed before it was copied", m.Name, u.what())
+}
+
 // ReportUnsaved tells the user, after --after has been applied to m, where its
 // results are.
 func (c *Console) ReportUnsaved(m *Member, u *Unsaved, after string) {

@@ -76,6 +76,8 @@ type Deps struct {
 	// CollectBackoff is the wait before a failed collect is tried again
 	// (default fanout.TransferBackoff).
 	CollectBackoff time.Duration
+	// Live, if not nil, is kept up to date with what the sandboxes are doing.
+	Live *fanout.Live
 }
 
 func (d *Deps) fillDefaults() {
@@ -113,6 +115,7 @@ func (d *Deps) fleetDeps() fanout.Deps {
 		Pause:        d.Pause,
 		Remove:       d.Remove,
 		AfterTimeout: d.AfterTimeout,
+		Live:         d.Live,
 	}
 }
 
@@ -142,8 +145,10 @@ type runner struct {
 
 // Run creates the sandboxes, runs the work, collects outputs, and applies
 // opts.After to each sandbox as soon as its work is over, except that a sandbox
-// whose output could not be copied is paused instead of removed. Cancelling ctx stops
-// the commands and still tears every sandbox down before Run returns.
+// whose output could not be copied is paused instead of removed. Cancelling ctx
+// stops the commands and copies, and still tears every sandbox down before Run
+// returns; output of a finished command that was not copied by then is kept in
+// the same way.
 //
 // The error is non-nil unless every sandbox was created, every command or item
 // succeeded, and collection and teardown worked. The Result is non-nil
@@ -238,6 +243,10 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		}
 	}
 
+	orphanHint := fmt.Sprintf(" Modal ends such a sandbox by itself after --max-runtime (%s).", opts.MaxRuntime)
+	if first.Profile != types.ProfileGPU {
+		orphanHint = fmt.Sprintf(" modalbox asked Modal to end such a sandbox after --max-runtime (%s), but cannot confirm that it does so for persistent ones.", opts.MaxRuntime)
+	}
 	r.fleet = &fanout.Fleet{
 		Deps:         deps.fleetDeps(),
 		Console:      console,
@@ -256,12 +265,16 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 			return detail
 		},
 		InterruptGrace: deps.InterruptGrace,
-		OrphanHint:     fmt.Sprintf(" Modal ends such a sandbox by itself after --max-runtime (%s).", opts.MaxRuntime),
+		OrphanHint:     orphanHint,
 		ReportKept:     true,
 	}
 
+	keepNote := ""
+	if opts.CollectDir != "" && opts.After == fanout.AfterRm {
+		keepNote = " A sandbox that has finished output which is not copied yet is paused instead."
+	}
 	stopNotice := context.AfterFunc(ctx, func() {
-		console.Progressf("Interrupted: stopping commands, letting in-flight creates finish (up to %s), and applying --after=%s to every sandbox...", deps.InterruptGrace, opts.After)
+		console.Progressf("Interrupted: stopping commands, letting in-flight creates finish (up to %s), and applying --after=%s to every sandbox...%s", deps.InterruptGrace, opts.After, keepNote)
 		if r.queue != nil {
 			r.queue.Stop()
 		}
@@ -273,14 +286,8 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		bySandbox[s.Member] = s
 	}
 	r.fleet.Create(ctx, func(m *fanout.Member) {
-		s := bySandbox[m]
-		r.work(ctx, s)
-		if s.Unsaved == nil {
-			r.fleet.ApplyAfterOne(ctx, m, opts.After)
-			return
-		}
-		r.fleet.ApplyAfterOne(ctx, m, fanout.AfterUnsaved(opts.After))
-		console.ReportUnsaved(m, s.Unsaved, opts.After)
+		r.work(ctx, bySandbox[m])
+		r.fleet.ApplyAfterOne(ctx, m, opts.After)
 	})
 	// Anything not torn down yet (e.g. a work goroutine that bailed out).
 	r.fleet.ApplyAfter(ctx, opts.After)
@@ -559,9 +566,10 @@ func (r *runner) baseEnv(s *Sandbox) map[string]string {
 // collected into <collect>/<run id>/<sandbox name>.
 func (r *runner) runOnce(ctx context.Context, s *Sandbox) {
 	r.console.Progressf("[%s] running in %s", s.Name, r.opts.Workdir)
+	hold := func() { r.hold(s, nil) }
 	start := time.Now()
 	code, started, err := fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, r.opts.Command),
-		r.baseEnv(s), r.opts.Timeout, nil, r.console.LiveWriter(s.Name), r.console.StderrWriter(s.Name))
+		r.baseEnv(s), r.opts.Timeout, fanout.Hooks{Exited: hold}, r.console.LiveWriter(s.Name), r.console.StderrWriter(s.Name))
 	s.Ran = started
 	s.DurationMS = time.Since(start).Milliseconds()
 	if err != nil {
@@ -571,30 +579,44 @@ func (r *runner) runOnce(ctx context.Context, s *Sandbox) {
 		s.ExitCode = &code
 		r.console.Progressf("[%s] exited %d after %s", s.Name, code, fanout.FormatDuration(time.Duration(s.DurationMS)*time.Millisecond))
 	}
-	if r.collectRoot == "" || !started {
+	if r.collectRoot == "" || !started || fanout.IsInterrupted(err) {
 		return
 	}
-	if ctx.Err() != nil {
-		if err == nil { // the command was done, so this is what got lost
-			s.CollectError = fanout.ErrInterrupted
-		}
-		return
-	}
+	hold() // also after a timeout
 	c := r.collect(ctx, s, s.Name)
 	s.Output, s.CollectNote, s.CollectError = c.output, c.note, c.err
 	if c.unsaved {
 		r.keepOutput(ctx, s, nil)
+	} else {
+		r.deps.Live.Release(s.Name)
 	}
 }
 
-// keepOutput records that output, of item it if not nil, exists only in s.
-func (r *runner) keepOutput(ctx context.Context, s *Sandbox, it *fanout.Item) {
-	s.Unsaved = fanout.NewUnsaved(s.Name, r.opts.OutputPath)
-	why, of := s.CollectError, ""
+// unsaved describes the output, of item it if not nil, that is in s.
+func (r *runner) unsaved(s *Sandbox, it *fanout.Item) *fanout.Unsaved {
+	u := fanout.NewUnsaved(s.Name, r.opts.OutputPath)
 	if it != nil {
 		index := it.Index
-		s.Unsaved.Item = &index
-		why, of = it.CollectError, fmt.Sprintf(" of item #%d", index)
+		u.Item = &index
+	}
+	return u
+}
+
+// hold tells others that s must not be removed: a command has finished, and its
+// output is yet to be collected.
+func (r *runner) hold(s *Sandbox, it *fanout.Item) {
+	if r.collectRoot != "" {
+		r.deps.Live.Hold(s.Name, r.unsaved(s, it))
+	}
+}
+
+// keepOutput records that output, of item it if not nil, exists only in s and
+// will not be copied.
+func (r *runner) keepOutput(ctx context.Context, s *Sandbox, it *fanout.Item) {
+	s.Unsaved = r.unsaved(s, it)
+	why, of := s.CollectError, ""
+	if it != nil {
+		why, of = it.CollectError, fmt.Sprintf(" of item #%d", it.Index)
 	}
 	_ = r.deps.Store.LogEvent(context.WithoutCancel(ctx), s.Name, types.EventError, fmt.Sprintf("output%s in %s could not be copied: %s", of, r.opts.OutputPath, why))
 }
@@ -638,15 +660,19 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 			}
 			r.console.Progressf("[%s] item %q", label, it.Value)
 			code, started, err = fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, argv),
-				env, r.opts.Timeout, func() { q.Started(it) }, r.console.LiveWriter(label), r.console.StderrWriter(label))
+				env, r.opts.Timeout, fanout.Hooks{Started: func() { q.Started(it) }, Exited: func() { r.hold(s, it) }}, r.console.LiveWriter(label), r.console.StderrWriter(label))
 		}
 		att.DurationMS = time.Since(start).Milliseconds()
 
 		switch {
-		case ctx.Err() != nil:
+		case ctx.Err() != nil && (!started || fanout.IsInterrupted(err)):
 			att.Error = fanout.ErrInterrupted
 			q.Interrupt(it, att)
 			return
+		case ctx.Err() != nil:
+			// The command was over before the interrupt. Nobody will try the
+			// item again, so what it left behind counts even if it failed.
+			q.Stop()
 		case !started && !r.healthy(ctx, s):
 			// The sandbox cannot run commands any more (ended, idled out,
 			// hit --max-runtime): hand the item back without using a retry.
@@ -682,6 +708,7 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 			}
 		}
 		if final && started && r.collectRoot != "" {
+			r.hold(s, it) // also after a timeout
 			c := r.collect(ctx, s, itemLabel(it, width))
 			it.Output, it.CollectNote, it.CollectError = c.output, c.note, c.err
 			if c.unsaved {
@@ -690,6 +717,7 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 				return
 			}
 		}
+		r.deps.Live.Release(s.Name)
 	}
 }
 
@@ -741,6 +769,9 @@ func (r *runner) collect(ctx context.Context, s *Sandbox, label string) collecte
 	var changed bool
 
 	transfer := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if _, err := os.Lstat(dest); err == nil {
 			return fanout.Permanent(fmt.Errorf("%s already exists", dest))
 		}
@@ -773,8 +804,8 @@ func (r *runner) collect(ctx context.Context, s *Sandbox, label string) collecte
 
 	if err != nil {
 		c := collected{err: err.Error(), unsaved: !errors.Is(err, errNoOutputDir)}
-		if ctx.Err() != nil {
-			c = collected{err: fanout.ErrInterrupted}
+		if ctx.Err() != nil && !fanout.IsPermanent(err) {
+			c.err = fanout.ErrInterrupted
 		}
 		if partial != "" {
 			kept := dest + ".partial"

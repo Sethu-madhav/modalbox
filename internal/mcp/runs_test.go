@@ -300,6 +300,107 @@ func TestRunPausesSandboxWhoseOutputCouldNotBeCopied(t *testing.T) {
 	}
 }
 
+// hangingCollect makes copying the output of the first sandbox hang until its
+// context ends, and other commands wait for release.
+func (h *runHarness) hangingCollect() (collecting chan struct{}) {
+	collecting = make(chan struct{})
+	inner := h.lc.execStreamF
+	h.lc.execStreamF = func(ctx context.Context, box *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
+		joined := strings.Join(cmd, " ")
+		if strings.HasSuffix(box.Name, "-0") {
+			switch {
+			case strings.Contains(joined, "modalbox-run-collect"):
+				return exitPipes("", func(ctx context.Context) (int, error) {
+					close(collecting)
+					<-ctx.Done()
+					return -1, ctx.Err()
+				}), nil
+			case strings.Contains(joined, "user-command"):
+				h.started <- box.Name
+				return exitPipes("", func(context.Context) (int, error) { return 0, nil }), nil
+			}
+		}
+		return inner(ctx, box, cmd, opts)
+	}
+	return collecting
+}
+
+// Cancelling, a client that disconnects and a stopping server all keep finished
+// output that is not copied, and remove everything else.
+func TestStoppedRunKeepsFinishedOutput(t *testing.T) {
+	for name, stop := range map[string]func(t *testing.T, h *runHarness, id string){
+		"cancel": func(t *testing.T, h *runHarness, id string) {
+			h.mustCall(t, toolNameRunCancel, map[string]any{"run_id": id})
+		},
+		"server stop": func(_ *testing.T, h *runHarness, _ string) { h.srv.StopRuns() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newRunHarness(t)
+			collecting := h.hangingCollect()
+			var log bytes.Buffer
+			h.srv.runs.cfg.Log = &log
+			id := h.start(t, map[string]any{"count": 2, "collect_dir": filepath.Join(h.dir, "out")})
+			h.waitStarted(t, 2)
+			<-collecting
+			stop(t, h, id)
+			st := h.waitDone(t, id)
+			if st["state"] != runCancelled || st["may_still_be_billed"] != nil || !strings.Contains(fmt.Sprint(st["problems"]), "exists only in this sandbox") {
+				t.Errorf("status = %v", st)
+			}
+			kept, gone := st["sandboxes"].([]any)[0].(map[string]any), st["sandboxes"].([]any)[1].(map[string]any)
+			if kept["status"] != fanout.StatePaused || kept["unsaved_output"] == nil || gone["status"] != fanout.StateRemoved || gone["unsaved_output"] != nil {
+				t.Errorf("sandboxes = %v, %v", kept, gone)
+			}
+			if name == "server stop" {
+				for _, want := range []string{"is being paused. If this server is killed first", "is paused ($0/hr) and has the only copy", "modalbox ssh run-" + id + "-0 tar"} {
+					if !strings.Contains(log.String(), want) {
+						t.Errorf("log lacks %q:\n%s", want, log.String())
+					}
+				}
+			}
+			h.lc.mu.Lock()
+			defer h.lc.mu.Unlock()
+			if len(h.lc.terminated) != 1 || h.lc.terminated[0].Name != "run-"+id+"-1" {
+				t.Errorf("terminated = %v", h.lc.terminated)
+			}
+		})
+	}
+}
+
+// The usual time limit for stopping is not enough for saving a disk.
+func TestStoppingServerWaitsLongerForAPause(t *testing.T) {
+	for _, tc := range []struct {
+		keepWait time.Duration
+		want     string
+	}{
+		{testWait, "is paused ($0/hr)"},
+		{50 * time.Millisecond, "-0 is still running and billed, and has the only copy"},
+	} {
+		h := newRunHarness(t)
+		collecting := h.hangingCollect()
+		var log bytes.Buffer
+		h.srv.runs.cfg.Log, h.srv.runs.stopWait, h.srv.runs.keepWait = &log, 50*time.Millisecond, tc.keepWait
+		proceed := make(chan struct{})
+		h.srv.runs.cfg.Deps.Pause = func(_ context.Context, b *types.Box) (*types.Box, error) {
+			<-proceed
+			return b, nil
+		}
+		h.start(t, map[string]any{"collect_dir": filepath.Join(h.dir, "out")})
+		<-collecting
+		if tc.keepWait == testWait {
+			time.AfterFunc(300*time.Millisecond, func() { close(proceed) })
+		}
+		h.srv.StopRuns()
+		if !strings.Contains(log.String(), tc.want) || strings.Contains(log.String(), "gave up") != (tc.keepWait != testWait) || strings.Contains(log.String(), "remove each with") {
+			t.Errorf("log:\n%s", log.String())
+		}
+		if tc.keepWait != testWait {
+			close(proceed)
+			h.srv.runs.wg.Wait()
+		}
+	}
+}
+
 // A stopping server removes sandboxes at once, but not one with the only copy.
 func TestBoxTrackerLeavesPausedSandboxAlone(t *testing.T) {
 	removed := 0

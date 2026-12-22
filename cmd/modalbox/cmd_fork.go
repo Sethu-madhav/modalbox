@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -51,6 +50,9 @@ func newForkCmd() *cobra.Command {
 			"optionally runs the same command in every clone at the same time (as user dev, in the cloned repo directory), " +
 			"collects what each clone changed as a git patch with --collect, and then pauses (default with a command), keeps, " +
 			"or removes the clones.\n\n" +
+			"Ctrl-C and closing the terminal stop the commands and pause or remove the clones as --after says. A clone whose command had " +
+			"finished, but whose changes were not completely copied to --collect, is paused even with --after rm, and the summary shows " +
+			"how to copy or discard them.\n\n" +
 			"Every clone is tagged modalbox_run=<run id> and inherits the source box's own tags. The summary has a list-price cost " +
 			"estimate and the `modalbox cost` command that shows what Modal billed for the clones (persistent sx- sandboxes cannot " +
 			"carry tags and are missing there).",
@@ -92,18 +94,18 @@ func newForkCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer st.Close()
 
 			pubKey, _, err := ensureOrReadPublicKey(cfg)
 			if err != nil {
+				_ = st.Close()
 				return fmt.Errorf("resolve SSH public key: %w", err)
 			}
 
 			lifecycle, err := newLifecycleClient(cfg, st)
 			if err != nil {
+				_ = st.Close()
 				return err
 			}
-			defer lifecycle.Close()
 
 			deps := forkDeps{
 				Store:     st,
@@ -124,8 +126,13 @@ func newForkCmd() *cobra.Command {
 					_ = ssh.CloseControlMaster(ctx, b.SSHHost())
 					return removeLocalBox(ctx, b, st, lifecycle, false, errOut)
 				},
+				Live: &fanout.Live{},
 			}
-			return runFork(ctx, deps, opts)
+			return finishOrQuit(ctx, errOut, deps.Live, repeatedSignals, func() error {
+				defer st.Close()
+				defer lifecycle.Close()
+				return runFork(ctx, deps, opts)
+			})
 		},
 	}
 
@@ -217,6 +224,8 @@ type forkDeps struct {
 	// CollectBackoff is the wait before a failed collect is tried again
 	// (default fanout.TransferBackoff).
 	CollectBackoff time.Duration
+	// Live, if not nil, is kept up to date with what the clones are doing.
+	Live *fanout.Live
 }
 
 func (d *forkDeps) fillDefaults() {
@@ -258,9 +267,6 @@ type forkClone struct {
 	PatchStat    string
 	CollectNote  string
 	CollectError string
-	// Unsaved is set when the clone's changes could not be copied and are only
-	// in the clone, which then is not removed.
-	Unsaved *fanout.Unsaved
 
 	ran bool
 }
@@ -416,6 +422,7 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 			Pause:        deps.Pause,
 			Remove:       deps.Remove,
 			AfterTimeout: deps.AfterTimeout,
+			Live:         deps.Live,
 		},
 		Console:      console,
 		Members:      members,
@@ -437,19 +444,13 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 	}
 	res.Interrupted = ctx.Err() != nil
 	if res.Interrupted {
-		console.Progressf("Interrupted: stopping and applying --after=%s to created clones...", opts.After)
+		keepNote := ""
+		if opts.CollectDir != "" && opts.After == forkAfterRm {
+			keepNote = " A clone whose command had finished, but whose changes were not copied, is paused instead."
+		}
+		console.Progressf("Interrupted: stopping and applying --after=%s to created clones...%s", opts.After, keepNote)
 	}
 
-	var wg sync.WaitGroup
-	for _, c := range clones {
-		if c.Unsaved != nil {
-			wg.Go(func() {
-				fleet.ApplyAfterOne(ctx, c.Member, fanout.AfterUnsaved(opts.After))
-				console.ReportUnsaved(c.Member, c.Unsaved, opts.After)
-			})
-		}
-	}
-	wg.Wait()
 	fleet.ApplyAfter(ctx, opts.After)
 
 	problems := forkProblems(res)

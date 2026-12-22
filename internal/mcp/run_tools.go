@@ -74,7 +74,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 			Name: toolNameRun,
 			Description: "Start a batch run on Modal: create `count` short-lived sandboxes, run a command in each (or once per item from a shared queue), collect the outputs, remove the sandboxes. " +
 				"THIS COSTS MONEY: every sandbox, with its GPU, is billed by Modal from creation to removal. Call with dry_run: true first; it checks the arguments and returns the machine, the count, the list-price estimate and whether the recipe must first be prepared (one more billed sandbox, once), and creates nothing.\n" +
-				"Returns at once with a run_id; follow it with modalbox_run_status and stop it with modalbox_run_cancel. The run does not depend on this request, but it does depend on this server: when the client disconnects or the server stops, the run is cancelled and its sandboxes are removed. If the server is killed outright, Modal ends each sandbox after max_runtime_secs. " +
+				"Returns at once with a run_id; follow it with modalbox_run_status and stop it with modalbox_run_cancel. The run does not depend on this request, but it does depend on this server: when the client disconnects or the server stops, the run is cancelled as with modalbox_run_cancel. If the server is killed outright, Modal ends each sandbox after max_runtime_secs. " +
 				fmt.Sprintf("At most %d runs and %d sandboxes at a time.\n", maxActiveRuns, maxActiveSandboxes) +
 				"The command gets MODALBOX_OUTPUT (write results there), MODALBOX_RUN_INDEX and MODALBOX_RUN_COUNT (to split the work), and with items MODALBOX_ITEM and MODALBOX_ITEM_INDEX.\n" +
 				"Local paths (recipe file, inputs, env_file, collect_dir) must be absolute and, after resolving symlinks, inside a directory this server allows. " + dirs +
@@ -123,7 +123,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 		},
 		{
 			Name:        toolNameRunCancel,
-			Description: "Cancel a run: stop its commands and remove its sandboxes. Outputs already collected are kept; those of interrupted commands are not collected. Returns at once; the run is over when modalbox_run_status says \"cancelled\".",
+			Description: "Cancel a run: stop its commands and remove its sandboxes. Outputs already collected are kept; those of interrupted commands are lost. A sandbox whose command had finished, but whose outputs were not completely collected yet, is paused instead of removed (it then costs nothing) and reported with unsaved_output. Returns at once; the run is over when modalbox_run_status says \"cancelled\".",
 			InputSchema: object(map[string]any{"run_id": str("The run to cancel.")}, "run_id"),
 		},
 	}
@@ -637,7 +637,7 @@ func (s *Server) toolRunCancel(rawArgs json.RawMessage) toolCallResult {
 		reply["note"] = "The run was already over."
 	} else {
 		r.stop()
-		reply["note"] = "Commands are being stopped and sandboxes removed; they are billed until then. Sandboxes still being created are waited for (up to 3 minutes) so that they can be removed. Check with modalbox_run_status."
+		reply["note"] = "Commands are being stopped and sandboxes removed; they are billed until then. One with finished outputs that are not collected yet is paused instead, which can take many minutes. Sandboxes still being created are waited for (up to 3 minutes) so that they can be removed. Check with modalbox_run_status."
 	}
 	reply["state"] = r.summary(time.Now()).State
 	return toolJSONResult(reply)
