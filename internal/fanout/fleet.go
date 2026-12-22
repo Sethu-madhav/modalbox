@@ -55,6 +55,10 @@ type Member struct {
 	// sandbox may exist remotely without a local record.
 	InterruptedEarly bool
 
+	// LeftRunning is set when the create failed and its sandbox, which has no
+	// local record, could not be terminated; CreateError says which.
+	LeftRunning bool
+
 	// StartedAt is when the create returned, EndedAt when the sandbox was
 	// paused or removed (zero while it is running); HourlyUSD is its
 	// list-price rate. See EstimateCost.
@@ -83,7 +87,8 @@ type Deps struct {
 	Lifecycle types.LifecycleClient
 	// Persist records a freshly created box in local state and logs its
 	// created event. If the box cannot be saved it must terminate the sandbox
-	// so nothing keeps billing without a local record.
+	// so nothing keeps billing without a local record, and return an error
+	// wrapping types.ErrSandboxLeftRunning if it could not.
 	Persist func(ctx context.Context, box *types.Box, detail string, errOut io.Writer) error
 	// Pause parks a sandbox at $0 and records it as paused.
 	Pause func(ctx context.Context, box *types.Box) (*types.Box, error)
@@ -183,6 +188,7 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 		m.Status = StateCreateFail
 		m.CreateError = err.Error()
 		m.InterruptedEarly = ctx.Err() != nil
+		m.LeftRunning = errors.Is(err, types.ErrSandboxLeftRunning)
 		f.Console.Progressf("[%s] create failed: %v", m.Name, err)
 		return
 	}
@@ -201,8 +207,10 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 		m.Status = StateCreateFail
 		m.SandboxID = box.SandboxID
 		m.CreateError = err.Error()
-		m.EndedAt = time.Now()
-		f.Console.Progressf("[%s] %v (sandbox %s terminated)", m.Name, err, box.SandboxID)
+		if m.LeftRunning = errors.Is(err, types.ErrSandboxLeftRunning); !m.LeftRunning {
+			m.EndedAt = time.Now()
+		}
+		f.Console.Progressf("[%s] %v", m.Name, err)
 		return
 	}
 	m.Box = box
@@ -304,13 +312,13 @@ func (f *Fleet) LeftoverNames(interrupted bool, after string) []string {
 }
 
 // ReportLeftovers warns about members that may still be billing, with the
-// exact command that removes each, and about creates interrupted mid-flight
-// that may have left a sandbox with no local record.
+// exact command that removes each, and about failed or interrupted creates that
+// left, or may have left, a sandbox with no local record.
 func (f *Fleet) ReportLeftovers(interrupted bool, after string) {
 	running := f.LeftoverNames(interrupted, after)
 	var orphaned []string
 	for _, m := range f.Members {
-		if interrupted && m.InterruptedEarly {
+		if interrupted && m.InterruptedEarly && !m.LeftRunning {
 			orphaned = append(orphaned, m.Name)
 		}
 	}
@@ -319,6 +327,11 @@ func (f *Fleet) ReportLeftovers(interrupted bool, after string) {
 		f.Console.Progressf("Remove them with:")
 		for _, name := range running {
 			f.Console.Progressf("  modalbox rm --force %s", name)
+		}
+	}
+	for _, m := range f.Members {
+		if m.LeftRunning {
+			f.Console.Progressf("[%s] %s", m.Name, m.CreateError)
 		}
 	}
 	if len(orphaned) > 0 {

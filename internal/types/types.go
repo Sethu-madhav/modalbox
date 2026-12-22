@@ -270,7 +270,26 @@ func (b *Box) SSHHost() string {
 
 // IsPersistent reports whether this box is backed by a Modal Persistent Sandbox (sx-*).
 func (b *Box) IsPersistent() bool {
-	return strings.HasPrefix(b.SandboxID, "sx-")
+	return IsPersistentSandboxID(b.SandboxID)
+}
+
+// IsPersistentSandboxID reports whether id names a Modal Persistent Sandbox.
+func IsPersistentSandboxID(id string) bool { return strings.HasPrefix(id, "sx-") }
+
+// SameBox reports whether b and other describe one box, possibly at different
+// times. A name is not enough: it can be taken by another process, or removed
+// and used again. Waking a snapshot-backed box gives it a new sandbox but keeps
+// its auth token, which is random per create.
+func (b *Box) SameBox(other *Box) bool {
+	switch {
+	case b == nil || other == nil || b.Name != other.Name:
+		return false
+	case b.SandboxID != "" && b.SandboxID == other.SandboxID:
+		return true
+	case b.AuthToken != "" && other.AuthToken != "":
+		return b.AuthToken == other.AuthToken
+	}
+	return !b.CreatedAt.IsZero() && b.CreatedAt.Equal(other.CreatedAt)
 }
 
 // HasService reports whether the named optional service (e.g. "t3") is enabled.

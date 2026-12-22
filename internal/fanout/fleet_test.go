@@ -233,3 +233,25 @@ func TestFleetAfterOneThenAllAndLeftovers(t *testing.T) {
 		t.Fatalf("missing cleanup commands:\n%s", errOut.String())
 	}
 }
+
+func TestFleetReportsASandboxItCouldNotTerminate(t *testing.T) {
+	f, errOut := newTestFleet(&fakeLC{}, 2, 1)
+	f.Persist = func(_ context.Context, box *types.Box, _ string, _ io.Writer) error {
+		if box.Name == "m0" {
+			return types.LeftRunningError(box.SandboxID, errors.New("unavailable"))
+		}
+		return errors.New("disk full")
+	}
+	f.Create(context.Background(), nil)
+	if m := f.Members[0]; !m.LeftRunning || !m.EndedAt.IsZero() {
+		t.Errorf("m0 = %+v, want it counted as still running", m)
+	}
+	if m := f.Members[1]; m.LeftRunning || m.EndedAt.IsZero() {
+		t.Errorf("m1 = %+v, want it counted as ended", m)
+	}
+	errOut.Reset()
+	f.ReportLeftovers(false, AfterRm)
+	if got := errOut.String(); !strings.Contains(got, "sb-m0") || strings.Contains(got, "m1") {
+		t.Errorf("leftover report:\n%s", got)
+	}
+}

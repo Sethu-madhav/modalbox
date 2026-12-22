@@ -330,6 +330,10 @@ func withCredentialResolver(resolver *CredentialResolver) ModalOption {
 	}
 }
 
+// errNameReused means that a box was removed, or never recorded, and its name
+// belongs to another box.
+var errNameReused = errors.New("the box name was taken by another box")
+
 type cachedBoxTransition struct {
 	prevSandboxID string
 	box           *types.Box
@@ -570,10 +574,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports)
 	stopTunnels()
 	if err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = sb.Terminate(cleanupCtx, false)
-		cancel()
-		return nil, fmt.Errorf("fetch tunnel url for box %q: %w", resolved.Name, err)
+		return nil, discardSandbox(ctx, sb, fmt.Errorf("fetch tunnel url for box %q: %w", resolved.Name, err))
 	}
 
 	if resolved.RepoURL != "" && !resolved.SkipRepoClone {
@@ -581,10 +582,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		err := cloneRepoExec(ctx, sb, resolved.RepoURL, resolved.EnvVars)
 		stopClone()
 		if err != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_, _ = sb.Terminate(cleanupCtx, false)
-			cancel()
-			return nil, fmt.Errorf("clone repository for box %q: %w", resolved.Name, err)
+			return nil, discardSandbox(ctx, sb, fmt.Errorf("clone repository for box %q: %w", resolved.Name, err))
 		}
 	}
 
@@ -615,6 +613,18 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	}
 	c.recordRefused(ctx, box, refused)
 	return box, nil
+}
+
+// discardSandbox terminates sb, which was just created and cannot be used
+// because of cause, even if ctx is done. It returns cause, extended if sb may
+// still be running.
+func discardSandbox(ctx context.Context, sb sandboxHandle, cause error) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+	defer cancel()
+	if _, err := sb.Terminate(cctx, false); err != nil && !isNotFoundError(err) {
+		return fmt.Errorf("%w; %w", cause, types.LeftRunningError(sb.ID(), err))
+	}
+	return cause
 }
 
 type bootstrapError struct {
@@ -707,10 +717,7 @@ func (c *ModalClient) createPersistentSandbox(
 	err = runBootstrapExec(ctx, sb, bootstrapEnv)
 	stopBootstrap()
 	if err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = sb.Terminate(cleanupCtx, false)
-		cancel()
-		return nil, false, &bootstrapError{err: fmt.Errorf("bootstrap persistent sandbox %s: %w", sb.ID(), err)}
+		return nil, false, discardSandbox(ctx, sb, &bootstrapError{err: fmt.Errorf("bootstrap persistent sandbox %s: %w", sb.ID(), err)})
 	}
 
 	return sb, limitsRejected, nil
@@ -975,7 +982,10 @@ func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, acceptO
 	unlock := c.lockBox(boxLockKey(box))
 	defer unlock()
 
-	cur := c.refreshLatestBox(ctx, box)
+	cur, err := c.refreshLatestBox(ctx, box)
+	if err != nil {
+		return nil, err
+	}
 
 	backend, err := c.ensureBackend()
 	if err != nil {
@@ -1253,10 +1263,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	tunnelURLs, err := fetchTunnelURLs(ctx, newSB, ports)
 	stop()
 	if err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = newSB.Terminate(cleanupCtx, false)
-		cancel()
-		return nil, fmt.Errorf("fetch tunnel url for recreated gpu sandbox %s: %w", newSB.ID(), err)
+		return nil, discardSandbox(ctx, newSB, fmt.Errorf("fetch tunnel url for recreated gpu sandbox %s: %w", newSB.ID(), err))
 	}
 
 	if isGPUPreferenceList(cur.GPU) {
@@ -1272,10 +1279,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	cur.LastActiveAt = time.Now().UTC()
 	c.recordRefused(ctx, cur, refused)
 	if err := c.persistBox(ctx, cur); err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, _ = newSB.Terminate(cleanupCtx, false)
-		cancel()
-		return nil, err
+		return nil, discardSandbox(ctx, newSB, err)
 	}
 	if cur.Name != "" {
 		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
@@ -1301,7 +1305,10 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 	unlock := c.lockBox(boxLockKey(box))
 	defer unlock()
 
-	cur := c.refreshLatestBox(ctx, box)
+	cur, err := c.refreshLatestBox(ctx, box)
+	if err != nil {
+		return nil, err
+	}
 
 	if cur.IsPersistent() {
 		backend, err := c.ensureBackend()
@@ -1427,7 +1434,10 @@ func (c *ModalClient) snapshot(ctx context.Context, box *types.Box, ttl time.Dur
 	unlock := c.lockBox(boxLockKey(box))
 	defer unlock()
 
-	cur := c.refreshLatestBox(ctx, box)
+	cur, err := c.refreshLatestBox(ctx, box)
+	if err != nil {
+		return "", err
+	}
 
 	if !cur.IsPersistent() && cur.SandboxID == "" {
 		if cur.SnapshotImageID != "" {
@@ -1603,7 +1613,9 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 	return imgID, nil
 }
 
-// Terminate stops and permanently terminates the box's sandbox.
+// Terminate stops and permanently terminates the box's sandbox: the one box
+// names, or a later one if the box was woken since box was read. A different box
+// that has the same name by now is not touched.
 func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
 	if box == nil {
 		return fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
@@ -1612,11 +1624,19 @@ func (c *ModalClient) Terminate(ctx context.Context, box *types.Box) error {
 		return nil
 	}
 
-	unlock := c.lockBox(boxLockKey(box))
+	key := boxLockKey(box)
+	if _, err := c.refreshLatestBox(ctx, box); err != nil && box.SandboxID != "" {
+		key = box.SandboxID // the name's lock belongs to the other box
+	}
+	unlock := c.lockBox(key)
 	defer unlock()
 
-	cur := c.refreshLatestBox(ctx, box)
-	if cur.Name != "" {
+	cur, err := c.refreshLatestBox(ctx, box)
+	switch {
+	case err != nil:
+		// The name belongs to another box, whose sandbox must be left alone.
+		cur = cloneBox(box)
+	case cur.Name != "":
 		c.recentBoxes.Delete(cur.Name)
 	}
 	if cur.SandboxID == "" {
@@ -1776,22 +1796,29 @@ func (c *ModalClient) TunnelURL(ctx context.Context, box *types.Box) (string, er
 	return fetchTunnelURL(ctx, sb, port)
 }
 
-func (c *ModalClient) refreshLatestBox(ctx context.Context, box *types.Box) *types.Box {
+// refreshLatestBox returns the latest known state of box, which another request
+// or process may have woken, paused or snapshotted since box was read. It fails
+// with errNameReused if the name now belongs to a different box: acting on that
+// one would hit the wrong sandbox, and saving box would overwrite its record.
+func (c *ModalClient) refreshLatestBox(ctx context.Context, box *types.Box) (*types.Box, error) {
 	cur := cloneBox(box)
 	if c.store != nil && cur.Name != "" {
 		if stored, err := c.store.GetBox(ctx, cur.Name); err == nil && stored != nil {
-			return cloneBox(stored)
+			if !stored.SameBox(cur) {
+				return nil, fmt.Errorf("%w: %q now belongs to sandbox %s, not %s; nothing was done", errNameReused, cur.Name, stored.SandboxID, cur.SandboxID)
+			}
+			return cloneBox(stored), nil
 		}
 	}
 	if cur.Name != "" {
 		if v, ok := c.recentBoxes.Load(cur.Name); ok {
 			tr := v.(cachedBoxTransition)
 			if tr.box != nil && (tr.prevSandboxID == cur.SandboxID || tr.box.SandboxID == cur.SandboxID) {
-				return cloneBox(tr.box)
+				return cloneBox(tr.box), nil
 			}
 		}
 	}
-	return cur
+	return cur, nil
 }
 
 func (c *ModalClient) persistBox(ctx context.Context, box *types.Box) error {

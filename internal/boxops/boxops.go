@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -99,15 +98,18 @@ func SourceWarning(ctx context.Context, st types.Store, boxName, imageID string)
 // PersistCreated saves a freshly created box and logs its created event. If
 // the box cannot be saved, its sandbox is terminated (with a fresh bounded
 // context, so a cancelled caller context cannot skip the cleanup) so nothing
-// keeps billing without a local record.
+// keeps billing without a local record. If that fails too, the error wraps
+// types.ErrSandboxLeftRunning.
 func PersistCreated(ctx context.Context, st types.Store, lifecycle types.LifecycleClient, box *types.Box, detail string, errOut io.Writer) error {
 	if err := st.CreateBox(ctx, box); err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil {
-			fmt.Fprintf(errOut, "Warning: failed to terminate sandbox %s after state save error: %v\n", box.SandboxID, termErr)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+		defer cancel()
+		if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil && !IsGone(termErr) {
+			left := types.LeftRunningError(box.SandboxID, termErr)
+			fmt.Fprintf(errOut, "Warning: %v\n", left)
+			return fmt.Errorf("save box state: %w; %w", err, left)
 		}
-		cancel()
-		return fmt.Errorf("save box state: %w", err)
+		return fmt.Errorf("save box state: %w (its sandbox %s was terminated)", err, box.SandboxID)
 	}
 	_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
 	return nil
@@ -149,8 +151,12 @@ func Remove(ctx context.Context, box *types.Box, st types.Store, lifecycle types
 }
 
 // Forget deletes the box's local record and known_hosts entry without touching
-// its sandbox.
+// its sandbox. If the name belongs to another box by now, that one's record,
+// which may be the only trace of a running sandbox, is kept.
 func Forget(ctx context.Context, box *types.Box, st types.Store) error {
+	if cur, err := st.GetBox(ctx, box.Name); err == nil && !cur.SameBox(box) {
+		return nil
+	}
 	if err := st.DeleteBox(ctx, box.Name); err != nil {
 		return err
 	}
