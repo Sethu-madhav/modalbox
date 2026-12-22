@@ -819,14 +819,9 @@ func patchJSONMCPConfig(client ClientName, target string, opts resolvedOptions) 
 }
 
 func prepareJSONMCPInstall(client ClientName, target string, opts resolvedOptions) ([]byte, registration, error) {
-	var data []byte
-	raw, err := os.ReadFile(target)
+	data, err := readConfigFile(target)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, registration{}, fmt.Errorf("read %s: %w", target, err)
-		}
-	} else {
-		data = raw
+		return nil, registration{}, err
 	}
 
 	root, servers, err := parseJSONMCPDoc(target, data)
@@ -919,14 +914,9 @@ func marshalJSONCompact(v any) ([]byte, error) {
 }
 
 func prepareCodexTOMLInstall(target string, opts resolvedOptions) ([]byte, registration, error) {
-	var data []byte
-	raw, err := os.ReadFile(target)
+	data, err := readConfigFile(target)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, registration{}, fmt.Errorf("read %s: %w", target, err)
-		}
-	} else {
-		data = raw
+		return nil, registration{}, err
 	}
 
 	doc, servers, err := parseCodexTOMLDoc(target, data)
@@ -934,24 +924,17 @@ func prepareCodexTOMLInstall(target string, opts resolvedOptions) ([]byte, regis
 		return nil, registration{}, err
 	}
 
-	entry, old, readErr := tomlEntry(servers)
+	entry, old, err := tomlEntry(servers)
 	reg := opts.register(old)
-	if readErr != nil {
-		reg.lost = []string{lostUnread}
+	var updated []byte
+	if err == nil {
+		updated, err = setCodexEntry(data, doc, servers, entry, opts.binaryPath, reg.args)
+	}
+	if err != nil {
+		return nil, registration{}, codexByHand(target, err, codexSetByHand(old != nil, opts.binaryPath, reg))
 	}
 	opts.warnLost(ClientCodex, reg)
-	entry["command"], entry["args"] = opts.binaryPath, reg.args
-	servers[mcpServerName] = entry
-	doc["mcp_servers"] = servers
-
-	encoded, err := toml.Marshal(doc)
-	if err != nil {
-		return nil, registration{}, fmt.Errorf("encode TOML config %s: %w", target, err)
-	}
-	if len(encoded) > 0 && !bytes.HasSuffix(encoded, []byte("\n")) {
-		encoded = append(encoded, '\n')
-	}
-	return encoded, reg, nil
+	return updated, reg, nil
 }
 
 // tomlEntry is jsonEntry for Codex's configuration.
@@ -962,7 +945,7 @@ func tomlEntry(servers map[string]any) (map[string]any, *existingEntry, error) {
 	}
 	entry, ok := raw.(map[string]any)
 	if !ok {
-		return map[string]any{}, nil, errors.New("not a table")
+		return nil, nil, errors.New("it is not a table")
 	}
 	old := &existingEntry{}
 	old.command, _ = entry["command"].(string)
@@ -1010,21 +993,9 @@ func uninstallCodexTOML(target string, dryRun bool) (Result, error) {
 	}
 
 	delete(servers, mcpServerName)
-	if len(servers) == 0 {
-		delete(doc, "mcp_servers")
-	} else {
-		doc["mcp_servers"] = servers
-	}
-
-	var encoded []byte
-	if len(doc) > 0 {
-		encoded, err = toml.Marshal(doc)
-		if err != nil {
-			return Result{}, fmt.Errorf("encode TOML config %s: %w", target, err)
-		}
-		if len(encoded) > 0 && !bytes.HasSuffix(encoded, []byte("\n")) {
-			encoded = append(encoded, '\n')
-		}
+	updated, err := removeCodexEntry(data, doc)
+	if err != nil {
+		return Result{}, codexByHand(target, err, "remove the "+mcpServerName+" entry from mcp_servers")
 	}
 
 	if dryRun {
@@ -1036,7 +1007,7 @@ func uninstallCodexTOML(target string, dryRun bool) (Result, error) {
 		}, nil
 	}
 
-	if err := writeConfigFileAtomic(target, encoded); err != nil {
+	if err := writeConfigFileAtomic(target, updated); err != nil {
 		return Result{}, err
 	}
 	return Result{
@@ -1069,7 +1040,43 @@ func parseCodexTOMLDoc(target string, data []byte) (map[string]any, map[string]a
 	return doc, servers, nil
 }
 
+// readConfigFile reads a client's configuration, which is empty if there is no
+// file yet. A symlink to nothing is an error, since the file cannot be created
+// without guessing what the link is for.
+func readConfigFile(target string) ([]byte, error) {
+	data, err := os.ReadFile(target)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(target); statErr != nil {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s is a symlink to a file that does not exist; create that file or remove the link", target)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", target, err)
+	}
+	return data, nil
+}
+
+// writeConfigFileAtomic replaces the content of target. An existing file keeps
+// its mode, and a symlink stays one: the file it points to is replaced. A file
+// that has this content already is not written.
 func writeConfigFileAtomic(target string, data []byte) error {
+	mode := os.FileMode(0o600)
+	if fi, err := os.Lstat(target); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if target, err = filepath.EvalSymlinks(target); err != nil {
+				return fmt.Errorf("resolve symlink: %w", err)
+			}
+			if fi, err = os.Stat(target); err != nil {
+				return fmt.Errorf("resolve symlink: %w", err)
+			}
+		}
+		mode = fi.Mode().Perm()
+		if old, err := os.ReadFile(target); err == nil && bytes.Equal(old, data) {
+			return nil
+		}
+	}
+
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config directory %s: %w", dir, err)
@@ -1087,7 +1094,7 @@ func writeConfigFileAtomic(target string, data []byte) error {
 		}
 	}()
 
-	if err := tmpFile.Chmod(0o600); err != nil {
+	if err := tmpFile.Chmod(mode); err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
 	}

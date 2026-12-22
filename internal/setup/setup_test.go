@@ -186,7 +186,7 @@ func TestClaudeDesktopSetupJSONPreservationAndLifecycle(t *testing.T) {
   }
 }
 `
-		// Seed with looser 0644 permission to confirm atomic write enforces 0600.
+		// The file keeps its mode.
 		if err := os.WriteFile(cfgPath, []byte(seed), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -208,8 +208,8 @@ func TestClaudeDesktopSetupJSONPreservationAndLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat config: %v", err)
 		}
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Errorf("file perm = %o; want 0600", perm)
+		if perm := info.Mode().Perm(); perm != 0o644 {
+			t.Errorf("file perm = %o; want 0644", perm)
 		}
 
 		firstBytes, err := os.ReadFile(cfgPath)
@@ -564,8 +564,8 @@ func TestClaudeCodeCLIAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Errorf("~/.claude.json perm = %o; want 0600", perm)
+		if perm := info.Mode().Perm(); perm != 0o644 {
+			t.Errorf("~/.claude.json perm = %o; want 0644", perm)
 		}
 
 		raw, _ := os.ReadFile(claudeJSON)
@@ -737,8 +737,8 @@ GITHUB_TOKEN = "ghp_secret"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := tomlInfo.Mode().Perm(); perm != 0o600 {
-		t.Errorf("codex config.toml perm = %o; want 0600", perm)
+	if perm := tomlInfo.Mode().Perm(); perm != 0o644 {
+		t.Errorf("codex config.toml perm = %o; want 0644", perm)
 	}
 
 	firstTOML, err := os.ReadFile(codexCfg)
@@ -939,8 +939,8 @@ func TestCursorSetupJSONAndSSHConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf("cursor mcp.json perm = %o; want 0600", perm)
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Errorf("cursor mcp.json perm = %o; want 0644", perm)
 	}
 
 	raw, _ := os.ReadFile(cursorCfg)
