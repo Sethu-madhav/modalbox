@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
+	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -519,7 +520,7 @@ func (s *Server) handleWakeBox(w http.ResponseWriter, r *http.Request, name stri
 
 	updated, err := s.ensureBoxRunning(r.Context(), box, "woken via hub api")
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", name, err))
+		writeJSONError(w, wakeErrorStatus(err), fmt.Sprintf("wake box %q: %v", name, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -589,18 +590,24 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 
 	updated, err := s.ensureBoxRunning(ctx, box, "woken via hub ssh")
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("wake box %q: %v", boxName, err))
+		writeJSONError(w, wakeErrorStatus(err), fmt.Sprintf("wake box %q: %v", boxName, err))
 		return
 	}
 	box = updated
+	// The next wake does not repeat the warning, so errors below include it.
+	warning := ""
+	if box.Warning != "" {
+		w.Header().Set(ssh.WarningHeader, ssh.EncodeWarning(box.Warning))
+		warning = " (warning: " + box.Warning + ")"
+	}
 
 	pipes, err := s.lifecycle.ExecStream(ctx, box, []string{"/usr/sbin/sshd", "-i", "-e"}, nil)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("start sshd on %q: %v", boxName, err))
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("start sshd on %q: %v%s", boxName, err, warning))
 		return
 	}
 	if pipes == nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("start sshd on %q: empty stdio pipes", boxName))
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("start sshd on %q: empty stdio pipes%s", boxName, warning))
 		return
 	}
 
@@ -803,6 +810,14 @@ func (s *Server) handleBoxSSH(w http.ResponseWriter, r *http.Request, rawName st
 	_, _ = pipes.WaitContext(tCtx)
 }
 
+// wakeErrorStatus is the HTTP status for an error of ensureBoxRunning.
+func wakeErrorStatus(err error) int {
+	if errors.Is(err, types.ErrBoxNotFound) && !errors.Is(err, types.ErrSandboxLeftRunning) {
+		return http.StatusNotFound // removed meanwhile
+	}
+	return http.StatusBadGateway
+}
+
 func (s *Server) ensureBoxRunning(ctx context.Context, box *types.Box, detail string) (*types.Box, error) {
 	if s.lifecycle == nil {
 		return nil, errors.New("lifecycle client not configured")
@@ -824,6 +839,9 @@ func (s *Server) ensureBoxRunning(ctx context.Context, box *types.Box, detail st
 	}
 	updated.LastActiveAt = time.Now().UTC()
 	if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
+		if updated.Warning != "" {
+			err = fmt.Errorf("%w (warning: %s)", err, updated.Warning)
+		}
 		return nil, fmt.Errorf("persist woken box: %w", err)
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, detail)

@@ -185,7 +185,6 @@ func runWSBridgeURL(
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	_ = stderr
 
 	wsURL = strings.TrimSpace(wsURL)
 	if wsURL == "" {
@@ -201,10 +200,17 @@ func runWSBridgeURL(
 		HTTPHeader: headers,
 	})
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
+		shownURL := wsURL
+		if u, parseErr := url.Parse(wsURL); parseErr == nil {
+			shownURL = u.Redacted()
 		}
-		return fmt.Errorf("dial ssh websocket %s: %w", wsURL, err)
+		if msg := serverError(resp, authToken); msg != "" {
+			return fmt.Errorf("%s (dial ssh websocket %s: %w)", msg, shownURL, err)
+		}
+		return fmt.Errorf("dial ssh websocket %s: %w", shownURL, err)
+	}
+	if msg := serverWarning(resp, authToken); msg != "" {
+		_, _ = fmt.Fprintf(stderr, "[modalbox] warning: %s\n", msg)
 	}
 
 	// Disable the default 32KiB read limit so large SSH/SFTP binary frames stream cleanly.
