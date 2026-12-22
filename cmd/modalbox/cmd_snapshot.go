@@ -27,7 +27,7 @@ func newSnapshotCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "snapshot <box>",
 		Short: "Take, list, or remove reusable filesystem snapshots",
-		Long:  "Creates a reusable Modal filesystem snapshot from an existing devbox and stores its record locally so new boxes can clone from it via `modalbox up <new-box> --from <id>`.\n\nThe image is kept on Modal until you delete it with `modalbox snapshot rm`, unless --ttl is given. A box that is not running is not snapshotted again: its existing snapshot is saved, with whatever expiry it already has.",
+		Long:  "Creates a reusable Modal filesystem snapshot from an existing devbox and stores its record locally so new boxes can clone from it via `modalbox up <new-box> --from <id>`.\n\nThe image is kept on Modal until you delete it with `modalbox snapshot rm`, unless --ttl is given. Pausing, forking and `up --from <box>` leave images there too; `modalbox snapshot prune` finds the ones nothing uses any more. A box that is not running is not snapshotted again: its existing snapshot is saved, with whatever expiry it already has.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -119,6 +119,7 @@ func newSnapshotCmd() *cobra.Command {
 	cmd.AddCommand(
 		newSnapshotLsCmd(),
 		newSnapshotRmCmd(),
+		newSnapshotPruneCmd(),
 	)
 
 	return cmd
@@ -142,8 +143,18 @@ func parseSnapshotTTL(raw string) (time.Duration, error) {
 	if raw == "" {
 		return 0, nil
 	}
-	var d time.Duration
-	var err error
+	d, err := parseDays(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid --ttl %q (examples: 72h, 14d)", types.ErrInvalidConfig, raw)
+	}
+	if d < time.Second || d%time.Second != 0 {
+		return 0, fmt.Errorf("%w: --ttl %q must be a whole number of seconds, at least 1s", types.ErrInvalidConfig, raw)
+	}
+	return d, nil
+}
+
+// parseDays parses a Go duration or a number of days ("14d").
+func parseDays(raw string) (d time.Duration, err error) {
 	if days, ok := strings.CutSuffix(raw, "d"); ok {
 		var n int
 		if n, err = strconv.Atoi(days); err == nil && n > 36500 {
@@ -153,13 +164,7 @@ func parseSnapshotTTL(raw string) (time.Duration, error) {
 	} else {
 		d, err = time.ParseDuration(raw)
 	}
-	if err != nil {
-		return 0, fmt.Errorf("%w: invalid --ttl %q (examples: 72h, 14d)", types.ErrInvalidConfig, raw)
-	}
-	if d < time.Second || d%time.Second != 0 {
-		return 0, fmt.Errorf("%w: --ttl %q must be a whole number of seconds, at least 1s", types.ErrInvalidConfig, raw)
-	}
-	return d, nil
+	return d, err
 }
 
 func createBoxSnapshot(
@@ -275,7 +280,8 @@ local record. With --keep-image only the local record is removed.
 The image is not deleted while local state shows that something uses it: another
 saved snapshot, the current snapshot of a box, a box that was started from it, or
 default_image in config.toml. Only this machine's state is checked, and Modal has
-no way to list snapshots, so note the image ID if you keep the image.`,
+no way to list snapshots, so note the image ID if you keep the image; 'modalbox
+snapshot prune' leaves it alone.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -328,11 +334,17 @@ func removeSnapshot(ctx context.Context, id string, st types.Store, images types
 		if err := st.DeleteSnapshot(ctx, snap.ID); err != nil {
 			return err
 		}
+		// Without this, `snapshot prune` would delete the image later.
+		if index, ok := st.(types.SnapshotImageIndex); ok {
+			if err := index.KeepSnapshotImage(ctx, snap.ImageID); err != nil {
+				return err
+			}
+		}
 		fmt.Fprintf(out, "Removed snapshot %q. Its image %s is still on Modal.\n", snap.ID, snap.ImageID)
 		return nil
 	}
 
-	users, err := snapshotImageUsers(ctx, snap, st, defaultImage)
+	users, err := snapshotImageUsers(ctx, snap.ImageID, snap.ID, st, defaultImage)
 	if err != nil {
 		return err
 	}
@@ -353,11 +365,12 @@ func removeSnapshot(ctx context.Context, id string, st types.Store, images types
 	return nil
 }
 
-// snapshotImageUsers lists what in local state, other than snap, uses its image.
+// snapshotImageUsers lists what in local state, other than the saved snapshot
+// exceptID, uses an image.
 // A box started from the image counts even if it has a newer snapshot: what
 // Modal does to sandboxes whose image is deleted is not documented, and a
 // native persistent box names the image in every session it starts.
-func snapshotImageUsers(ctx context.Context, snap *types.Snapshot, st types.Store, defaultImage string) ([]string, error) {
+func snapshotImageUsers(ctx context.Context, imageID, exceptID string, st types.Store, defaultImage string) ([]string, error) {
 	snaps, err := st.ListSnapshots(ctx, "")
 	if err != nil {
 		return nil, err
@@ -368,19 +381,19 @@ func snapshotImageUsers(ctx context.Context, snap *types.Snapshot, st types.Stor
 	}
 	var users []string
 	for _, s := range snaps {
-		if s.ID != snap.ID && s.ImageID == snap.ImageID {
+		if s.ID != exceptID && s.ImageID == imageID {
 			users = append(users, fmt.Sprintf("saved snapshot %q", s.ID))
 		}
 	}
 	for _, b := range boxes {
-		switch snap.ImageID {
+		switch imageID {
 		case b.SnapshotImageID:
 			users = append(users, fmt.Sprintf("box %q (its current snapshot, until the box is snapshotted or paused again)", b.Name))
 		case b.SourceImageID:
 			users = append(users, fmt.Sprintf("box %q (started from it)", b.Name))
 		}
 	}
-	if strings.TrimSpace(defaultImage) == snap.ImageID {
+	if strings.TrimSpace(defaultImage) == imageID {
 		users = append(users, "default_image in config.toml")
 	}
 	return users, nil

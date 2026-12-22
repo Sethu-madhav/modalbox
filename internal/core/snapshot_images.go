@@ -53,8 +53,8 @@ func (c *ModalClient) DeleteImage(ctx context.Context, imageID string) error {
 
 // takenImageInfo describes an image modalbox just took with SnapshotFilesystem.
 // requestedAt is from before the call, so ExpiresAt is never too late.
-func takenImageInfo(imageID string, kind types.ImageKind, sandboxID string, requestedAt time.Time, ttl time.Duration) *types.ImageInfo {
-	info := &types.ImageInfo{ImageID: imageID, Kind: kind, SandboxID: sandboxID, CreatedAt: requestedAt}
+func takenImageInfo(imageID string, kind types.ImageKind, box *types.Box, requestedAt time.Time, ttl time.Duration) *types.ImageInfo {
+	info := &types.ImageInfo{ImageID: imageID, Kind: kind, SandboxID: box.SandboxID, BoxName: box.Name, CreatedAt: requestedAt}
 	if ttl == modal.NoExpiryTTL {
 		info.NoExpiry = true
 	} else {
@@ -67,7 +67,7 @@ func takenImageInfo(imageID string, kind types.ImageKind, sandboxID string, requ
 // exited is not known, only that it was after LastActiveAt, so CreatedAt stays
 // unknown and ExpiresAt is the earliest possible expiry.
 func exitImageInfo(imageID string, box *types.Box) *types.ImageInfo {
-	info := &types.ImageInfo{ImageID: imageID, Kind: types.ImageKindExit, SandboxID: box.SandboxID}
+	info := &types.ImageInfo{ImageID: imageID, Kind: types.ImageKindExit, SandboxID: box.SandboxID, BoxName: box.Name}
 	if !box.LastActiveAt.IsZero() {
 		info.ExpiresAt = box.LastActiveAt.UTC().Add(types.ModalDefaultImageTTL)
 	}
@@ -79,6 +79,15 @@ func exitImageInfo(imageID string, box *types.Box) *types.ImageInfo {
 func (c *ModalClient) recordImage(ctx context.Context, info *types.ImageInfo) {
 	if images, ok := c.store.(types.SnapshotImageStore); ok {
 		_ = images.RecordSnapshotImage(ctx, info)
+	}
+}
+
+// noteImageUse protects imageID from `modalbox snapshot prune`, possibly run by
+// another process, while a sandbox is created from it: only the box record
+// written afterwards shows that it is in use. Best effort, like recordImage.
+func (c *ModalClient) noteImageUse(ctx context.Context, imageID string) {
+	if images, ok := c.store.(types.SnapshotImageIndex); ok && imageID != "" {
+		_ = images.TouchSnapshotImage(ctx, imageID)
 	}
 }
 

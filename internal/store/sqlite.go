@@ -274,6 +274,17 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_box_name_created_at
 	if _, err := s.db.Exec(createSnapshotImagesSQL); err != nil {
 		return fmt.Errorf("create snapshot_images table: %w", err)
 	}
+	for _, col := range snapshotImageColumns {
+		hasCol, err := s.tableHasColumn("snapshot_images", col.name)
+		if err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := s.db.Exec(col.ddl); err != nil {
+				return fmt.Errorf("add %s column to snapshot_images: %w", col.name, err)
+			}
+		}
+	}
 
 	const createEventsSQL = `
 CREATE TABLE IF NOT EXISTS events (

@@ -532,6 +532,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	}
 
 	imgSpec := buildImageSpec(resolved)
+	c.noteImageUse(ctx, imgSpec.ImageID)
 	modalRuntime := modalRuntimeFromType(resolved.Runtime)
 	bootstrapEnv := buildBootstrapEnv(resolved.SSHPubKey, resolved.AuthToken, resolved.Services, resolved.EncryptedPort, resolved.Runtime, resolved.EnvVars)
 
@@ -1203,6 +1204,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		},
 	}
 
+	c.noteImageUse(ctx, cur.SnapshotImageID)
 	stop := timing.Start(ctx, "ensure.recreate")
 	newSB, refused, err := createV1SandboxWithFallback(ctx, backend, req)
 	if isImageGoneError(err, cur.SnapshotImageID) && exited != nil && cur.SnapshotIsFinal() {
@@ -1230,6 +1232,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		cur.SnapshotImageID, cur.SnapshotInfo = olderImageID, olderInfo
 		olderImageID, olderInfo = "", nil
 		req.Image.ImageID = cur.SnapshotImageID
+		c.noteImageUse(ctx, cur.SnapshotImageID)
 		newSB, refused, err = createV1SandboxWithFallback(ctx, backend, req)
 	}
 	stop()
@@ -1380,7 +1383,7 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 	if err != nil {
 		return nil, fmt.Errorf("snapshot gpu sandbox %s: %w", cur.SandboxID, err)
 	}
-	info := takenImageInfo(snapshotID, types.ImageKindPause, cur.SandboxID, requestedAt, modal.NoExpiryTTL)
+	info := takenImageInfo(snapshotID, types.ImageKindPause, cur, requestedAt, modal.NoExpiryTTL)
 	c.recordImage(ctx, info)
 	stop = timing.Start(ctx, "pause.terminate")
 	_, err = sb.Terminate(ctx, true)
@@ -1535,7 +1538,7 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 		return "", fmt.Errorf("snapshot sandbox %s returned empty image ID", cur.SandboxID)
 	}
 
-	info := takenImageInfo(imgID, types.ImageKindSaved, cur.SandboxID, requestedAt, ttl)
+	info := takenImageInfo(imgID, types.ImageKindSaved, cur, requestedAt, ttl)
 	if ttl != modal.NoExpiryTTL {
 		c.recordImage(ctx, info)
 		return imgID, nil
@@ -1582,7 +1585,7 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 		return "", fmt.Errorf("snapshot persistent sandbox %s returned empty image ID", cur.SandboxID)
 	}
 
-	info := takenImageInfo(imgID, types.ImageKindSaved, cur.SandboxID, requestedAt, ttl)
+	info := takenImageInfo(imgID, types.ImageKindSaved, cur, requestedAt, ttl)
 	if ttl != modal.NoExpiryTTL {
 		c.recordImage(ctx, info)
 		return imgID, nil

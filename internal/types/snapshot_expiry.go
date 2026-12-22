@@ -40,6 +40,7 @@ type ImageInfo struct {
 	ImageID   string    `json:"image_id"`
 	Kind      ImageKind `json:"kind"`
 	SandboxID string    `json:"sandbox_id,omitempty"` // sandbox the image was taken from
+	BoxName   string    `json:"box_name,omitempty"`   // box of that sandbox, when recorded
 	CreatedAt time.Time `json:"created_at,omitzero"`
 	// ExpiresAt is when Modal deletes the image. For ImageKindExit it is the
 	// earliest possible time: the sandbox exited at some point after it was
@@ -58,6 +59,48 @@ type SnapshotImageStore interface {
 	// AdoptSnapshotImage records info and makes it the snapshot of box, unless
 	// box was changed in the meantime (other sandbox or other snapshot).
 	AdoptSnapshotImage(ctx context.Context, box *Box, info *ImageInfo) (adopted bool, err error)
+}
+
+// SnapshotImageRecord is an ImageInfo with what decides whether the image may
+// be deleted.
+type SnapshotImageRecord struct {
+	ImageInfo
+	// LastUsedAt is when the image was recorded or a sandbox was last about to
+	// start from it, whichever is later. It is zero for records from before
+	// this was tracked.
+	LastUsedAt time.Time `json:"last_used_at,omitzero"`
+	// Keep is set when the user asked to keep the image without a local
+	// snapshot record (`snapshot rm --keep-image`).
+	Keep bool `json:"keep,omitempty"`
+}
+
+// maxExitDelay bounds how long after LastActiveAt a sandbox with an exit
+// snapshot can have stopped: Modal's longest sandbox session.
+const maxExitDelay = 24 * time.Hour
+
+// LatestUse returns the latest time the image was known to be created or used,
+// or a zero time when nothing is known.
+func (r *SnapshotImageRecord) LatestUse() time.Time {
+	latest := r.CreatedAt
+	if r.Kind == ImageKindExit && !r.ExpiresAt.IsZero() {
+		latest = r.ExpiresAt.Add(maxExitDelay - ModalDefaultImageTTL)
+	}
+	if r.LastUsedAt.After(latest) {
+		latest = r.LastUsedAt
+	}
+	return latest
+}
+
+// SnapshotImageIndex is implemented by stores that can list the snapshot images
+// they have a record of. It is separate from Store, and optional.
+type SnapshotImageIndex interface {
+	// ListSnapshotImages returns every record, oldest first.
+	ListSnapshotImages(ctx context.Context) ([]*SnapshotImageRecord, error)
+	// TouchSnapshotImage notes that a sandbox is about to start from the image.
+	// An image without a record is ignored.
+	TouchSnapshotImage(ctx context.Context, imageID string) error
+	// KeepSnapshotImage sets Keep. An image without a record is ignored.
+	KeepSnapshotImage(ctx context.Context, imageID string) error
 }
 
 // TTLSnapshotter is an optional LifecycleClient capability: a snapshot of a
