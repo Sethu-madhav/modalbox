@@ -40,7 +40,10 @@ shell_quote() {
 
 # Capture any explicitly provided env overrides before loading persisted config.
 ENV_AUTH_TOKEN="${MODALBOX_AUTH_TOKEN:-}"
+# An empty MODALBOX_SERVICES means "no services", also if the filesystem this
+# sandbox started from has one on record; only an unset one leaves the record alone.
 ENV_SERVICES="${MODALBOX_SERVICES:-}"
+ENV_SERVICES_SET="${MODALBOX_SERVICES+1}"
 ENV_PORT="${MODALBOX_PORT:-}"
 ENV_RUNTIME="${MODALBOX_RUNTIME:-}"
 ENV_SSH_PUBKEY="${MODALBOX_SSH_PUBKEY:-}"
@@ -61,7 +64,7 @@ load_config() {
 load_config
 
 [ -n "$ENV_AUTH_TOKEN" ] && MODALBOX_AUTH_TOKEN="$ENV_AUTH_TOKEN"
-[ -n "$ENV_SERVICES" ] && MODALBOX_SERVICES="$ENV_SERVICES"
+[ -n "$ENV_SERVICES_SET" ] && MODALBOX_SERVICES="$ENV_SERVICES"
 [ -n "$ENV_PORT" ] && MODALBOX_PORT="$ENV_PORT"
 [ -n "$ENV_RUNTIME" ] && MODALBOX_RUNTIME="$ENV_RUNTIME"
 
@@ -80,7 +83,7 @@ persist_config() {
     mv -f "$tmp" "$CONFIG_ENV"
 }
 
-if [ -n "$ENV_AUTH_TOKEN" ] || [ -n "$ENV_SERVICES" ] || [ -n "$ENV_PORT" ] || [ -n "$ENV_RUNTIME" ] \
+if [ -n "$ENV_AUTH_TOKEN" ] || [ -n "$ENV_SERVICES_SET" ] || [ -n "$ENV_PORT" ] || [ -n "$ENV_RUNTIME" ] \
     || { [ ! -f "$CONFIG_ENV" ] && [ -n "$MODALBOX_AUTH_TOKEN$MODALBOX_SERVICES" ]; }; then
     persist_config
 fi
@@ -770,6 +773,47 @@ start_enabled_services() {
     done
 }
 
+# Prints pid $1 and the pids of everything it started, directly or not.
+process_tree() {
+    local child
+    echo "$1"
+    for child in $(pgrep -P "$1" 2>/dev/null || true); do
+        process_tree "$child"
+    done
+}
+
+# Stops services that run but are not enabled any more. A persistent sandbox gets
+# its configuration only after PID 1 has started, so by then PID 1 has already
+# started the services on record in the snapshot the sandbox was created from.
+stop_disabled_services() {
+    local pid_file name pid
+    local pids=()
+    for pid_file in "${RUN_DIR}"/svc-*.pid "${RUN_DIR}/t3.pid" "${RUN_DIR}/service-proxy.pid"; do
+        case "$pid_file" in
+            */svc-*) name="${pid_file##*/svc-}"; name="${name%.pid}" ;;
+            *) name="t3" ;;
+        esac
+        if service_enabled "$name" || ! pid_alive "$pid_file"; then
+            continue
+        fi
+        for pid in $(process_tree "$(cat "$pid_file")"); do
+            pids+=("$pid")
+        done
+        rm -f "$pid_file"
+    done
+    [ "${#pids[@]}" -eq 0 ] && return 0
+
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    local _i
+    for _i in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "${pids[@]}" 2>/dev/null || break
+        sleep 0.2
+    done
+    for pid in "${pids[@]}"; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+}
+
 setup_ssh
 ensure_workspace_dirs
 setup_user_env
@@ -803,6 +847,7 @@ handle_reload() {
     MODALBOX_PORT=""
     MODALBOX_RUNTIME=""
     load_config
+    stop_disabled_services || true
     start_enabled_services || true
 }
 

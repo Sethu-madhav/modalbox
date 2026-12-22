@@ -291,6 +291,9 @@ func (o *Options) normalizeMachine() error {
 		c.Tags[fanout.TagRecipe] = o.recipe.Name
 	}
 
+	// That also goes for a service that the source of --from has on record.
+	c.NoServices = true
+
 	// Check the machine now, with a stand-in name and the run tag that will
 	// be added, so mistakes surface before anything is created.
 	check := withRunTag(c, "check")

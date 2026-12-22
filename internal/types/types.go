@@ -312,6 +312,7 @@ type CreateOpts struct {
 	EncryptedPort    int               `json:"encrypted_port,omitempty"`
 	ExtraPorts       []int             `json:"extra_ports,omitempty"`
 	Services         []string          `json:"services,omitempty"`
+	NoServices       bool              `json:"-"` // with empty Services: start none, not even one on record in the source image
 	Secrets          []string          `json:"secrets,omitempty"`
 	Volumes          []VolumeMount     `json:"volumes,omitempty"`
 	Tags             map[string]string `json:"tags,omitempty"`

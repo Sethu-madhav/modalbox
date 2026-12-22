@@ -625,6 +625,9 @@ func TestRunFromSourcesAndGPUDefaults(t *testing.T) {
 		t.Errorf("a saved snapshot must not be re-snapshotted")
 	}
 	for _, o := range h.lc.createOpts {
+		if len(o.Services) != 0 || !o.NoServices {
+			t.Errorf("services = %v, none = %v; a service on record in the source box must not start", o.Services, o.NoServices)
+		}
 		if o.Image != "im-render-base" || o.Profile != types.ProfileGPU || o.GPU != "L4" || o.IdleSecs != types.DefaultGPUIdleSecs || o.SessionSecs != 5400 {
 			t.Errorf("create opts = image=%q profile=%s gpu=%q idle=%d session=%d", o.Image, o.Profile, o.GPU, o.IdleSecs, o.SessionSecs)
 		}
