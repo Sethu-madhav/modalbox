@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
@@ -520,7 +521,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"gpu": map[string]any{
 						"type":        "string",
-						"description": "GPU type for the gpu profile (T4, L4, A10G, L40S, A100, H100, H200, B200), optionally with a memory size (A100-80GB) or count (A100:2), or a comma-separated list in order of preference (L4,A10G,A100) from which Modal picks by availability.",
+						"description": "For the gpu profile: " + types.GPUHelp + ".",
 					},
 					"idle_secs": map[string]any{
 						"type":        "integer",
@@ -739,6 +740,8 @@ type boxSummary struct {
 	EstimatedHourlyUSD float64             `json:"estimated_hourly_usd"`
 	EstimateUpperBound bool                `json:"estimated_hourly_usd_is_upper_bound,omitempty"` // granted GPU of a preference list unknown
 	LastActiveAt       time.Time           `json:"last_active_at"`
+	// Warnings are what the CLI prints as "Warning: ...", such as lost work.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (s *Server) summarizeBox(b *types.Box) boxSummary {
@@ -754,6 +757,12 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 			previewURLs = nil
 		}
 	}
+
+	var warnings []string
+	if b.Warning != "" {
+		warnings = append(warnings, b.Warning)
+	}
+	warnings = append(warnings, types.SandboxWarnings(b)...)
 
 	return boxSummary{
 		Name:               b.Name,
@@ -772,6 +781,7 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 		EstimatedHourlyUSD: types.EstimateHourlyRate(b),
 		EstimateUpperBound: b.Status == types.StatusRunning && types.EstimateIsUpperBound(b),
 		LastActiveAt:       b.LastActiveAt,
+		Warnings:           warnings,
 	}
 }
 
@@ -898,12 +908,12 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 		opts.SSHPubKey = strings.TrimSpace(pubKey)
 	}
 
+	var sourceWarning string
 	if from := strings.TrimSpace(args.From); from != "" {
-		resolvedImage, err := s.resolveFromImage(ctx, from)
-		if err != nil {
+		var err error
+		if opts.Image, sourceWarning, err = s.resolveFromImage(ctx, from); err != nil {
 			return toolErrorResult(err.Error())
 		}
-		opts.Image = resolvedImage
 	}
 
 	box, err := s.lifecycle.Create(ctx, opts)
@@ -924,57 +934,27 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 	}
 	_ = s.store.LogEvent(ctx, box.Name, types.EventCreated, fmt.Sprintf("created via mcp (profile=%s)", box.Profile))
 
-	return toolJSONResult(s.summarizeBox(box))
+	summary := s.summarizeBox(box)
+	if sourceWarning != "" {
+		summary.Warnings = append(summary.Warnings, sourceWarning)
+	}
+	return toolJSONResult(summary)
 }
 
-func (s *Server) resolveFromImage(ctx context.Context, from string) (string, error) {
-	if strings.HasPrefix(from, "im-") {
-		if len(from) == len("im-") {
-			return "", fmt.Errorf("%w: invalid image ID %q", types.ErrInvalidConfig, from)
-		}
-		return from, nil
+// resolveFromImage resolves from by the same rules as `modalbox up --from`: the
+// image on record is used unless it may be older than the box's last state, in
+// which case the box is snapshotted. warning says when Modal has no snapshot of
+// that state. The lifecycle client's Create protects the image from
+// `modalbox snapshot prune`.
+func (s *Server) resolveFromImage(ctx context.Context, from string) (imageID, warning string, err error) {
+	imageID, src, err := boxops.ResolveSource(ctx, from, s.store)
+	if err != nil || src == nil {
+		return imageID, "", err
 	}
-
-	snap, err := s.store.GetSnapshot(ctx, from)
-	if err == nil && snap != nil {
-		imgID := strings.TrimSpace(snap.ImageID)
-		if imgID == "" {
-			return "", fmt.Errorf("snapshot %q has empty image_id", from)
-		}
-		return imgID, nil
+	if imageID, err = boxops.SnapshotSource(ctx, s.lifecycle, src); err != nil {
+		return "", "", err
 	}
-	if err != nil && !errors.Is(err, types.ErrSnapshotNotFound) {
-		return "", fmt.Errorf("lookup snapshot %q: %v", from, err)
-	}
-
-	boxName := types.NormalizeBoxName(from)
-	srcBox, err := s.store.GetBox(ctx, boxName)
-	if err != nil {
-		if errors.Is(err, types.ErrBoxNotFound) {
-			return "", fmt.Errorf("source %q not found as snapshot or box", from)
-		}
-		return "", fmt.Errorf("lookup source box %q: %v", boxName, err)
-	}
-
-	// A paused or stopped snapshot-backed (GPU/V1) box already has an up-to-date
-	// image from its pause. Persistent (sx-*) boxes do not: native pause never
-	// refreshes SnapshotImageID, so a stored image there may be stale and a live
-	// snapshot is required (same rule as `modalbox up --from` and `modalbox fork`).
-	if srcBox.Status != types.StatusRunning && !srcBox.IsPersistent() {
-		if imgID := strings.TrimSpace(srcBox.SnapshotImageID); imgID != "" {
-			return imgID, nil
-		}
-	}
-
-	imgID, err := s.lifecycle.Snapshot(ctx, srcBox)
-	if err != nil {
-		return "", fmt.Errorf("snapshot source box %q: %v", srcBox.Name, err)
-	}
-	imgID = strings.TrimSpace(imgID)
-	if imgID == "" {
-		return "", fmt.Errorf("snapshot source box %q returned empty image ID", srcBox.Name)
-	}
-	return imgID, nil
+	return imageID, boxops.SourceWarning(ctx, s.store, src.Name, imageID), nil
 }
 
 type nameArgs struct {

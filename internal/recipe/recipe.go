@@ -53,6 +53,7 @@ type Recipe struct {
 	Description string            `toml:"description"`
 	Status      string            `toml:"status"`
 	StatusNote  string            `toml:"status_note"`
+	Licence     string            `toml:"licence"`
 	Box         Box               `toml:"box"`
 	Env         map[string]string `toml:"env"`
 	Image       Image             `toml:"image"`
@@ -126,6 +127,16 @@ type Batch struct {
 	OutputDir string `toml:"output_dir"`
 }
 
+// LicenceNote returns Licence, which says under what licences the recipe's
+// software and models may be used. Only built-in recipes must have one; for a
+// recipe without it, the note says that.
+func (r *Recipe) LicenceNote() string {
+	if r.Licence == "" {
+		return "The recipe does not say. Check the licences of what it installs."
+	}
+	return r.Licence
+}
+
 // IsBuiltinRef reports whether ref names a built-in recipe rather than a
 // file: built-in names contain no path separator and no .toml suffix. Use
 // ./name to load a local file called name.
@@ -183,6 +194,9 @@ func LoadBuiltin(name string) (*Recipe, error) {
 	}
 	if r.Name != name {
 		return nil, fmt.Errorf("%w: built-in recipe file %s.toml declares name %q", types.ErrInvalidConfig, name, r.Name)
+	}
+	if r.Licence == "" {
+		return nil, fmt.Errorf("%w: built-in recipe %s has no licence", types.ErrInvalidConfig, name)
 	}
 	return r, nil
 }
@@ -317,6 +331,8 @@ func (r *Recipe) validate() error {
 	if strings.TrimSpace(r.StatusNote) == "" {
 		return invalid("status_note is required: say on what GPU and when the recipe was last brought up, or that it has not been")
 	}
+
+	r.Licence = strings.TrimSpace(r.Licence)
 
 	if err := r.validateBox(); err != nil {
 		return err

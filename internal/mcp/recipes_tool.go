@@ -32,41 +32,9 @@ type recipeInfo struct {
 func newRecipeInfo(r *recipe.Recipe) recipeInfo {
 	return recipeInfo{
 		Name: r.Name, Description: r.Description, Status: r.Status, StatusNote: r.StatusNote,
-		Licence: licenceNote(r.Raw), Profile: r.Box.Profile, GPU: r.Box.GPU,
+		Licence: r.LicenceNote(), Profile: r.Box.Profile, GPU: r.Box.GPU,
 		Secrets: r.Box.Secrets, Volumes: r.Box.Volumes, Batch: r.Batch != nil,
 	}
-}
-
-// licenceNote returns the paragraph of the recipe's leading comment that
-// starts with "Licence:" or "Licences:". Recipes have no licence field; the
-// comment is where the built-in ones say it.
-func licenceNote(raw []byte) string {
-	var words []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		text, isComment := strings.CutPrefix(strings.TrimSpace(line), "#")
-		if !isComment {
-			break
-		}
-		text = strings.TrimSpace(text)
-		if len(words) == 0 {
-			label, _, found := strings.Cut(text, ":")
-			switch strings.ToLower(label) {
-			case "licence", "licences", "license", "licenses":
-			default:
-				continue
-			}
-			if !found {
-				continue
-			}
-		} else if text == "" {
-			break
-		}
-		words = append(words, text)
-	}
-	if len(words) == 0 {
-		return "The recipe does not say. Check the licences of what it installs."
-	}
-	return strings.Join(words, " ")
 }
 
 func (s *Server) toolRecipes(rawArgs json.RawMessage) toolCallResult {

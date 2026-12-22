@@ -12,9 +12,6 @@
 # overrides preferences), and Modal's blender_video example (CUDA, not OptiX).
 # The apt list comes from the ELF dependencies of the 5.2.5 build.
 #
-# Licence: Blender is GPL (sources GPL-2.0-or-later; the distributed build as a
-# whole GPL-3.0-or-later). The GPL does not apply to what you render.
-#
 # CUDA, not OptiX: Cycles' OptiX backend needs libnvoptix, which NVIDIA ships
 # with the driver's graphics libraries; it is not known whether Modal's GPU
 # containers include it.
@@ -23,6 +20,10 @@ name = "blender"
 description = "Blender 5.2.5 LTS for headless Cycles rendering on a GPU (CUDA); scenes on the blender-work Volume at /work"
 status = "untested"
 status_note = "Not yet brought up on Modal. Written 2026-12-13 for Blender 5.2.5 LTS; the setup smoke render is the first real check."
+licence = '''
+Blender is GPL (sources GPL-2.0-or-later; the distributed build as a
+whole GPL-3.0-or-later). The GPL does not apply to what you render.
+'''
 
 [box]
 profile = "gpu"

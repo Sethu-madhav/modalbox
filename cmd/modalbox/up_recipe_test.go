@@ -421,13 +421,13 @@ func TestRecipeCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"comfyui", "blender", "trellis", "hunyuan3d", "untested"} {
+	for _, n := range []string{"comfyui", "blender", "trellis", "hunyuan3d", "untested", "Treat this recipe as non-commercial"} {
 		if !strings.Contains(out, n) {
 			t.Errorf("recipe ls missing %q:\n%s", n, out)
 		}
 	}
 	out, err = run("recipe", "show", "blender")
-	if err != nil || !strings.Contains(out, `name = "blender"`) {
+	if err != nil || !strings.Contains(out, `name = "blender"`) || !strings.Contains(out, "licence = ") {
 		t.Errorf("recipe show: %v\n%s", err, out)
 	}
 	out, err = run("recipe", "check", "comfyui", "nosuch")

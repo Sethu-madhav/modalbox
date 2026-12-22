@@ -116,7 +116,7 @@ func newBenchCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&profileName, "profile", "p", string(types.ProfileLite), "Machine profile for the bench boxes: dev, lite, or gpu")
-	cmd.Flags().StringVar(&gpu, "gpu", "", "GPU specification for --profile gpu (e.g. T4, L4, A10G)")
+	cmd.Flags().StringVar(&gpu, "gpu", "", types.GPUHelp+"; needs --profile gpu")
 	cmd.Flags().StringVar(&runtimeName, "runtime", "", "Override sandbox runtime (vm or gvisor)")
 	cmd.Flags().StringVar(&imageRef, "image", "", "Override container image ref or Modal image ID (im-...)")
 	cmd.Flags().IntVar(&runs, "runs", bench.DefaultRuns, "Number of measured runs, each on a fresh box")

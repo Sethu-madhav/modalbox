@@ -55,8 +55,11 @@ type Options struct {
 	KnownHostsPath string
 	ControlPath    string
 	ForwardAgent   bool
-	Uninstall      bool
-	DryRun         bool
+	// AllowDirs are absolute directories to register as `modalbox mcp
+	// --allow-dir`. Empty keeps those of the client's existing registration.
+	AllowDirs []string
+	Uninstall bool
+	DryRun    bool
 	// Injectable command runner for tests (defaults to exec.CommandContext)
 	CommandRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
 	LookPath      func(file string) (string, error)
@@ -71,6 +74,11 @@ type Result struct {
 	Status string     `json:"status"` // "configured" | "removed" | "dry-run" | "skipped"
 	Target string     `json:"target"` // file path or CLI command
 	Detail string     `json:"detail"`
+	// MCPArgs are the arguments the client will start modalbox with, nil when
+	// the action does not register the MCP server.
+	MCPArgs []string `json:"mcp_args,omitempty"`
+	// Note is something the user should know about the registration.
+	Note string `json:"note,omitempty"`
 }
 
 // SupportedClients returns all supported client targets in canonical display order.
@@ -186,6 +194,7 @@ type resolvedOptions struct {
 	knownHostsPath string
 	controlPath    string
 	forwardAgent   bool
+	allowDirs      []string
 	uninstall      bool
 	dryRun         bool
 	commandRunner  func(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -193,6 +202,8 @@ type resolvedOptions struct {
 	goos           string
 	homeDir        string
 	appDataDir     string
+	// claudeCodeConfig is where the claude CLI keeps user-scoped servers.
+	claudeCodeConfig string
 }
 
 func resolveOptions(opts Options) (resolvedOptions, error) {
@@ -214,6 +225,11 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 	appData := strings.TrimSpace(opts.AppDataDir)
 	if appData == "" && !homeExplicit && g == "windows" {
 		appData = strings.TrimSpace(os.Getenv("APPDATA"))
+	}
+
+	claudeCodeConfig := joinOSPath(g, home, ".claude.json")
+	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" && !homeExplicit {
+		claudeCodeConfig = joinOSPath(g, dir, ".claude.json")
 	}
 
 	binaryPath := strings.TrimSpace(opts.BinaryPath)
@@ -250,6 +266,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		knownHostsPath: strings.TrimSpace(opts.KnownHostsPath),
 		controlPath:    strings.TrimSpace(opts.ControlPath),
 		forwardAgent:   opts.ForwardAgent,
+		allowDirs:      opts.AllowDirs,
 		uninstall:      opts.Uninstall,
 		dryRun:         opts.DryRun,
 		commandRunner:  runner,
@@ -257,6 +274,8 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		goos:           g,
 		homeDir:        home,
 		appDataDir:     appData,
+
+		claudeCodeConfig: claudeCodeConfig,
 	}, nil
 }
 
@@ -275,9 +294,71 @@ func runSingle(ctx context.Context, client ClientName, opts resolvedOptions) ([]
 	}
 }
 
+// registration is how a client is told to start the MCP server.
+type registration struct {
+	args []string
+	note string
+}
+
+const unreadNote = "the existing registration could not be read; if it had --allow-dir, run this again with it"
+
+// register returns the registration to write. existing are the arguments of the
+// one it replaces, nil if there is none; readErr says that they are unknown.
+func (o resolvedOptions) register(existing []string, readErr error) registration {
+	reg := registration{args: []string{"mcp"}}
+	dirs := o.allowDirs
+	if len(dirs) == 0 && readErr != nil {
+		reg.note = unreadNote
+	} else if len(dirs) == 0 {
+		if dirs = allowDirsIn(existing); len(dirs) > 0 {
+			reg.note = "kept --allow-dir " + strings.Join(dirs, ", ") + " from the existing registration; give --allow-dir to replace it, or run --uninstall first to drop it"
+		}
+		for _, d := range dirs {
+			if fi, err := os.Stat(d); filepath.IsAbs(d) && (err != nil || !fi.IsDir()) {
+				reg.note += "; " + d + " is not a directory now, and the server does not start until it is"
+			}
+		}
+	}
+	for _, d := range dirs {
+		reg.args = append(reg.args, "--allow-dir", d)
+	}
+	return reg
+}
+
+// allowDirsIn returns the --allow-dir values in the arguments of `modalbox mcp`.
+func allowDirsIn(args []string) []string {
+	var dirs []string
+	for i := 0; i < len(args); i++ {
+		if d, ok := strings.CutPrefix(args[i], "--allow-dir="); ok {
+			dirs = append(dirs, d)
+		} else if args[i] == "--allow-dir" && i+1 < len(args) {
+			i++
+			dirs = append(dirs, args[i])
+		}
+	}
+	return dirs
+}
+
+// result describes registering the server at target; where names the entry.
+func (o resolvedOptions) result(client ClientName, target, where string, reg registration) Result {
+	res := Result{Client: client, Status: statusConfigured, Target: target, MCPArgs: reg.args, Note: reg.note}
+	command := formatCommand(o.binaryPath, reg.args)
+	if o.dryRun {
+		res.Status = statusDryRun
+		res.Detail = fmt.Sprintf("would configure %s in %s (%s)", where, target, command)
+	} else {
+		res.Detail = fmt.Sprintf("configured %s (%s)", where, command)
+	}
+	return res
+}
+
 type standardMCPEntry struct {
 	Command string   `json:"command"`
 	Args    []string `json:"args"`
+}
+
+func (o resolvedOptions) standardEntry(args []string) any {
+	return standardMCPEntry{Command: o.binaryPath, Args: args}
 }
 
 type claudeCodeMCPEntry struct {
@@ -291,11 +372,7 @@ func setupClaudeDesktop(opts resolvedOptions) ([]Result, error) {
 	if target == "" {
 		target = DefaultClaudeDesktopConfigPath(opts.goos, opts.homeDir, opts.appDataDir)
 	}
-	entry := standardMCPEntry{
-		Command: opts.binaryPath,
-		Args:    []string{"mcp"},
-	}
-	res, err := patchJSONMCPConfig(ClientClaudeDesktop, target, entry, opts.uninstall, opts.dryRun)
+	res, err := patchJSONMCPConfig(ClientClaudeDesktop, target, opts, opts.standardEntry)
 	if err != nil {
 		return nil, err
 	}
@@ -317,12 +394,9 @@ func setupClaudeCode(ctx context.Context, opts resolvedOptions) ([]Result, error
 	if target == "" {
 		target = joinOSPath(opts.goos, opts.homeDir, ".claude.json")
 	}
-	entry := claudeCodeMCPEntry{
-		Type:    "stdio",
-		Command: opts.binaryPath,
-		Args:    []string{"mcp"},
-	}
-	res, err := patchJSONMCPConfig(ClientClaudeCode, target, entry, opts.uninstall, opts.dryRun)
+	res, err := patchJSONMCPConfig(ClientClaudeCode, target, opts, func(args []string) any {
+		return claudeCodeMCPEntry{Type: "stdio", Command: opts.binaryPath, Args: args}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -367,7 +441,9 @@ func runClaudeCodeCLI(ctx context.Context, claudeBin string, opts resolvedOption
 		}, nil
 	}
 
-	args := []string{"mcp", "add", "--scope", "user", "--transport", "stdio", mcpServerName, "--", opts.binaryPath, "mcp"}
+	existing, found, readErr := registeredWithClaudeCode(opts.claudeCodeConfig)
+	reg := opts.register(existing, readErr)
+	args := append([]string{"mcp", "add", "--scope", "user", "--transport", "stdio", mcpServerName, "--", opts.binaryPath}, reg.args...)
 	cmdDisplay := formatCommand("claude", args)
 	if opts.dryRun {
 		return Result{
@@ -375,11 +451,17 @@ func runClaudeCodeCLI(ctx context.Context, claudeBin string, opts resolvedOption
 			Status: statusDryRun,
 			Target: cmdDisplay,
 			Detail: "would run " + cmdDisplay,
+
+			MCPArgs: reg.args,
+			Note:    reg.note,
 		}, nil
 	}
 
 	out, err := opts.commandRunner(ctx, execName, args...)
 	if err != nil && isClaudeMCPAlreadyExists(out, err) {
+		if !found && len(opts.allowDirs) == 0 {
+			reg.note = unreadNote
+		}
 		// Re-run idempotently by replacing the existing user-scoped entry.
 		removeArgs := []string{"mcp", "remove", "--scope", "user", mcpServerName}
 		if _, rmErr := opts.commandRunner(ctx, execName, removeArgs...); rmErr == nil {
@@ -394,8 +476,44 @@ func runClaudeCodeCLI(ctx context.Context, claudeBin string, opts resolvedOption
 		Client: ClientClaudeCode,
 		Status: statusConfigured,
 		Target: cmdDisplay,
-		Detail: fmt.Sprintf("registered modalbox MCP server (%s mcp)", opts.binaryPath),
+		Detail: fmt.Sprintf("registered modalbox MCP server (%s)", formatCommand(opts.binaryPath, reg.args)),
+
+		MCPArgs: reg.args,
+		Note:    reg.note,
 	}, nil
+}
+
+// registeredWithClaudeCode reads the arguments of the server registered in
+// Claude Code's configuration file. `claude mcp get` is not used because it
+// starts the server to check its health.
+func registeredWithClaudeCode(file string) (args []string, found bool, err error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+		return nil, false, err
+	}
+	_, servers, err := parseJSONMCPDoc(file, data)
+	if err != nil {
+		return nil, false, err
+	}
+	_, found = servers[mcpServerName]
+	args, err = jsonServerArgs(servers)
+	return args, found, err
+}
+
+// jsonServerArgs returns the arguments of the modalbox entry, nil without one.
+func jsonServerArgs(servers map[string]json.RawMessage) ([]string, error) {
+	raw, ok := servers[mcpServerName]
+	if !ok {
+		return nil, nil
+	}
+	var entry struct {
+		Args []string `json:"args"`
+	}
+	err := json.Unmarshal(raw, &entry)
+	return entry.Args, err
 }
 
 func setupCodex(opts resolvedOptions) ([]Result, error) {
@@ -405,7 +523,7 @@ func setupCodex(opts resolvedOptions) ([]Result, error) {
 	}
 
 	if opts.uninstall {
-		res, err := patchCodexTOML(target, opts.binaryPath, true, opts.dryRun)
+		res, err := uninstallCodexTOML(target, opts.dryRun)
 		if err != nil {
 			return nil, err
 		}
@@ -414,7 +532,7 @@ func setupCodex(opts resolvedOptions) ([]Result, error) {
 
 	// Prepare and validate TOML changes before mutating SSH config so a malformed
 	// config.toml never leaves partial writes behind.
-	preparedTOML, err := prepareCodexTOMLInstall(target, opts.binaryPath)
+	preparedTOML, reg, err := prepareCodexTOMLInstall(target, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -426,26 +544,12 @@ func setupCodex(opts resolvedOptions) ([]Result, error) {
 	}
 	results = append(results, sshRes)
 
-	if opts.dryRun {
-		results = append(results, Result{
-			Client: ClientCodex,
-			Status: statusDryRun,
-			Target: target,
-			Detail: fmt.Sprintf("would configure [mcp_servers.%s] in %s", mcpServerName, target),
-		})
-		return results, nil
+	if !opts.dryRun {
+		if err := writeConfigFileAtomic(target, preparedTOML); err != nil {
+			return nil, err
+		}
 	}
-
-	if err := writeConfigFileAtomic(target, preparedTOML); err != nil {
-		return nil, err
-	}
-	results = append(results, Result{
-		Client: ClientCodex,
-		Status: statusConfigured,
-		Target: target,
-		Detail: fmt.Sprintf("configured [mcp_servers.%s] (%s mcp)", mcpServerName, opts.binaryPath),
-	})
-	return results, nil
+	return append(results, opts.result(ClientCodex, target, "[mcp_servers."+mcpServerName+"]", reg)), nil
 }
 
 func setupCursor(opts resolvedOptions) ([]Result, error) {
@@ -453,13 +557,9 @@ func setupCursor(opts resolvedOptions) ([]Result, error) {
 	if target == "" {
 		target = joinOSPath(opts.goos, opts.homeDir, ".cursor", "mcp.json")
 	}
-	entry := standardMCPEntry{
-		Command: opts.binaryPath,
-		Args:    []string{"mcp"},
-	}
 
 	if opts.uninstall {
-		res, err := patchJSONMCPConfig(ClientCursor, target, entry, true, opts.dryRun)
+		res, err := patchJSONMCPConfig(ClientCursor, target, opts, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -468,7 +568,7 @@ func setupCursor(opts resolvedOptions) ([]Result, error) {
 
 	// Prepare and validate JSON changes before mutating SSH config so a malformed
 	// mcp.json never leaves partial writes behind.
-	preparedJSON, err := prepareJSONMCPInstall(target, entry)
+	preparedJSON, reg, err := prepareJSONMCPInstall(target, opts, opts.standardEntry)
 	if err != nil {
 		return nil, err
 	}
@@ -480,26 +580,12 @@ func setupCursor(opts resolvedOptions) ([]Result, error) {
 	}
 	results = append(results, sshRes)
 
-	if opts.dryRun {
-		results = append(results, Result{
-			Client: ClientCursor,
-			Status: statusDryRun,
-			Target: target,
-			Detail: fmt.Sprintf("would configure mcpServers.%s in %s", mcpServerName, target),
-		})
-		return results, nil
+	if !opts.dryRun {
+		if err := writeConfigFileAtomic(target, preparedJSON); err != nil {
+			return nil, err
+		}
 	}
-
-	if err := writeConfigFileAtomic(target, preparedJSON); err != nil {
-		return nil, err
-	}
-	results = append(results, Result{
-		Client: ClientCursor,
-		Status: statusConfigured,
-		Target: target,
-		Detail: fmt.Sprintf("configured mcpServers.%s (%s mcp)", mcpServerName, opts.binaryPath),
-	})
-	return results, nil
+	return append(results, opts.result(ClientCursor, target, "mcpServers."+mcpServerName, reg)), nil
 }
 
 func updateSSHForClient(client ClientName, opts resolvedOptions, purpose string) (Result, error) {
@@ -530,8 +616,10 @@ func updateSSHForClient(client ClientName, opts resolvedOptions, purpose string)
 	}, nil
 }
 
-func patchJSONMCPConfig(client ClientName, target string, entry any, uninstall, dryRun bool) (Result, error) {
-	if uninstall {
+// patchJSONMCPConfig adds or removes the modalbox entry in the mcpServers of the
+// JSON file target. newEntry builds the entry for the given server arguments.
+func patchJSONMCPConfig(client ClientName, target string, opts resolvedOptions, newEntry func(args []string) any) (Result, error) {
+	if opts.uninstall {
 		data, err := os.ReadFile(target)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -564,7 +652,7 @@ func patchJSONMCPConfig(client ClientName, target string, entry any, uninstall, 
 			return Result{}, fmt.Errorf("encode %s: %w", target, err)
 		}
 
-		if dryRun {
+		if opts.dryRun {
 			return Result{
 				Client: client,
 				Status: statusDryRun,
@@ -584,35 +672,24 @@ func patchJSONMCPConfig(client ClientName, target string, entry any, uninstall, 
 		}, nil
 	}
 
-	updated, err := prepareJSONMCPInstall(target, entry)
+	updated, reg, err := prepareJSONMCPInstall(target, opts, newEntry)
 	if err != nil {
 		return Result{}, err
 	}
-	if dryRun {
-		return Result{
-			Client: client,
-			Status: statusDryRun,
-			Target: target,
-			Detail: fmt.Sprintf("would configure mcpServers.%s in %s", mcpServerName, target),
-		}, nil
+	if !opts.dryRun {
+		if err := writeConfigFileAtomic(target, updated); err != nil {
+			return Result{}, err
+		}
 	}
-	if err := writeConfigFileAtomic(target, updated); err != nil {
-		return Result{}, err
-	}
-	return Result{
-		Client: client,
-		Status: statusConfigured,
-		Target: target,
-		Detail: fmt.Sprintf("configured mcpServers.%s", mcpServerName),
-	}, nil
+	return opts.result(client, target, "mcpServers."+mcpServerName, reg), nil
 }
 
-func prepareJSONMCPInstall(target string, entry any) ([]byte, error) {
+func prepareJSONMCPInstall(target string, opts resolvedOptions, newEntry func(args []string) any) ([]byte, registration, error) {
 	var data []byte
 	raw, err := os.ReadFile(target)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("read %s: %w", target, err)
+			return nil, registration{}, fmt.Errorf("read %s: %w", target, err)
 		}
 	} else {
 		data = raw
@@ -620,20 +697,21 @@ func prepareJSONMCPInstall(target string, entry any) ([]byte, error) {
 
 	root, servers, err := parseJSONMCPDoc(target, data)
 	if err != nil {
-		return nil, err
+		return nil, registration{}, err
 	}
 
-	entryBytes, err := marshalJSONCompact(entry)
+	reg := opts.register(jsonServerArgs(servers))
+	entryBytes, err := marshalJSONCompact(newEntry(reg.args))
 	if err != nil {
-		return nil, fmt.Errorf("encode modalbox MCP entry: %w", err)
+		return nil, registration{}, fmt.Errorf("encode modalbox MCP entry: %w", err)
 	}
 	servers[mcpServerName] = json.RawMessage(entryBytes)
 
 	updated, err := encodeJSONMCPDoc(root, servers)
 	if err != nil {
-		return nil, fmt.Errorf("encode %s: %w", target, err)
+		return nil, registration{}, fmt.Errorf("encode %s: %w", target, err)
 	}
-	return updated, nil
+	return updated, reg, nil
 }
 
 func parseJSONMCPDoc(target string, data []byte) (map[string]json.RawMessage, map[string]json.RawMessage, error) {
@@ -692,12 +770,12 @@ func marshalJSONCompact(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-func prepareCodexTOMLInstall(target, binaryPath string) ([]byte, error) {
+func prepareCodexTOMLInstall(target string, opts resolvedOptions) ([]byte, registration, error) {
 	var data []byte
 	raw, err := os.ReadFile(target)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("read %s: %w", target, err)
+			return nil, registration{}, fmt.Errorf("read %s: %w", target, err)
 		}
 	} else {
 		data = raw
@@ -705,50 +783,50 @@ func prepareCodexTOMLInstall(target, binaryPath string) ([]byte, error) {
 
 	doc, servers, err := parseCodexTOMLDoc(target, data)
 	if err != nil {
-		return nil, err
+		return nil, registration{}, err
 	}
 
+	reg := opts.register(tomlServerArgs(servers))
 	servers[mcpServerName] = map[string]any{
-		"command": binaryPath,
-		"args":    []string{"mcp"},
+		"command": opts.binaryPath,
+		"args":    reg.args,
 	}
 	doc["mcp_servers"] = servers
 
 	encoded, err := toml.Marshal(doc)
 	if err != nil {
-		return nil, fmt.Errorf("encode TOML config %s: %w", target, err)
+		return nil, registration{}, fmt.Errorf("encode TOML config %s: %w", target, err)
 	}
 	if len(encoded) > 0 && !bytes.HasSuffix(encoded, []byte("\n")) {
 		encoded = append(encoded, '\n')
 	}
-	return encoded, nil
+	return encoded, reg, nil
 }
 
-func patchCodexTOML(target, binaryPath string, uninstall, dryRun bool) (Result, error) {
-	if !uninstall {
-		encoded, err := prepareCodexTOMLInstall(target, binaryPath)
-		if err != nil {
-			return Result{}, err
-		}
-		if dryRun {
-			return Result{
-				Client: ClientCodex,
-				Status: statusDryRun,
-				Target: target,
-				Detail: fmt.Sprintf("would configure [mcp_servers.%s] in %s", mcpServerName, target),
-			}, nil
-		}
-		if err := writeConfigFileAtomic(target, encoded); err != nil {
-			return Result{}, err
-		}
-		return Result{
-			Client: ClientCodex,
-			Status: statusConfigured,
-			Target: target,
-			Detail: fmt.Sprintf("configured [mcp_servers.%s] (%s mcp)", mcpServerName, binaryPath),
-		}, nil
+// tomlServerArgs is jsonServerArgs for Codex's configuration.
+func tomlServerArgs(servers map[string]any) ([]string, error) {
+	entry, ok := servers[mcpServerName]
+	if !ok {
+		return nil, nil
 	}
+	table, ok := entry.(map[string]any)
+	if !ok {
+		return nil, errors.New("not a table")
+	}
+	raw, ok := table["args"].([]any)
+	if !ok && table["args"] != nil {
+		return nil, errors.New("args is not an array")
+	}
+	args := make([]string, len(raw))
+	for i, v := range raw {
+		if args[i], ok = v.(string); !ok {
+			return nil, errors.New("args holds something other than strings")
+		}
+	}
+	return args, nil
+}
 
+func uninstallCodexTOML(target string, dryRun bool) (Result, error) {
 	data, err := os.ReadFile(target)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

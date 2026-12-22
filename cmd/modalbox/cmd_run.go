@@ -110,7 +110,7 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.From, "from", "", "Start every sandbox from a box (snapshotted once), a saved snapshot, or a Modal image ID (im-...)")
 	f.StringVar(&opts.Image, "image", "", "Container image ref or Modal image ID (im-...) instead of the default image")
 	f.StringVarP(&opts.Profile, "profile", "p", "", "Machine profile: dev, lite, or gpu (default dev, or gpu with --gpu)")
-	f.StringVar(&opts.GPU, "gpu", "", gpuFlagHelp+"; per sandbox, implies --profile gpu")
+	f.StringVar(&opts.GPU, "gpu", "", types.GPUHelp+"; per sandbox, implies --profile gpu")
 	f.StringVar(&opts.Idle, "idle", "", "Idle timeout (gpu profile: 5m-10m, default 10m). UNVERIFIED: whether a long-running command counts as activity "+
 		"for Modal's idle timer has not been confirmed; if it does not, a gpu sandbox can be stopped mid-command after this long")
 	f.StringArrayVar(&opts.Secrets, "secret", nil, "Modal named secret to attach (repeatable)")

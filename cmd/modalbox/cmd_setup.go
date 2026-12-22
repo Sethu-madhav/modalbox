@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Sethu-madhav/modalbox/internal/mcp"
 	"github.com/Sethu-madhav/modalbox/internal/setup"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -21,6 +23,7 @@ func newSetupCmd() *cobra.Command {
 		dryRun        bool
 		configPath    string
 		sshConfigPath string
+		allowDirs     []string
 	)
 
 	clients := setup.SupportedClients()
@@ -32,8 +35,11 @@ func newSetupCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "setup <" + strings.Join(clientNames, "|") + ">",
 		Short: "Configure local AI and editor clients (MCP and SSH) for modalbox",
-		Long:  "Automatically installs or removes modalbox MCP server and OpenSSH configuration for Claude Desktop, Claude Code, Codex, Cursor, or all supported clients.",
-		Args:  cobra.ExactArgs(1),
+		Long: "Automatically installs or removes modalbox MCP server and OpenSSH configuration for Claude Desktop, Claude Code, Codex, Cursor, or all supported clients.\n\n" +
+			"Batch runs a client starts through MCP can use local files (inputs, env files, recipe files, collected outputs) only in directories the server allows: those given with " +
+			"--allow-dir, otherwise the directory the client starts the server in, and none if that is or contains your home directory, as with some desktop clients. " +
+			"Running setup again without --allow-dir keeps the directories registered before; with it, they are replaced; --uninstall removes them.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			out := cmd.OutOrStdout()
@@ -41,6 +47,17 @@ func newSetupCmd() *cobra.Command {
 			client, err := setup.ParseClientName(args[0])
 			if err != nil {
 				return err
+			}
+
+			var dirs []string
+			if len(allowDirs) > 0 {
+				if uninstall {
+					return errors.New("--allow-dir cannot be used with --uninstall")
+				}
+				// The server's own rule, so it accepts what is registered here.
+				if dirs, err = mcp.ResolveAllowedDirs(allowDirs); err != nil {
+					return err
+				}
 			}
 
 			cfg, err := types.LoadConfig()
@@ -86,6 +103,7 @@ func newSetupCmd() *cobra.Command {
 				KnownHostsPath: knownHostsPath,
 				ControlPath:    controlPath,
 				ForwardAgent:   cfg.ForwardAgent,
+				AllowDirs:      dirs,
 				Uninstall:      uninstall,
 				DryRun:         dryRun,
 			}
@@ -101,6 +119,7 @@ func newSetupCmd() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&uninstall, "uninstall", false, "Remove modalbox configuration from the target client(s)")
+	cmd.Flags().StringArrayVar(&allowDirs, "allow-dir", nil, "Directory whose files MCP runs may use as inputs and where they may write outputs (repeatable; default: keep those registered before, if any)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview planned changes without modifying files or running commands")
 	cmd.Flags().StringVar(&configPath, "config", "", "Override path to client config file (single client only)")
 	cmd.Flags().StringVar(&sshConfigPath, "ssh-config", "", "Override path to SSH config file (default ~/.ssh/config)")
@@ -122,5 +141,19 @@ func renderSetupResults(w io.Writer, results []setup.Result) error {
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", r.Client, r.Status, target, detail)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+
+	hint := false
+	for _, r := range results {
+		if r.Note != "" {
+			fmt.Fprintf(w, "Note: %s: %s.\n", r.Client, r.Note)
+		}
+		hint = hint || len(r.MCPArgs) == 1 // no --allow-dir
+	}
+	if hint {
+		fmt.Fprintln(w, "Hint: MCP runs can use local files only in the directory the client starts modalbox in, and none if that is / or your home directory; add --allow-dir DIR to allow one.")
+	}
+	return nil
 }

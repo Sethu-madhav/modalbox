@@ -13,6 +13,7 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/batch"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newRecipeCmd() *cobra.Command {
@@ -31,7 +32,7 @@ func newRecipeLsCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "ls",
-		Short: "List built-in recipes",
+		Short: "List built-in recipes and their licences",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			rs, err := recipe.Builtins()
@@ -122,7 +123,7 @@ func newRecipePrepareCmd() *cobra.Command {
 	f := cmd.Flags()
 	f.BoolVar(&opts.Rebuild, "rebuild", false, "Prepare again even if a usable snapshot exists, and replace it")
 	f.StringVarP(&opts.Profile, "profile", "p", "", "Machine profile instead of the recipe's: dev, lite, or gpu")
-	f.StringVar(&opts.GPU, "gpu", "", gpuFlagHelp+"; replaces the recipe's list")
+	f.StringVar(&opts.GPU, "gpu", "", types.GPUHelp+"; replaces the recipe's list")
 	f.StringVar(&opts.Image, "image", "", "Container image ref or Modal image ID (im-...) to run setup on, instead of the recipe's image")
 	f.StringVar(&opts.From, "from", "", "Saved snapshot, paused box, or Modal image ID (im-...) to run setup on, instead of the recipe's image")
 	f.StringArrayVar(&opts.Volumes, "volume", nil, "Mount a Modal Volume as <name>:</abs/path> (repeatable); replaces the recipe's volume at the same path")
@@ -158,10 +159,15 @@ func runRecipePrepare(ctx context.Context, deps runDeps, opts runOptions) error 
 	return err
 }
 
+func indentLines(text, indent string) string {
+	return indent + strings.ReplaceAll(text, "\n", "\n"+indent)
+}
+
 type recipeListEntry struct {
 	Name        string   `json:"name"`
 	Status      string   `json:"status"`
 	StatusNote  string   `json:"status_note"`
+	Licence     string   `json:"licence"`
 	Description string   `json:"description"`
 	Profile     string   `json:"profile"`
 	GPU         []string `json:"gpu,omitempty"`
@@ -174,7 +180,7 @@ func renderRecipeList(w io.Writer, rs []*recipe.Recipe, asJSON bool) error {
 	entries := make([]recipeListEntry, 0, len(rs))
 	for _, r := range rs {
 		entries = append(entries, recipeListEntry{
-			Name: r.Name, Status: r.Status, StatusNote: r.StatusNote, Description: r.Description,
+			Name: r.Name, Status: r.Status, StatusNote: r.StatusNote, Licence: r.LicenceNote(), Description: r.Description,
 			Profile: r.Box.Profile, GPU: r.Box.GPU, Ports: r.Box.Ports,
 			Service: r.Service != nil, Batch: r.Batch != nil,
 		})
@@ -195,6 +201,10 @@ func renderRecipeList(w io.Writer, rs []*recipe.Recipe, asJSON bool) error {
 	}
 	if err := tw.Flush(); err != nil {
 		return err
+	}
+	fmt.Fprintln(w, "\nLicences (read them before you use a recipe):")
+	for _, e := range entries {
+		fmt.Fprintf(w, "  %s:\n%s\n", e.Name, indentLines(e.Licence, "    "))
 	}
 	fmt.Fprintln(w, "\nUse: modalbox up <box> --recipe <name>, or modalbox run --recipe <name>    Print one: modalbox recipe show <name>")
 	return nil
