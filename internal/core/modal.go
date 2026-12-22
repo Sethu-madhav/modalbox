@@ -539,7 +539,7 @@ func (c *ModalClient) CheckAuth(ctx context.Context) error {
 // Persistent profiles (dev, lite) create sx-* persistent sandboxes and run the
 // one-time bootstrap exec. GPU profiles create V1 gVisor sandboxes that use
 // SnapshotFilesystem on pause.
-func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types.Box, error) {
+func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (created *types.Box, err error) {
 	if opts.AppName == "" && c.cfg != nil && c.cfg.AppName != "" {
 		opts.AppName = c.cfg.AppName
 	}
@@ -562,6 +562,15 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	if err != nil {
 		return nil, err
 	}
+
+	done := c.markCreating(ctx, resolved.Name)
+	defer func() {
+		if err != nil {
+			done()
+		} else {
+			time.AfterFunc(createRecordGrace, done)
+		}
+	}()
 
 	imgSpec := buildImageSpec(resolved)
 	c.noteImageUse(ctx, imgSpec.ImageID)
