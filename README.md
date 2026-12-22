@@ -31,18 +31,18 @@ Sandboxes are useful when:
 
 ## Install
 
-Build from a checkout. This needs Go 1.27.5 or newer and installs to `~/.local/bin/modalbox`:
-
-```bash
-git clone https://github.com/Sethu-madhav/modalbox.git && cd modalbox
-./scripts/install.sh           # -d DIR installs elsewhere; on Windows: .\scripts\install.ps1
-```
-
-The one-line installers download a published release and check its SHA-256. The only release so far, v0.1.0, predates `run`, `recipe`, `cost`, `reap` and `snapshot prune`, so they become useful for this README once a newer release exists. The same goes for `go install github.com/Sethu-madhav/modalbox/cmd/modalbox@latest`.
+The one-line installers download the latest [release](https://github.com/Sethu-madhav/modalbox/releases) for your system and check its SHA-256:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.sh | bash   # macOS, Linux
 irm https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.ps1 | iex          # Windows PowerShell
+```
+
+They install to `~/.local/bin/modalbox`, or `%LOCALAPPDATA%\modalbox\bin` on Windows. With Go 1.27.5 or newer you can also run `go install github.com/Sethu-madhav/modalbox/cmd/modalbox@latest`, or build from a checkout:
+
+```bash
+git clone https://github.com/Sethu-madhav/modalbox.git && cd modalbox
+./scripts/install.sh           # -d DIR installs elsewhere; on Windows: .\scripts\install.ps1
 ```
 
 After an update, restart `modalbox serve` and the clients that run `modalbox mcp`. Processes of an older version don't take part in all of the locking that keeps two modalbox processes from changing the same box at once.
