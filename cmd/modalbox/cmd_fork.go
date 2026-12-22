@@ -50,6 +50,9 @@ func newForkCmd() *cobra.Command {
 			"optionally runs the same command in every clone at the same time (as user dev, in the cloned repo directory), " +
 			"collects what each clone changed as a git patch with --collect, and then pauses (default with a command), keeps, " +
 			"or removes the clones.\n\n" +
+			"Ctrl-C and closing the terminal stop the commands and pause or remove the clones as --after says. A clone whose command had " +
+			"finished, but whose changes were not completely copied to --collect, is paused even with --after rm, and the summary shows " +
+			"how to copy or discard them.\n\n" +
 			"Every clone is tagged modalbox_run=<run id> and inherits the source box's own tags. The summary has a list-price cost " +
 			"estimate and the `modalbox cost` command that shows what Modal billed for the clones (persistent sx- sandboxes cannot " +
 			"carry tags and are missing there).",

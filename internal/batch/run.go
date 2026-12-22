@@ -243,6 +243,10 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		}
 	}
 
+	orphanHint := fmt.Sprintf(" Modal ends such a sandbox by itself after --max-runtime (%s).", opts.MaxRuntime)
+	if first.Profile != types.ProfileGPU {
+		orphanHint = fmt.Sprintf(" modalbox asked Modal to end such a sandbox after --max-runtime (%s), but cannot confirm that it does so for persistent ones.", opts.MaxRuntime)
+	}
 	r.fleet = &fanout.Fleet{
 		Deps:         deps.fleetDeps(),
 		Console:      console,
@@ -261,7 +265,7 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 			return detail
 		},
 		InterruptGrace: deps.InterruptGrace,
-		OrphanHint:     fmt.Sprintf(" Modal ends such a sandbox by itself after --max-runtime (%s).", opts.MaxRuntime),
+		OrphanHint:     orphanHint,
 		ReportKept:     true,
 	}
 
