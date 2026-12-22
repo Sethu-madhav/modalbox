@@ -31,7 +31,7 @@ func newInitBox(t *testing.T) *initBox {
 	}
 	b := &initBox{dir: t.TempDir(), bash: bash}
 	script := image.InitScript
-	for _, p := range []string{"/etc/modalbox", "/etc/ssh/", "/etc/profile.d", "/run/", "/usr/local/lib/modalbox", "/var/lock/modalbox", `"/var/log"`, "/home/dev"} {
+	for _, p := range []string{"/etc/modalbox", "/etc/ssh/", "/etc/profile.d", "/run/", "/usr/local/lib/modalbox", "/var/lock/modalbox", `"/var/log"`, "/var/log/modalbox-", "/home/dev"} {
 		quote := ""
 		if strings.HasPrefix(p, `"`) {
 			quote, p = `"`, strings.Trim(p, `"`)
@@ -45,6 +45,7 @@ func newInitBox(t *testing.T) *initBox {
 	b.write(t, "bin/chown", "#!/bin/sh\n")
 	b.write(t, "bin/sleep", "#!/bin/sh\n[ \"$1\" = infinity ] && set -- 600\nexec /bin/sleep \"$@\"\n")
 	b.write(t, "bin/su", "#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do case \"$1\" in -c) cmd=\"$2\"; shift 2 ;; *) shift ;; esac; done\nexec /bin/bash -c \"$cmd\"\n")
+	b.write(t, "bin/t3", "#!/bin/sh\nexec /bin/sleep 600\n")
 	// Like a generated service script: the work is done by a child process.
 	b.write(t, "usr/local/lib/modalbox/services/comfyui.sh", "#!/usr/bin/env bash\n/bin/sleep 600 &\necho $! > "+b.dir+"/service.pid\nwait\n")
 	return b

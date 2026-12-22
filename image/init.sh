@@ -683,17 +683,35 @@ ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 EOF
 }
 
+# Reports whether service $1 runs and was started with configuration $2.
+runs_with() {
+    pid_alive "${RUN_DIR}/$1.pid" && [ "$(cat "${RUN_DIR}/$1.conf" 2>/dev/null || true)" = "$2" ]
+}
+
+# Records configuration $2 for service $1. It can hold the auth token.
+save_conf() {
+    rm -f "${RUN_DIR}/$1.conf"
+    ( umask 077 && printf '%s\n' "$2" >"${RUN_DIR}/$1.conf" )
+}
+
 start_t3_service() {
     mkdir -p "$RUN_DIR"
     local proxy_pid_file="${RUN_DIR}/service-proxy.pid"
     local t3_pid_file="${RUN_DIR}/t3.pid"
-
-    if pid_alive "$proxy_pid_file"; then
-        return 0
-    fi
-
     local internal_port=$((MODALBOX_PORT + 1))
     local proxy_mode="fallback"
+    local proxy_conf="${MODALBOX_PORT} ${MODALBOX_AUTH_TOKEN}"
+
+    # Restarting the proxy ends the sessions that go through it, so it is only
+    # done if its token or port has changed. In a box cloned from a snapshot, PID 1
+    # starts it with the token of the source box, which must not open the clone.
+    if runs_with service-proxy "$proxy_conf"; then
+        return 0
+    fi
+    stop_services "$proxy_pid_file"
+    if ! runs_with t3 "$internal_port"; then
+        stop_services "$t3_pid_file"
+    fi
 
     if command -v t3 >/dev/null 2>&1; then
         proxy_mode="proxy"
@@ -708,9 +726,11 @@ start_t3_service() {
                     </dev/null >>/var/log/modalbox-t3.log 2>&1 &
             fi
             echo $! >"$t3_pid_file"
+            save_conf t3 "$internal_port"
         fi
     fi
 
+    save_conf service-proxy "$proxy_conf"
     if command -v node >/dev/null 2>&1; then
         local script_path="${RUN_DIR}/auth-proxy.js"
         write_node_proxy_script "$script_path"
@@ -782,20 +802,13 @@ process_tree() {
     done
 }
 
-# Stops services that run but are not enabled any more. A persistent sandbox gets
-# its configuration only after PID 1 has started, so by then PID 1 has already
-# started the services on record in the snapshot the sandbox was created from.
-stop_disabled_services() {
-    local pid_file name pid
+# Stops the services with the given pid files and everything they have started,
+# and waits until that is gone, so that a new one can take over their port.
+stop_services() {
+    local pid_file pid _i
     local pids=()
-    for pid_file in "${RUN_DIR}"/svc-*.pid "${RUN_DIR}/t3.pid" "${RUN_DIR}/service-proxy.pid"; do
-        case "$pid_file" in
-            */svc-*) name="${pid_file##*/svc-}"; name="${name%.pid}" ;;
-            *) name="t3" ;;
-        esac
-        if service_enabled "$name" || ! pid_alive "$pid_file"; then
-            continue
-        fi
+    for pid_file in "$@"; do
+        pid_alive "$pid_file" || continue
         for pid in $(process_tree "$(cat "$pid_file")"); do
             pids+=("$pid")
         done
@@ -804,7 +817,6 @@ stop_disabled_services() {
     [ "${#pids[@]}" -eq 0 ] && return 0
 
     kill -TERM "${pids[@]}" 2>/dev/null || true
-    local _i
     for _i in 1 2 3 4 5 6 7 8 9 10; do
         kill -0 "${pids[@]}" 2>/dev/null || break
         sleep 0.2
@@ -812,6 +824,26 @@ stop_disabled_services() {
     for pid in "${pids[@]}"; do
         kill -KILL "$pid" 2>/dev/null || true
     done
+    for _i in 1 2 3 4 5; do
+        kill -0 "${pids[@]}" 2>/dev/null || break
+        sleep 0.1
+    done
+}
+
+# Stops services that run but are not enabled any more. A persistent sandbox gets
+# its configuration only after PID 1 has started, so by then PID 1 has already
+# started the services on record in the snapshot the sandbox was created from.
+stop_disabled_services() {
+    local pid_file name
+    local unwanted=()
+    for pid_file in "${RUN_DIR}"/svc-*.pid "${RUN_DIR}/t3.pid" "${RUN_DIR}/service-proxy.pid"; do
+        case "$pid_file" in
+            */svc-*) name="${pid_file##*/svc-}"; name="${name%.pid}" ;;
+            *) name="t3" ;;
+        esac
+        service_enabled "$name" || unwanted+=("$pid_file")
+    done
+    [ "${#unwanted[@]}" -eq 0 ] || stop_services "${unwanted[@]}"
 }
 
 setup_ssh
@@ -836,19 +868,32 @@ mkdir -p "$RUN_DIR"
 # files here are left over from the filesystem this sandbox was created from
 # (a GPU wake recreates the box from a snapshot); their pids could now belong
 # to unrelated processes and make pid_alive skip a service.
-rm -f "${RUN_DIR}"/*.pid
+rm -f "${RUN_DIR}"/*.pid "${RUN_DIR}"/*.conf
 
 SLEEP_PID=""
 SHOULD_EXIT=0
 
+# A SIGUSR1 can arrive while services are being started or stopped. Handling it
+# there and then could leave a process that no pid file knows, such as a proxy
+# with an old token, so it is handled right after.
+BUSY=1
+RELOAD_PENDING=0
+
 handle_reload() {
-    MODALBOX_AUTH_TOKEN=""
-    MODALBOX_SERVICES=""
-    MODALBOX_PORT=""
-    MODALBOX_RUNTIME=""
-    load_config
-    stop_disabled_services || true
-    start_enabled_services || true
+    RELOAD_PENDING=1
+    [ "$BUSY" -eq 0 ] || return 0
+    while [ "$RELOAD_PENDING" -eq 1 ]; do
+        BUSY=1
+        RELOAD_PENDING=0
+        MODALBOX_AUTH_TOKEN=""
+        MODALBOX_SERVICES=""
+        MODALBOX_PORT=""
+        MODALBOX_RUNTIME=""
+        load_config
+        stop_disabled_services || true
+        start_enabled_services || true
+        BUSY=0
+    done
 }
 
 handle_term() {
@@ -895,6 +940,10 @@ echo $$ >"${RUN_DIR}/init.pid"
 
 load_config
 start_enabled_services
+BUSY=0
+if [ "$RELOAD_PENDING" -eq 1 ]; then
+    handle_reload
+fi
 
 while [ "$SHOULD_EXIT" -eq 0 ]; do
     if [ -z "$SLEEP_PID" ] || ! kill -0 "$SLEEP_PID" 2>/dev/null; then
