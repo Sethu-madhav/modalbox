@@ -676,6 +676,31 @@ func TestRunCollectSkipsEscapingLinks(t *testing.T) {
 	}
 }
 
+// The healthy worker has nothing left to do when the last item's sandbox turns
+// out to be broken before the command could start.
+func TestRunHealthyWorkerWaitsForItemThatHasNotStarted(t *testing.T) {
+	h := newRunHarness(t)
+	h.lc.execErr = func(box *types.Box, argv []string) error {
+		line := strings.Join(argv, " ")
+		if box.Name == "run-abc123-0" && (strings.Contains(line, "item-marker") || line == "true") {
+			time.Sleep(300 * time.Millisecond)
+			return errors.New("sandbox sb-dead has terminated")
+		}
+		return nil
+	}
+	err := runRun(context.Background(), h.deps(), runOptions{
+		Count: 2, Parallel: 2, Items: []string{"a", "b"}, Command: []string{"echo", "item-marker {}"},
+	})
+	if err == nil || strings.Contains(err.Error(), "item #") {
+		t.Errorf("error = %v; only the broken sandbox is a problem, both items can be done", err)
+	}
+	for _, it := range []string{"a", "b"} {
+		if !strings.Contains(h.out.String(), "item-marker "+it) {
+			t.Errorf("item %s never ran:\n%s", it, h.errOut.String())
+		}
+	}
+}
+
 func TestRunRetiresBrokenSandboxAndHandsItemsBack(t *testing.T) {
 	h := newRunHarness(t)
 	// run-abc123-0 dies right after its first item command: every later exec

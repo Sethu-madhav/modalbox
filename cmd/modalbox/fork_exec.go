@@ -129,7 +129,7 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 
 	console.Progressf("[%s] running in %s", c.Name, workdir)
 	start := time.Now()
-	code, started, err := fanout.StreamCommand(ctx, lc, c.Box, core.DevArgv(workdir, opts.Command), env, opts.Timeout, stdoutW, stderrW)
+	code, started, err := fanout.StreamCommand(ctx, lc, c.Box, core.DevArgv(workdir, opts.Command), env, opts.Timeout, nil, stdoutW, stderrW)
 	c.ran = started
 	c.DurationMS = time.Since(start).Milliseconds()
 	switch {

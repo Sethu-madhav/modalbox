@@ -542,7 +542,7 @@ func (r *runner) runOnce(ctx context.Context, s *Sandbox) {
 	r.console.Progressf("[%s] running in %s", s.Name, r.opts.Workdir)
 	start := time.Now()
 	code, started, err := fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, r.opts.Command),
-		r.baseEnv(s), r.opts.Timeout, r.console.LiveWriter(s.Name), r.console.StderrWriter(s.Name))
+		r.baseEnv(s), r.opts.Timeout, nil, r.console.LiveWriter(s.Name), r.console.StderrWriter(s.Name))
 	s.Ran = started
 	s.DurationMS = time.Since(start).Milliseconds()
 	if err != nil {
@@ -596,7 +596,7 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 			}
 			r.console.Progressf("[%s] item %q", label, it.Value)
 			code, started, err = fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, argv),
-				env, r.opts.Timeout, r.console.LiveWriter(label), r.console.StderrWriter(label))
+				env, r.opts.Timeout, func() { q.Started(it) }, r.console.LiveWriter(label), r.console.StderrWriter(label))
 		}
 		att.DurationMS = time.Since(start).Milliseconds()
 

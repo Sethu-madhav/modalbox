@@ -48,8 +48,9 @@ func CheckTimeout(d time.Duration) error {
 // whether the remote process was launched. A non-nil error means no exit code
 // is known (timeout, interrupt, or transport failure); for an interrupt its
 // text is ErrInterrupted. The output is for people to follow along: when some of
-// it is lost a line in stderrW says so, and the exit code still counts.
-func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, stdoutW, stderrW io.WriteCloser) (code int, started bool, err error) {
+// it is lost a line in stderrW says so, and the exit code still counts. onStart,
+// if not nil, is called as soon as the remote process is launched.
+func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, onStart func(), stdoutW, stderrW io.WriteCloser) (code int, started bool, err error) {
 	defer stdoutW.Close()
 	defer stderrW.Close()
 
@@ -70,6 +71,9 @@ func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box
 		return -1, false, fmt.Errorf("start command: %w", err)
 	}
 
+	if onStart != nil {
+		onStart()
+	}
 	res := waitDrained(cctx, pipes, nil, stdoutW, stderrW, OutputDrainGrace)
 	if res.stdoutErr != nil && !res.cut && cctx.Err() == nil {
 		fmt.Fprintf(stderrW, "(modalbox lost part of this command's output: %v)\n", res.stdoutErr)
