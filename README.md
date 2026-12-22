@@ -150,7 +150,7 @@ modalbox bench                                  # batched; the variable also tak
 
 ## Benchmark
 
-`modalbox bench` times what a user waits for, on real, billed `bench-<hex>` boxes that it removes afterwards. The defaults are 3 runs, the `lite` profile and an 8 MiB payload. This is an excerpt from one such run, on one machine on one day, in a workspace without persistent sandboxes. **It predates the upload batching described above.**
+`modalbox bench` times what a user waits for, on real, billed `bench-<hex>` boxes that it removes afterwards. If you interrupt it while a box is waking, it lets the wake finish first (up to 30 seconds), so that the new sandbox can be removed too. The defaults are 3 runs, the `lite` profile and an 8 MiB payload. This is an excerpt from one such run, on one machine on one day, in a workspace without persistent sandboxes. **It predates the upload batching described above.**
 
 ```text
 PHASE                         N   MEDIAN  P90    MIN    MAX    MIB/S

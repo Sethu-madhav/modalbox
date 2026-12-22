@@ -22,6 +22,7 @@ const (
 	DefaultRTTSamples     = 20
 	DefaultPayloadBytes   = 8 << 20
 	DefaultIdle           = 5 * time.Minute
+	DefaultWakeGrace      = 30 * time.Second
 
 	// BoxNamePrefix prefixes every box the benchmark creates.
 	BoxNamePrefix = "bench-"
@@ -46,6 +47,10 @@ type Options struct {
 	PayloadBytes   int64
 	Warmup         bool
 
+	// WakeGrace is how long a wake that is already in flight may keep running
+	// after the benchmark is interrupted (see runner.wakeContext).
+	WakeGrace time.Duration
+
 	// ModalboxVersion is copied into the report.
 	ModalboxVersion string
 }
@@ -69,6 +74,9 @@ func (o Options) withDefaults() Options {
 	if o.RTTSamples == 0 {
 		o.RTTSamples = DefaultRTTSamples
 	}
+	if o.WakeGrace == 0 {
+		o.WakeGrace = DefaultWakeGrace
+	}
 	return o
 }
 
@@ -87,6 +95,9 @@ func (o Options) Validate() error {
 	}
 	if o.IdleSecs < 0 {
 		return fmt.Errorf("%w: idle timeout must be positive", types.ErrInvalidConfig)
+	}
+	if o.WakeGrace < 0 {
+		return fmt.Errorf("%w: wake grace must not be negative", types.ErrInvalidConfig)
 	}
 	_, err := o.resolveCreateOpts(BoxNamePrefix+"000000", "")
 	return err

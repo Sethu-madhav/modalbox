@@ -190,6 +190,7 @@ type fakeLifecycle struct {
 	authErr      error
 	createErr    error // returned together with a box (a half-created sandbox)
 	pauseErr     error
+	onPause      func() // runs when Pause is called
 	terminateErr error
 	terminates   []terminateCall
 }
@@ -233,6 +234,9 @@ func (f *fakeLifecycle) EnsureRunning(_ context.Context, box *types.Box) (*types
 
 func (f *fakeLifecycle) Pause(ctx context.Context, box *types.Box) (*types.Box, error) {
 	f.log.add("lc.Pause %s %s", box.Name, box.SandboxID)
+	if f.onPause != nil {
+		f.onPause()
+	}
 	timing.FromContext(ctx).Add("pause.rpc", msd(700))
 	if f.pauseErr != nil {
 		return nil, f.pauseErr
@@ -282,11 +286,14 @@ type fakeDriver struct {
 	mux    bool
 	failOn map[string]error // op name -> error
 	// hook runs at the start of every op; it may cancel contexts or panic.
-	hook    func(op string, n int)
-	calls   map[string]int
-	remote  map[string][]byte
-	corrupt bool
-	master  string
+	hook func(op string, n int)
+	// hangWake makes the wake connect block until its context ends, like a
+	// wake that never finishes.
+	hangWake bool
+	calls    map[string]int
+	remote   map[string][]byte
+	corrupt  bool
+	master   string
 }
 
 func newFakeDriver(log *eventLog, store *fakeStore) *fakeDriver {
@@ -320,6 +327,9 @@ func (d *fakeDriver) Connect(ctx context.Context, host string) (time.Duration, [
 	if box.Status == types.StatusPaused {
 		if err := d.begin("Connect.wake"); err != nil {
 			return 0, nil, err
+		}
+		if d.hangWake {
+			<-ctx.Done()
 		}
 		if ctx.Err() != nil {
 			return 0, nil, ctx.Err()
