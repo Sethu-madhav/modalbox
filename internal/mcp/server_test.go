@@ -241,6 +241,7 @@ type mockLifecycle struct {
 	snapshotF      func(ctx context.Context, box *types.Box) (string, error)
 	execStreamF    func(ctx context.Context, box *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error)
 	refreshStatus  types.BoxStatus
+	refreshF       func(box *types.Box) types.BoxStatus
 	execCmds       [][]string
 	execOpts       []*types.ExecOpts
 	execStdout     string
@@ -369,6 +370,9 @@ func (m *mockLifecycle) RefreshStatus(_ context.Context, box *types.Box) (types.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.refreshCalls++
+	if m.refreshF != nil {
+		return m.refreshF(box), nil
+	}
 	if m.refreshStatus != "" {
 		return m.refreshStatus, nil
 	}
@@ -1747,5 +1751,61 @@ func TestMCPSnapshotWarnsAboutOlderState(t *testing.T) {
 		if got := strings.Contains(res.Content[0].Text, "im-first was taken before that"); res.IsError || got != (name == "stopped") {
 			t.Errorf("%s: %s", name, res.Content[0].Text)
 		}
+	}
+}
+
+func TestMCPListAndStatusWarnAboutSnapshots(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	lc := &mockLifecycle{}
+	srv := NewServerWithOptions(store, lc, nil)
+	soon := time.Now().Add(24 * time.Hour)
+	paused := func(name, image string, expires time.Time) *types.Box {
+		return &types.Box{
+			Name: name, SandboxID: "sb-" + name, Profile: types.ProfileGPU, Status: types.StatusPaused, SnapshotImageID: image,
+			SnapshotInfo: &types.ImageInfo{ImageID: image, Kind: types.ImageKindPause, SandboxID: "sb-" + name, ExpiresAt: expires},
+		}
+	}
+	running := paused("running", "im-r", soon)
+	running.Status = types.StatusRunning
+	for _, b := range []*types.Box{paused("expiring", "im-e", soon), paused("fresh", "im-f", soon.AddDate(0, 1, 0)), running} {
+		if err := store.CreateBox(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.CreateSnapshot(ctx, &types.Snapshot{ID: "label", ImageID: "im-s", BoxName: "running", CreatedAt: time.Now(), ImageInfo: &types.ImageInfo{ImageID: "im-s", ExpiresAt: soon}}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"expiring": "its pause snapshot im-e expires on", "fresh": "", "running": `saved snapshot "label" expires on`}
+	check := func(tool string, b boxSummary) {
+		t.Helper()
+		got := strings.Join(b.Warnings, "\n")
+		if w := want[b.Name]; (w == "") != (got == "") || !strings.Contains(got, w) || len(b.Warnings) > 1 {
+			t.Errorf("%s: %s: warnings %q, want %q", tool, b.Name, got, w)
+		}
+	}
+
+	var list []boxSummary
+	if err := json.Unmarshal([]byte(srv.callTool(ctx, "modalbox_list", nil).Content[0].Text), &list); err != nil || len(list) != len(want) {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	for _, b := range list {
+		check("list", b)
+		var out statusOutput
+		if err := json.Unmarshal([]byte(srv.callTool(ctx, "modalbox_status", json.RawMessage(`{"name":"`+b.Name+`"}`)).Content[0].Text), &out); err != nil {
+			t.Fatal(err)
+		}
+		check("status", out.Box)
+	}
+
+	// The refresh finds that the sandbox stopped and records its last snapshot.
+	lc.refreshF = func(box *types.Box) types.BoxStatus {
+		if err := store.UpdateBox(ctx, paused("running", "im-exit", soon)); err != nil {
+			t.Error(err)
+		}
+		return types.StatusPaused
+	}
+	if text := srv.callTool(ctx, "modalbox_status", json.RawMessage(`{"name":"running"}`)).Content[0].Text; !strings.Contains(text, "its pause snapshot im-exit expires on") {
+		t.Errorf("status after refresh: %s", text)
 	}
 }

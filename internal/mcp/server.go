@@ -805,9 +805,20 @@ func (s *Server) toolList(ctx context.Context) toolCallResult {
 	if err != nil {
 		return toolErrorResult(fmt.Sprintf("list boxes: %v", err))
 	}
+	snaps, err := s.store.ListSnapshots(ctx, "")
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("list snapshots: %v", err))
+	}
+	ofBox := map[string][]*types.Snapshot{}
+	for _, snap := range snaps {
+		ofBox[snap.BoxName] = append(ofBox[snap.BoxName], snap)
+	}
+	now := time.Now()
 	summaries := make([]boxSummary, 0, len(boxes))
 	for _, b := range boxes {
-		summaries = append(summaries, s.summarizeBox(b))
+		summary := s.summarizeBox(b)
+		summary.Warnings = append(summary.Warnings, types.SnapshotWarnings([]*types.Box{b}, ofBox[b.Name], now)...)
+		summaries = append(summaries, summary)
 	}
 	return toolJSONResult(summaries)
 }
@@ -1301,6 +1312,10 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 			return toolErrorResult(fmt.Sprintf("persist status for box %q: %v", name, err))
 		}
 	}
+	// A refresh can also record a new snapshot for the box.
+	if latest, err := s.store.GetBox(ctx, name); err == nil {
+		box = latest
+	}
 
 	limit := args.EventLimit
 	if limit <= 0 {
@@ -1314,7 +1329,13 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 		events = []*types.Event{}
 	}
 
+	snaps, err := s.store.ListSnapshots(ctx, box.Name)
+	if err != nil {
+		return toolErrorResult(fmt.Sprintf("list snapshots of box %q: %v", name, err))
+	}
+
 	summary := s.summarizeBox(box)
+	summary.Warnings = append(summary.Warnings, types.SnapshotWarnings([]*types.Box{box}, snaps, time.Now())...)
 	return toolJSONResult(statusOutput{
 		Box:      summary,
 		Events:   events,
