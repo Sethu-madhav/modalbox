@@ -134,6 +134,15 @@ func newRunCmd() *cobra.Command {
 	return cmd
 }
 
+// refuseHubClient returns an error if this CLI has no Modal credentials of its
+// own because it is configured to use a hub.
+func refuseHubClient(cfg *types.Config, what string) error {
+	if strings.TrimSpace(cfg.HubURL) == "" {
+		return nil
+	}
+	return fmt.Errorf("%s needs local Modal credentials, but this CLI is configured as a secondary hub client (%s); run it on the hub host", what, cfg.HubURL)
+}
+
 // openBatchDeps opens local state and the Modal client for `run` and `recipe
 // prepare`. close must be called when err is nil.
 func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll func(), err error) {
@@ -141,8 +150,8 @@ func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll f
 	if err != nil {
 		return deps, nil, err
 	}
-	if strings.TrimSpace(cfg.HubURL) != "" {
-		return deps, nil, fmt.Errorf("`modalbox %s` needs local Modal credentials, but this CLI is configured as a secondary hub client (%s); run it on the hub host", name, cfg.HubURL)
+	if err := refuseHubClient(cfg, "`modalbox "+name+"`"); err != nil {
+		return deps, nil, err
 	}
 	st, err := openLocalStore()
 	if err != nil {
@@ -158,24 +167,32 @@ func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll f
 		_ = st.Close()
 		return deps, nil, err
 	}
+	deps = newBatchDeps(cfg, st, lifecycle)
+	deps.BaseOpts.SSHPubKey = pubKey
+	deps.Out, deps.ErrOut = cmd.OutOrStdout(), cmd.ErrOrStderr()
+	return deps, func() { lifecycle.Close(); _ = st.Close() }, nil
+}
+
+// newBatchDeps is what every way of starting a run has in common: `run`,
+// `recipe prepare` and the MCP server. The caller sets BaseOpts.SSHPubKey and
+// the writers. It must stay the only place that sets Workspace, or recipe
+// snapshots prepared one way would not be found another way.
+func newBatchDeps(cfg *types.Config, st types.Store, lifecycle types.LifecycleClient) batch.Deps {
 	// A Modal token belongs to one workspace, so its public id tells
 	// workspaces apart.
 	workspace := ""
 	if creds, err := core.ResolveCredentials(cfg); err == nil {
 		workspace = creds.TokenID + "/" + creds.Environment
 	}
-	deps = batch.Deps{
+	return batch.Deps{
 		Store:     st,
 		Lifecycle: lifecycle,
 		BaseOpts: types.CreateOpts{
 			AppName:          cfg.AppName,
-			SSHPubKey:        pubKey,
 			Image:            cfg.DefaultImage,
 			InitScript:       image.InitScript,
 			DockerLazyScript: image.DockerLazyScript,
 		},
-		Out:       cmd.OutOrStdout(),
-		ErrOut:    cmd.ErrOrStderr(),
 		Workspace: workspace,
 		Pause: func(ctx context.Context, b *types.Box) (*types.Box, error) {
 			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
@@ -186,7 +203,6 @@ func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll f
 			return removeLocalBox(ctx, b, st, lifecycle, false, errOut)
 		},
 	}
-	return deps, func() { lifecycle.Close(); _ = st.Close() }, nil
 }
 
 // runRun runs opts and prints the summary, also when the run had problems.
