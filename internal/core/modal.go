@@ -316,6 +316,14 @@ func WithLockDir(dir string) ModalOption {
 	}
 }
 
+// WithWaitNotice makes the client call notify, possibly from another goroutine,
+// when an operation has been waiting for a while because the box is busy.
+func WithWaitNotice(notify func(msg string)) ModalOption {
+	return func(c *ModalClient) {
+		c.onWait = notify
+	}
+}
+
 // WithDisableFileLock disables cross-process advisory file locking and falls
 // back to in-process per-box mutex serialization only.
 func WithDisableFileLock() ModalOption {
@@ -357,6 +365,7 @@ type ModalClient struct {
 	store            types.Store
 	lockDir          string
 	disableFileLock  bool
+	onWait           func(msg string)
 
 	backendMu sync.Mutex
 	backend   sandboxBackend
@@ -446,6 +455,11 @@ func (c *ModalClient) ensureBackend() (sandboxBackend, error) {
 // lockBox serializes work on a box in this process and across processes. The
 // holder can be taking a long snapshot, so waiting ends when ctx does.
 func (c *ModalClient) lockBox(ctx context.Context, key string) (func(), error) {
+	defer c.announceWait(key)()
+	return c.lockBoxQuietly(ctx, key)
+}
+
+func (c *ModalClient) lockBoxQuietly(ctx context.Context, key string) (func(), error) {
 	if key == "" {
 		key = "_default"
 	}
@@ -1019,9 +1033,9 @@ func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, acceptO
 		return nil, fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, box.Name)
 	}
 
-	unlock, err := c.lockBox(ctx, boxLockKey(box))
-	if err != nil {
-		return nil, err
+	running, unlock, err := c.lockToWake(ctx, box)
+	if running != nil || err != nil {
+		return running, err
 	}
 	defer unlock()
 
@@ -1600,7 +1614,9 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 	}
 
 	requestedAt := time.Now().UTC()
+	done := c.markSnapshotting(ctx, boxLockKey(cur))
 	imgID, err := sb.SnapshotFilesystem(ctx, ttl)
+	done()
 	if err != nil {
 		return "", fmt.Errorf("snapshot sandbox %s: %w", cur.SandboxID, err)
 	}
@@ -1637,7 +1653,9 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 	}
 
 	requestedAt := time.Now().UTC()
+	done := c.markSnapshotting(ctx, boxLockKey(cur))
 	imgID, err := sb.SnapshotFilesystem(ctx, ttl)
+	done()
 	if err != nil {
 		if isSandboxPausedError(err) {
 			boxHint := cur.Name

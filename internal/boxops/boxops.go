@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,6 +114,17 @@ func PersistCreated(ctx context.Context, st types.Store, lifecycle types.Lifecyc
 	}
 	_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
 	return nil
+}
+
+// SaveWoken records updated, which EnsureRunning returned for before. If only its
+// activity is new, nothing else is written: while the box runs, another process
+// can be saving a snapshot of it, which writing all of updated could undo.
+func SaveWoken(ctx context.Context, st types.Store, before types.Box, updated *types.Box) error {
+	if before.SandboxID == updated.SandboxID && before.Status == updated.Status &&
+		before.TunnelURL == updated.TunnelURL && maps.Equal(before.TunnelURLs, updated.TunnelURLs) {
+		return st.UpdateBoxStatus(ctx, updated.Name, updated.Status, updated.LastActiveAt)
+	}
+	return st.UpdateBox(ctx, updated)
 }
 
 // Pause parks the box at $0 and records it as paused. A caller whose user may

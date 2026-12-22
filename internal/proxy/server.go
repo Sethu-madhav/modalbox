@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -809,6 +810,7 @@ func (s *Server) ensureBoxRunning(ctx context.Context, box *types.Box, detail st
 	wakeCtx, cancel := context.WithTimeout(ctx, s.wakeTimeout)
 	defer cancel()
 
+	before := *box
 	updated, err := s.lifecycle.EnsureRunning(wakeCtx, box)
 	if err != nil {
 		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("wake failed: %v", err))
@@ -821,7 +823,7 @@ func (s *Server) ensureBoxRunning(ctx context.Context, box *types.Box, detail st
 		updated.Status = types.StatusRunning
 	}
 	updated.LastActiveAt = time.Now().UTC()
-	if err := s.store.UpdateBox(ctx, updated); err != nil {
+	if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
 		return nil, fmt.Errorf("persist woken box: %w", err)
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, detail)

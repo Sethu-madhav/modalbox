@@ -151,3 +151,37 @@ func TestForgetKeepsTheRecordOfANewerSandbox(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestSaveWokenKeepsASnapshotSavedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	box := &types.Box{Name: "b", SandboxID: "sb-1", AuthToken: "1", TunnelURL: "u", Status: types.StatusRunning, SnapshotImageID: "im-old"}
+	if err := st.CreateBox(ctx, box); err != nil {
+		t.Fatal(err)
+	}
+	snapshotted := *box
+	snapshotted.SnapshotImageID = "im-new"
+	if err := st.UpdateBox(ctx, &snapshotted); err != nil {
+		t.Fatal(err)
+	}
+	active := *box
+	active.LastActiveAt = time.Now().Add(time.Hour)
+	if err := SaveWoken(ctx, st, *box, &active); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetBox(ctx, "b"); err != nil || got.SnapshotImageID != "im-new" || !got.LastActiveAt.Equal(active.LastActiveAt) {
+		t.Errorf("record = %+v, %v", got, err)
+	}
+	woken := *box
+	woken.SandboxID = "sb-2"
+	if err := SaveWoken(ctx, st, *box, &woken); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetBox(ctx, "b"); err != nil || got.SandboxID != "sb-2" {
+		t.Errorf("record = %+v, %v", got, err)
+	}
+}
