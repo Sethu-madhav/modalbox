@@ -71,6 +71,12 @@ type Member struct {
 	// refused them.
 	TagsRejected bool
 
+	// Unsaved is set when results could not be copied and are only in the
+	// sandbox. --after then pauses it instead of removing it.
+	Unsaved *Unsaved
+	// LostOutput replaces Unsaved if the sandbox was removed all the same.
+	LostOutput *Unsaved
+
 	afterDone bool
 }
 
@@ -91,13 +97,16 @@ type Deps struct {
 	// so nothing keeps billing without a local record, and return an error
 	// wrapping types.ErrSandboxLeftRunning if it could not.
 	Persist func(ctx context.Context, box *types.Box, detail string, errOut io.Writer) error
-	// Pause parks a sandbox at $0 and records it as paused.
+	// Pause parks a sandbox at $0 and records it as paused. The error is or
+	// wraps ErrAlreadyRemoved if somebody else has removed it.
 	Pause func(ctx context.Context, box *types.Box) (*types.Box, error)
 	// Remove terminates a sandbox and deletes its local record.
 	Remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
 	// AfterTimeout bounds --after for each sandbox (default
 	// DefaultAfterTimeout). A pause gets at least types.PauseTimeout.
 	AfterTimeout time.Duration
+	// Live, if not nil, is kept up to date.
+	Live *Live
 }
 
 // Fleet creates a set of members in parallel and applies --after to them.
@@ -185,6 +194,14 @@ func (f *Fleet) Create(ctx context.Context, ready func(m *Member)) {
 
 func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 	f.Console.Progressf("[%s] creating %s...", m.Name, f.CreatingNote)
+	f.Live.set(m.Name, doingCreate)
+	defer func() {
+		if m.Created() {
+			f.Live.set(m.Name, doingWork)
+		} else {
+			f.Live.ended(m.Name)
+		}
+	}()
 
 	box, err := f.Lifecycle.Create(createCtx, m.Opts)
 	if err == nil && box == nil {
@@ -232,14 +249,20 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 // --after applied yet (see ApplyAfterOne). It uses a context detached from ctx
 // (bounded per sandbox by AfterTimeout) so Ctrl-C during the run still parks or removes
 // the sandboxes instead of leaving them billing.
+//
+// A member with Unsaved results is paused instead of removed, and the user is
+// told where its results are.
 func (f *Fleet) ApplyAfter(ctx context.Context, after string) {
-	if after == AfterKeep {
-		return
-	}
 	sem := make(chan struct{}, max(f.Parallel, 1))
 	var wg sync.WaitGroup
 	for _, m := range f.Members {
-		if !m.Created() || m.afterDone {
+		if !m.needsAfter(after) {
+			continue
+		}
+		if m.Unsaved != nil {
+			// Not counted as one of f.Parallel: saving a disk can take many
+			// minutes, in which the others should not go on billing.
+			wg.Go(func() { f.applyAfter(ctx, m, after) })
 			continue
 		}
 		wg.Go(func() {
@@ -255,20 +278,51 @@ func (f *Fleet) ApplyAfter(ctx context.Context, after string) {
 // context detached from ctx), so a sandbox whose work is done stops billing
 // without waiting for the rest of the fleet. ApplyAfter skips it afterwards.
 func (f *Fleet) ApplyAfterOne(ctx context.Context, m *Member, after string) {
-	if after == AfterKeep || !m.Created() || m.afterDone {
-		return
+	if m.needsAfter(after) {
+		f.applyAfter(ctx, m, after)
 	}
-	f.applyAfter(ctx, m, after)
+}
+
+func (m *Member) needsAfter(after string) bool {
+	return m.Created() && !m.afterDone && (after != AfterKeep || m.Unsaved != nil)
 }
 
 func (f *Fleet) applyAfter(ctx context.Context, m *Member, after string) {
 	m.afterDone = true
+	u := m.Unsaved
+	if u == nil {
+		f.end(ctx, m, after)
+		return
+	}
+	f.Live.Hold(m.Name, u)
+	action := AfterUnsaved(after)
+	if action == AfterPause {
+		f.Console.Progressf("[%s] pausing the sandbox, because it has the only copy of %s. Saving a large disk can take many minutes.", m.Name, u.what())
+	}
+	f.end(ctx, m, action)
+	if m.Status == StateRemoved {
+		m.Unsaved, m.LostOutput = nil, u
+		f.Console.Progressf("[%s] %s is lost: the sandbox was removed before it could be paused", m.Name, u.what())
+		return
+	}
+	f.Console.ReportUnsaved(m, u, after)
+}
+
+// end pauses or removes m.
+func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.afterTimeout(after))
 	defer cancel()
 	switch after {
 	case AfterPause:
+		f.Live.set(m.Name, doingPause)
 		updated, err := f.Pause(actx, m.Box)
+		if errors.Is(err, ErrAlreadyRemoved) {
+			m.Status, m.EndedAt = StateRemoved, time.Now()
+			f.Live.ended(m.Name)
+			return
+		}
 		if err != nil {
+			f.Live.set(m.Name, doingPauseError)
 			m.Status = StatePauseFailed
 			m.AfterError = err.Error()
 			f.Console.Progressf("[%s] pause failed: %v", m.Name, err)
@@ -280,16 +334,20 @@ func (f *Fleet) applyAfter(ctx context.Context, m *Member, after string) {
 				m.SandboxID = updated.SandboxID
 			}
 		}
+		f.Live.ended(m.Name)
 		m.Status = StatePaused
 		m.EndedAt = time.Now()
 		f.Console.Progressf("[%s] paused ($0/hr)", m.Name)
 	case AfterRm:
+		f.Live.set(m.Name, doingRemove)
 		if err := f.Remove(actx, m.Box, f.Console.ErrWriter()); err != nil {
+			f.Live.set(m.Name, doingRemoveError)
 			m.Status = StateRmFailed
 			m.AfterError = err.Error()
 			f.Console.Progressf("[%s] rm failed: %v", m.Name, err)
 			return
 		}
+		f.Live.ended(m.Name)
 		m.Status = StateRemoved
 		m.EndedAt = time.Now()
 		f.Console.Progressf("[%s] removed", m.Name)

@@ -129,7 +129,7 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 
 	console.Progressf("[%s] running in %s", c.Name, workdir)
 	start := time.Now()
-	code, started, err := fanout.StreamCommand(ctx, lc, c.Box, core.DevArgv(workdir, opts.Command), env, opts.Timeout, nil, stdoutW, stderrW)
+	code, started, err := fanout.StreamCommand(ctx, lc, c.Box, core.DevArgv(workdir, opts.Command), env, opts.Timeout, fanout.Hooks{}, stdoutW, stderrW)
 	c.ran = started
 	c.DurationMS = time.Since(start).Milliseconds()
 	switch {
@@ -141,13 +141,7 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 		console.Progressf("[%s] %s", c.Name, c.CommandError)
 	}
 
-	if opts.CollectDir == "" || !started {
-		return
-	}
-	if ctx.Err() != nil {
-		if err == nil { // the command was done, so this is what got lost
-			c.CollectError = forkErrInterrupted
-		}
+	if opts.CollectDir == "" || !started || fanout.IsInterrupted(err) {
 		return
 	}
 	if c.BaseCommit == "" {
@@ -166,6 +160,9 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 	err = fanout.RetryTransfer(ctx, deps.CollectBackoff, func(err error, wait time.Duration) {
 		console.Progressf("[%s] copying the changes failed (%v); trying again in %s", c.Name, err, wait)
 	}, func() (err error) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		cctx, cancel := context.WithTimeout(ctx, forkCollectTimeout)
 		defer cancel()
 		patch, stat, err = forkCollect(cctx, lc, c.Box, workdir, diffBase, opts.CollectDir, c.Name)
@@ -175,14 +172,14 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 		return err
 	})
 	switch {
-	case err != nil && ctx.Err() != nil:
-		c.CollectError = forkErrInterrupted
-		console.Progressf("[%s] collect failed: %s", c.Name, c.CollectError)
 	case err != nil:
 		c.CollectError = err.Error()
-		console.Progressf("[%s] collect failed: %v", c.Name, err)
+		if ctx.Err() != nil && !fanout.IsPermanent(err) {
+			c.CollectError = forkErrInterrupted
+		}
+		console.Progressf("[%s] collect failed: %s", c.Name, c.CollectError)
 		c.Unsaved = fanout.NewUnsaved(c.Name, workdir)
-		_ = deps.Store.LogEvent(ctx, c.Name, types.EventError, fmt.Sprintf("changes in %s could not be copied: %v", workdir, err))
+		_ = deps.Store.LogEvent(context.WithoutCancel(ctx), c.Name, types.EventError, fmt.Sprintf("changes in %s could not be copied: %s", workdir, c.CollectError))
 	case patch == "":
 		c.CollectNote = "no changes"
 		console.Progressf("[%s] the command changed nothing; no patch written", c.Name)

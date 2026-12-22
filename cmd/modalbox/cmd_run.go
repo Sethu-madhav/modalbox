@@ -97,8 +97,11 @@ func newRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer closeDeps()
-			return runRun(ctx, deps, opts)
+			deps.Live = &fanout.Live{}
+			return finishOrQuit(ctx, deps.ErrOut, deps.Live, repeatedSignals, func() error {
+				defer closeDeps()
+				return runRun(ctx, deps, opts)
+			})
 		},
 	}
 

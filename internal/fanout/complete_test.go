@@ -69,7 +69,7 @@ func TestExecCaptureReportsOutputCutByTimeout(t *testing.T) {
 func TestStreamCommandToleratesLostOutput(t *testing.T) {
 	lc := &pipesLC{pipes: &types.ExecPipes{Stdout: brokenAfter("half\n"), WaitContextFunc: exits(0)}}
 	var out, errOut bytes.Buffer
-	code, started, err := StreamCommand(context.Background(), lc, &types.Box{}, []string{"x"}, nil, 0, nil, nopWriteCloser{&out}, nopWriteCloser{&errOut})
+	code, started, err := StreamCommand(context.Background(), lc, &types.Box{}, []string{"x"}, nil, 0, Hooks{}, nopWriteCloser{&out}, nopWriteCloser{&errOut})
 	if code != 0 || !started || err != nil {
 		t.Errorf("code %d, started %v, err %v; the exit code decides", code, started, err)
 	}

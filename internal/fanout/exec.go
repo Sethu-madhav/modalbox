@@ -30,6 +30,18 @@ const (
 	stdinFinishGrace = 10 * time.Second
 )
 
+var errInterrupted = errors.New(ErrInterrupted)
+
+// IsInterrupted reports whether StreamCommand returned err because its context
+// ended while the command was starting or running.
+func IsInterrupted(err error) bool { return errors.Is(err, errInterrupted) }
+
+// Hooks are called by StreamCommand if they are not nil.
+type Hooks struct {
+	Started func() // as soon as the remote process is launched
+	Exited  func() // as soon as it has exited, before the rest of its output is read
+}
+
 // CheckTimeout validates a time limit for StreamCommand; 0 means none. Modal's SDK
 // refuses to start a command whose limit is not in whole seconds, which would
 // show only once sandboxes exist and are billed.
@@ -47,10 +59,9 @@ func CheckTimeout(d time.Duration) error {
 // (which it closes when done), and returns the exit code. started reports
 // whether the remote process was launched. A non-nil error means no exit code
 // is known (timeout, interrupt, or transport failure); for an interrupt its
-// text is ErrInterrupted. The output is for people to follow along: when some of
-// it is lost a line in stderrW says so, and the exit code still counts. onStart,
-// if not nil, is called as soon as the remote process is launched.
-func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, onStart func(), stdoutW, stderrW io.WriteCloser) (code int, started bool, err error) {
+// text is ErrInterrupted (see IsInterrupted). The output is for people to follow along: when some of
+// it is lost a line in stderrW says so, and the exit code still counts.
+func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, hooks Hooks, stdoutW, stderrW io.WriteCloser) (code int, started bool, err error) {
 	defer stdoutW.Close()
 	defer stderrW.Close()
 
@@ -66,13 +77,24 @@ func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return -1, false, errors.New(ErrInterrupted)
+			return -1, false, errInterrupted
 		}
 		return -1, false, fmt.Errorf("start command: %w", err)
 	}
 
-	if onStart != nil {
-		onStart()
+	if hooks.Started != nil {
+		hooks.Started()
+	}
+	if hooks.Exited != nil {
+		inner := *pipes
+		pipes.WaitContextFunc = func(ctx context.Context) (int, error) {
+			code, err := inner.WaitContext(ctx)
+			var exitErr *types.ExitError
+			if err == nil || errors.As(err, &exitErr) {
+				hooks.Exited()
+			}
+			return code, err
+		}
 	}
 	res := waitDrained(cctx, pipes, nil, stdoutW, stderrW, OutputDrainGrace)
 	if res.stdoutErr != nil && !res.cut && cctx.Err() == nil {
@@ -83,10 +105,11 @@ func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box
 		switch {
 		case errors.As(waitErr, &exitErr):
 			return exitErr.Code, true, nil
-		case ctx.Err() != nil:
-			return -1, true, errors.New(ErrInterrupted)
 		case timeout > 0 && errors.Is(cctx.Err(), context.DeadlineExceeded):
+			// Also if ctx has ended since: the command was over before that.
 			return -1, true, fmt.Errorf("timed out after %s", timeout)
+		case ctx.Err() != nil:
+			return -1, true, errInterrupted
 		default:
 			return -1, true, fmt.Errorf("wait for command: %w", waitErr)
 		}
