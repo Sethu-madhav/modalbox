@@ -1335,6 +1335,8 @@ type snapshotOutput struct {
 	BoxName      string `json:"box_name"`
 	Note         string `json:"note"`
 	CloneCommand string `json:"clone_command"`
+	// Warnings say when the snapshot is not of the box's last state.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (s *Server) toolSnapshot(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
@@ -1402,12 +1404,17 @@ func (s *Server) toolSnapshot(ctx context.Context, rawArgs json.RawMessage) tool
 	}
 	_ = s.store.LogEvent(ctx, box.Name, types.EventSnapshot, detail)
 
+	var warnings []string
+	if w := boxops.SourceWarning(ctx, s.store, box.Name, imageID); w != "" {
+		warnings = append(warnings, w)
+	}
 	return toolJSONResult(snapshotOutput{
 		ID:           snap.ID,
 		ImageID:      snap.ImageID,
 		BoxName:      snap.BoxName,
 		Note:         snap.Note,
 		CloneCommand: fmt.Sprintf("modalbox up <new-name> --from %s", snap.ID),
+		Warnings:     warnings,
 	})
 }
 

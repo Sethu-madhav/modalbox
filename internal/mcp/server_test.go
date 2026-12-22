@@ -1731,3 +1731,21 @@ func TestMCPExecReportsWarningsOfTheWake(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPSnapshotWarnsAboutOlderState(t *testing.T) {
+	store := newMemStore()
+	lc := &mockLifecycle{snapshotF: func(context.Context, *types.Box) (string, error) { return "im-first", nil }}
+	srv := NewServerWithOptions(store, lc, nil)
+	for name, sandbox := range map[string]string{"stopped": "sb-second", "paused": "sb-first"} {
+		if err := store.CreateBox(context.Background(), &types.Box{
+			Name: name, SandboxID: sandbox, Profile: types.ProfileGPU, Status: types.StatusPaused,
+			SnapshotImageID: "im-first", SnapshotInfo: &types.ImageInfo{ImageID: "im-first", SandboxID: "sb-first"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		res := srv.callTool(context.Background(), "modalbox_snapshot", json.RawMessage(`{"name":"`+name+`","label":"l-`+name+`"}`))
+		if got := strings.Contains(res.Content[0].Text, "im-first was taken before that"); res.IsError || got != (name == "stopped") {
+			t.Errorf("%s: %s", name, res.Content[0].Text)
+		}
+	}
+}
