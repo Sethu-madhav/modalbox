@@ -78,8 +78,9 @@ func (e eofReader) Read([]byte) (int, error) { return 0, e.err }
 //     with Lstat and must be a real directory, and files are created with
 //     O_EXCL, so an existing name (including a symlink) is an error;
 //   - symlinks are recreated only if their target is relative and stays inside
-//     dest, also when followed through the other links in the archive; hard links only if they point at a regular file already
-//     extracted; other links, devices, and FIFOs are skipped and reported in
+//     dest, also when followed through the other links in the archive;
+//     hard links only if they point at a regular file already extracted;
+//     other links, devices, and FIFOs are skipped and reported in
 //     the result;
 //   - setuid, setgid, and sticky bits are dropped, and the owner can always
 //     read and write what was extracted.
@@ -87,7 +88,9 @@ func (e eofReader) Read([]byte) (int, error) { return 0, e.err }
 // All writes go through an os.Root on dest as a second line of defence.
 //
 // The extraction succeeds only if the archive is complete, which its end marker
-// shows: a stream that breaks between two entries is ErrTruncated.
+// shows: a stream that breaks between two entries is ErrTruncated. Errors that
+// come from this machine or from what is in the archive, not from the stream,
+// are Permanent.
 func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 	root, err := os.OpenRoot(dest)
 	if err != nil {
@@ -99,13 +102,16 @@ func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 	// checked again at the end, also of an extraction that fails: the caller may
 	// keep what has arrived.
 	var links []string
+	src := &archiveReader{r: r}
 	defer func() {
+		if err != nil && src.ended == nil && !errors.Is(err, tar.ErrHeader) {
+			err = Permanent(err)
+		}
 		if lerr := removeEscapingLinks(root, links, &res); err == nil {
 			err = lerr
 		}
 	}()
 
-	src := &archiveReader{r: r}
 	tr := tar.NewReader(src)
 	for {
 		hdr, err := tr.Next()
@@ -152,7 +158,9 @@ func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 				res.skip(name, reason)
 				continue
 			}
-			if err := root.Symlink(hdr.Linkname, name); err != nil {
+			if err := root.Symlink(hdr.Linkname, name); errors.Is(err, fs.ErrExist) {
+				return res, nameTaken(name)
+			} else if err != nil {
 				res.skip(name, fmt.Sprintf("could not create symlink: %v", err))
 				continue
 			}
@@ -242,8 +250,17 @@ func ensureParents(root *os.Root, name string) error {
 	return nil
 }
 
+// nameTaken is the error for an entry whose name exists already. tar archives a
+// file once, so this is nearly always the disk's doing.
+func nameTaken(name string) error {
+	return fmt.Errorf("create %q: %w; this disk may not tell apart names that differ only in upper and lower case", name, fs.ErrExist)
+}
+
 func writeFileExclusive(root *os.Root, name string, perm fs.FileMode, src io.Reader) (int64, error) {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if errors.Is(err, fs.ErrExist) {
+		return 0, nameTaken(name)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("create %q: %w", name, err)
 	}

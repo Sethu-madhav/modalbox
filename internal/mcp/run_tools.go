@@ -78,7 +78,8 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 				fmt.Sprintf("At most %d runs and %d sandboxes at a time.\n", maxActiveRuns, maxActiveSandboxes) +
 				"The command gets MODALBOX_OUTPUT (write results there), MODALBOX_RUN_INDEX and MODALBOX_RUN_COUNT (to split the work), and with items MODALBOX_ITEM and MODALBOX_ITEM_INDEX.\n" +
 				"Local paths (recipe file, inputs, env_file, collect_dir) must be absolute and, after resolving symlinks, inside a directory this server allows. " + dirs +
-				" Outputs only ever go into a new directory collect_dir/<run_id>; no existing file is changed.",
+				" Outputs only ever go into a new directory collect_dir/<run_id>; no existing file is changed. " +
+				"A sandbox whose outputs cannot be copied there is paused instead of removed, which costs nothing, and modalbox_run_status reports it with unsaved_output: where they are and the command that copies them.",
 			InputSchema: object(map[string]any{
 				"dry_run": flag("Only validate and return the plan and cost estimate. Creates nothing and costs nothing."),
 				"command": map[string]any{
@@ -524,6 +525,9 @@ type sandboxView struct {
 	Note        string  `json:"note,omitempty"`
 	RunningSecs int     `json:"running_secs"`
 	EstUSD      float64 `json:"est_usd"`
+	// UnsavedOutput is set when outputs could not be copied; the sandbox was
+	// then paused instead of removed.
+	UnsavedOutput *fanout.Unsaved `json:"unsaved_output,omitempty"`
 }
 
 type itemView struct {
@@ -551,10 +555,15 @@ func liveSandboxView(m *fanout.Member, now time.Time) sandboxView {
 func newSandboxView(s *batch.Sandbox, now time.Time) sandboxView {
 	v := liveSandboxView(s.Member, now)
 	v.ExitCode, v.ItemsDone, v.ItemsFailed, v.Output, v.Note = s.ExitCode, s.ItemsDone, s.ItemsFailed, s.Output, clip(s.CollectNote, 300)
+	v.UnsavedOutput = s.Unsaved
+	after := "remove"
+	if s.Unsaved != nil {
+		after = "pause"
+	}
 	var errs []string
 	for _, e := range []struct{ what, text string }{
 		{"create", s.CreateError}, {"prepare", s.PrepareError}, {"command", s.CommandError},
-		{"stopped taking items", s.Retired}, {"collect", s.CollectError}, {"remove", s.AfterError},
+		{"stopped taking items", s.Retired}, {"collect", s.CollectError}, {after, s.AfterError},
 	} {
 		if e.text != "" {
 			errs = append(errs, e.what+": "+clip(e.text, 500))

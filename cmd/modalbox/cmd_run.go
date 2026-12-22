@@ -37,7 +37,8 @@ func newRunCmd() *cobra.Command {
 		Long: "Creates -n sandboxes in parallel, runs the command after `--` in each (as user dev, in --workdir), " +
 			"optionally copies --input files in first and fetches --output from each into --collect DIR, and then " +
 			"removes the sandboxes (--after rm, the default) whether the commands succeeded, failed, timed out, or were " +
-			"interrupted with Ctrl-C.\n\n" +
+			"interrupted with Ctrl-C. Only a sandbox whose output cannot be copied to --collect is paused instead of removed ($0 while paused), " +
+			"takes no more items, and is listed at the end with the command that copies its output.\n\n" +
 			"Without items, the command runs once per sandbox with MODALBOX_RUN_INDEX (0..N-1), MODALBOX_RUN_COUNT, " +
 			"MODALBOX_RUN_NAME, MODALBOX_RUN_ID, and MODALBOX_OUTPUT set, for static sharding (e.g. a frame range per sandbox). " +
 			"With --items FILE or --item X, the sandboxes are workers pulling from one shared queue: the command runs once per " +
@@ -127,7 +128,7 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.CollectDir, "collect", "", "Fetch --output from each sandbox (or after each item) into DIR/<run id>/<sandbox or item>/")
 	f.StringVar(&opts.OutputPath, "output", fanout.DefaultOutputDir, "Output directory inside each sandbox (MODALBOX_OUTPUT), not on a Volume. modalbox owns it: it is emptied before work starts and before each item. With --recipe the default is its batch.output_dir")
 	f.StringVar(&opts.Workdir, "workdir", core.WorkspaceDir, "Directory the command runs in. With --recipe the default is its batch.workdir")
-	f.StringVar(&opts.After, "after", fanout.AfterRm, "What to do with each sandbox when its work is done, failed, or interrupted: rm, pause, or keep")
+	f.StringVar(&opts.After, "after", fanout.AfterRm, "What to do with each sandbox when its work is done, failed, or interrupted: rm, pause, or keep (rm pauses a sandbox whose output could not be copied)")
 	f.DurationVar(&opts.Timeout, "timeout", 0, "Time limit per command run (per item with items) in whole seconds, e.g. 30m; default none")
 	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (its Modal session timeout), enforced by Modal even if this process dies (1m-24h)")
 	f.BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
@@ -254,6 +255,8 @@ func renderRunSummary(w io.Writer, res *batch.Result) {
 					items = "prepare failed"
 				} else if s.Retired != "" {
 					items += " (stopped: sandbox unusable)"
+				} else if s.Unsaved != nil {
+					items += " (stopped: holds output that was not copied)"
 				}
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", s.Name, dashIfEmpty(s.SandboxID), s.Status, items)
@@ -295,6 +298,14 @@ func renderRunSummary(w io.Writer, res *batch.Result) {
 	}
 	if res.CollectDir != "" {
 		fmt.Fprintf(w, "\nOutputs collected under %s\n", res.CollectDir)
+	}
+	heading := "\n" + fanout.UnsavedHeading + "\n"
+	for _, s := range res.Sandboxes {
+		if s.Unsaved != nil {
+			fmt.Fprint(w, heading)
+			heading = ""
+			fanout.RenderUnsaved(w, s.Member, s.Unsaved)
+		}
 	}
 	renderCost(w, res.Estimate, res.BilledCostCommand, res.BilledCostNote)
 }

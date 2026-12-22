@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/batch"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -79,7 +80,7 @@ func newRunHarness(t *testing.T) *runHarness {
 	h.srv = NewServerWithOptions(h.st, h.lc, nil,
 		WithPublicKeyProvider(func(*types.Config) (string, error) { return "ssh-ed25519 AAAA test", nil }),
 		WithRuns(RunsConfig{
-			Deps:        batch.Deps{Store: h.st, Lifecycle: h.lc, BaseOpts: types.CreateOpts{AppName: "modalbox"}, Workspace: "ak-test/main", InterruptGrace: 2 * time.Second},
+			Deps:        batch.Deps{Store: h.st, Lifecycle: h.lc, BaseOpts: types.CreateOpts{AppName: "modalbox"}, Workspace: "ak-test/main", InterruptGrace: 2 * time.Second, CollectBackoff: time.Millisecond},
 			AllowedDirs: []string{dir},
 		}))
 	t.Cleanup(h.srv.StopRuns)
@@ -259,6 +260,73 @@ func TestRunReportsSandboxThatCouldNotBeRemoved(t *testing.T) {
 	left, _ := st["may_still_be_billed"].([]any)
 	if st["state"] != runFailed || len(left) != 1 || left[0] != "run-"+id+"-0" {
 		t.Errorf("status = %v", st)
+	}
+}
+
+// Runs have no --after option: sandboxes are always removed, except one that has
+// the only copy of its output.
+func TestRunPausesSandboxWhoseOutputCouldNotBeCopied(t *testing.T) {
+	h := newRunHarness(t)
+	inner := h.lc.execStreamF
+	h.lc.execStreamF = func(ctx context.Context, box *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
+		if strings.Contains(strings.Join(cmd, " "), "modalbox-run-collect") {
+			return exitPipes("", func(context.Context) (int, error) { return 0, nil }), nil // cut off
+		}
+		return inner(ctx, box, cmd, opts)
+	}
+	close(h.release)
+	id := h.start(t, map[string]any{"collect_dir": filepath.Join(h.dir, "out")})
+	st := h.waitDone(t, id)
+	name := "run-" + id + "-0"
+	if st["state"] != runFailed || st["may_still_be_billed"] != nil {
+		t.Errorf("status = %v", st)
+	}
+	sb := st["sandboxes"].([]any)[0].(map[string]any)
+	unsaved, _ := sb["unsaved_output"].(map[string]any)
+	if sb["status"] != fanout.StatePaused || unsaved["path"] != "/home/dev/outputs" || !strings.Contains(fmt.Sprint(unsaved["copy_command"]), "modalbox ssh "+name) {
+		t.Errorf("sandbox = %v", sb)
+	}
+	if !strings.Contains(fmt.Sprint(st["problems"]), "exists only in this sandbox") {
+		t.Errorf("problems = %v", st["problems"])
+	}
+	h.srv.StopRuns()
+	if box, err := h.st.GetBox(context.Background(), name); err != nil || box.Status != types.StatusPaused {
+		t.Errorf("box = %+v, %v; a stopping server must leave it alone", box, err)
+	}
+	h.lc.mu.Lock()
+	defer h.lc.mu.Unlock()
+	if len(h.lc.terminated) != 0 {
+		t.Errorf("terminated = %v", h.lc.terminated)
+	}
+}
+
+// A stopping server removes sandboxes at once, but not one with the only copy.
+func TestBoxTrackerLeavesPausedSandboxAlone(t *testing.T) {
+	removed := 0
+	deps := batch.Deps{
+		Lifecycle: &mockLifecycle{},
+		Remove:    func(context.Context, *types.Box, io.Writer) error { removed++; return nil },
+		Pause:     func(_ context.Context, b *types.Box) (*types.Box, error) { return b, nil },
+	}
+	boxes := trackBoxes(&deps)
+	kept, gone := &types.Box{Name: "kept"}, &types.Box{Name: "gone"}
+	boxes.add(kept)
+	boxes.add(gone)
+	ctx := context.Background()
+	if _, err := deps.Pause(ctx, kept); err != nil {
+		t.Fatal(err)
+	}
+	if left := boxes.running(); len(left) != 1 || left[0] != "gone" {
+		t.Errorf("running = %v", left)
+	}
+	if err := deps.Remove(ctx, kept, io.Discard); err != nil || removed != 0 {
+		t.Errorf("the paused sandbox was removed (%v)", err)
+	}
+	if err := deps.Remove(ctx, gone, io.Discard); err != nil || removed != 1 {
+		t.Errorf("removed %d, %v", removed, err)
+	}
+	if _, err := deps.Pause(ctx, gone); err == nil {
+		t.Error("pausing a removed sandbox must fail, or its output would be reported as kept")
 	}
 }
 

@@ -321,6 +321,8 @@ func (h *forkHarness) deps() forkDeps {
 		BaseOpts:  types.CreateOpts{AppName: "modalbox", SSHPubKey: "ssh-ed25519 AAAAtest user@mac"},
 		Out:       h.out,
 		ErrOut:    h.errOut,
+
+		CollectBackoff: time.Millisecond,
 	}
 }
 

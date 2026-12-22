@@ -141,7 +141,13 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 		console.Progressf("[%s] %s", c.Name, c.CommandError)
 	}
 
-	if opts.CollectDir == "" || !started || ctx.Err() != nil {
+	if opts.CollectDir == "" || !started {
+		return
+	}
+	if ctx.Err() != nil {
+		if err == nil { // the command was done, so this is what got lost
+			c.CollectError = forkErrInterrupted
+		}
 		return
 	}
 	if c.BaseCommit == "" {
@@ -156,13 +162,27 @@ func runForkClone(ctx context.Context, deps forkDeps, src *types.Box, c *forkClo
 	if diffBase == "" {
 		diffBase = c.BaseCommit
 	}
-	cctx, cancel := context.WithTimeout(ctx, forkCollectTimeout)
-	defer cancel()
-	patch, stat, err := forkCollect(cctx, lc, c.Box, workdir, diffBase, opts.CollectDir, c.Name)
+	var patch, stat string
+	err = fanout.RetryTransfer(ctx, deps.CollectBackoff, func(err error, wait time.Duration) {
+		console.Progressf("[%s] copying the changes failed (%v); trying again in %s", c.Name, err, wait)
+	}, func() (err error) {
+		cctx, cancel := context.WithTimeout(ctx, forkCollectTimeout)
+		defer cancel()
+		patch, stat, err = forkCollect(cctx, lc, c.Box, workdir, diffBase, opts.CollectDir, c.Name)
+		if err != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+			err = fanout.Permanent(fmt.Errorf("not finished after %s", forkCollectTimeout))
+		}
+		return err
+	})
 	switch {
+	case err != nil && ctx.Err() != nil:
+		c.CollectError = forkErrInterrupted
+		console.Progressf("[%s] collect failed: %s", c.Name, c.CollectError)
 	case err != nil:
 		c.CollectError = err.Error()
 		console.Progressf("[%s] collect failed: %v", c.Name, err)
+		c.Unsaved = fanout.NewUnsaved(c.Name, workdir)
+		_ = deps.Store.LogEvent(ctx, c.Name, types.EventError, fmt.Sprintf("changes in %s could not be copied: %v", workdir, err))
 	case patch == "":
 		c.CollectNote = "no changes"
 		console.Progressf("[%s] the command changed nothing; no patch written", c.Name)
@@ -217,14 +237,15 @@ func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 
 // forkCollect streams the clone's changes since base into dir/<name>.patch.
 // It returns patch == "" (and writes nothing) when there are no changes. A patch
-// that did not arrive completely is an error, never saved.
+// that did not arrive completely is an error, never saved. Errors that another
+// try cannot fix are fanout.Permanent.
 func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, workdir, base, dir, name string) (patch, stat string, err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", "", fmt.Errorf("create collect directory: %w", err)
+		return "", "", fanout.Permanent(fmt.Errorf("create collect directory: %w", err))
 	}
 	tmp, err := os.CreateTemp(dir, "."+name+".patch.*.tmp")
 	if err != nil {
-		return "", "", fmt.Errorf("create patch file: %w", err)
+		return "", "", fanout.Permanent(fmt.Errorf("create patch file: %w", err))
 	}
 	tmpPath := tmp.Name()
 	keep := false
@@ -240,16 +261,18 @@ func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 	size, complete, tailErr := cutPatchEnd(tmp)
 	closeErr := tmp.Close()
 	switch {
+	case counter.Err() != nil:
+		return "", "", fanout.Permanent(fmt.Errorf("write patch: %w", counter.Err()))
 	case execErr != nil:
 		return "", "", execErr
-	case code != 0:
+	case code >= 128: // killed, for example with the connection
 		return "", "", fanout.ExitErrorWithStderr(code, stderr)
-	case counter.Err() != nil:
-		return "", "", fmt.Errorf("write patch: %w", counter.Err())
+	case code != 0:
+		return "", "", fanout.Permanent(fanout.ExitErrorWithStderr(code, stderr))
 	case closeErr != nil:
-		return "", "", fmt.Errorf("write patch: %w", closeErr)
+		return "", "", fanout.Permanent(fmt.Errorf("write patch: %w", closeErr))
 	case tailErr != nil:
-		return "", "", fmt.Errorf("check patch: %w", tailErr)
+		return "", "", fanout.Permanent(fmt.Errorf("check patch: %w", tailErr))
 	case !complete:
 		return "", "", errors.New("the patch is incomplete: it stops before its end marker")
 	case size == 0:
@@ -257,11 +280,11 @@ func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 	}
 
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		return "", "", fmt.Errorf("chmod patch: %w", err)
+		return "", "", fanout.Permanent(fmt.Errorf("chmod patch: %w", err))
 	}
 	patch = filepath.Join(dir, name+".patch")
 	if err := os.Rename(tmpPath, patch); err != nil {
-		return "", "", fmt.Errorf("save patch: %w", err)
+		return "", "", fanout.Permanent(fmt.Errorf("save patch: %w", err))
 	}
 	keep = true
 

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -132,7 +133,7 @@ func newForkCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.BaseName, "name", "", "Base name for clones (<base>-f<i>; defaults to the source box name)")
 	cmd.Flags().IntVar(&opts.Parallel, "parallel", forkDefaultParallel, "Maximum concurrent clone creates")
 	cmd.Flags().StringVar(&opts.CollectDir, "collect", "", "Write each clone's changes as DIR/<clone>.patch (requires a command)")
-	cmd.Flags().StringVar(&opts.After, "after", "", "What to do with clones afterwards: pause, keep, or rm (default: pause with a command, keep without)")
+	cmd.Flags().StringVar(&opts.After, "after", "", "What to do with clones afterwards: pause, keep, or rm (default: pause with a command, keep without). A clone whose changes cannot be copied to --collect is paused instead of removed")
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 0, "Per-clone time limit for the command, in whole seconds (e.g. 30m; default: none)")
 	cmd.Flags().StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp+". Overrides an inherited tag with the same key")
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
@@ -213,6 +214,9 @@ type forkDeps struct {
 	// NewRunID generates the run id clones are tagged with (default
 	// fanout.NewRunID).
 	NewRunID func() (string, error)
+	// CollectBackoff is the wait before a failed collect is tried again
+	// (default fanout.TransferBackoff).
+	CollectBackoff time.Duration
 }
 
 func (d *forkDeps) fillDefaults() {
@@ -254,6 +258,9 @@ type forkClone struct {
 	PatchStat    string
 	CollectNote  string
 	CollectError string
+	// Unsaved is set when the clone's changes could not be copied and are only
+	// in the clone, which then is not removed.
+	Unsaved *fanout.Unsaved
 
 	ran bool
 }
@@ -280,10 +287,13 @@ func (c *forkClone) MarshalJSON() ([]byte, error) {
 		AfterError   string  `json:"after_error,omitempty"`
 		RunningSecs  float64 `json:"running_secs"`
 		EstUSD       float64 `json:"est_usd"`
+
+		Unsaved *fanout.Unsaved `json:"unsaved_output,omitempty"`
 	}{
 		c.Index, c.Name, c.SandboxID, c.Status, c.CreateError, c.Workdir, c.BaseCommit, c.ExitCode,
 		c.CommandError, c.DurationMS, c.Patch, c.PatchStat, c.CollectNote, c.CollectError, c.AfterError,
 		c.RunningTime(now).Seconds(), c.EstimatedUSD(now),
+		c.Unsaved,
 	})
 }
 
@@ -430,6 +440,16 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 		console.Progressf("Interrupted: stopping and applying --after=%s to created clones...", opts.After)
 	}
 
+	var wg sync.WaitGroup
+	for _, c := range clones {
+		if c.Unsaved != nil {
+			wg.Go(func() {
+				fleet.ApplyAfterOne(ctx, c.Member, fanout.AfterUnsaved(opts.After))
+				console.ReportUnsaved(c.Member, c.Unsaved, opts.After)
+			})
+		}
+	}
+	wg.Wait()
 	fleet.ApplyAfter(ctx, opts.After)
 
 	problems := forkProblems(res)
@@ -437,6 +457,11 @@ func runFork(ctx context.Context, deps forkDeps, opts forkOptions) error {
 	res.Estimate = fanout.EstimateCost(members, time.Now())
 	res.BilledCostNote = fanout.BilledCostNote(members)
 	fleet.ReportLeftovers(res.Interrupted, opts.After)
+	for _, c := range clones {
+		if c.Unsaved != nil && c.Status != fanout.StatePaused {
+			console.Progressf("[%s] Before removing it, copy its changes: %s", c.Name, c.Unsaved.CopyCommand)
+		}
+	}
 
 	if opts.JSON {
 		if err := printJSON(deps.Out, res); err != nil {
@@ -564,7 +589,12 @@ func forkProblems(res *forkResult) []string {
 		if c.CollectError != "" {
 			problems = append(problems, fmt.Sprintf("%s: collect failed (%s)", c.Name, c.CollectError))
 		}
-		if c.AfterError != "" {
+		if c.Unsaved != nil {
+			problems = append(problems, c.Unsaved.Problem(c.Member))
+		}
+		if c.AfterError != "" && c.Unsaved != nil {
+			problems = append(problems, fmt.Sprintf("%s: pausing it failed (%s)", c.Name, c.AfterError))
+		} else if c.AfterError != "" {
 			problems = append(problems, fmt.Sprintf("%s: --after %s failed (%s)", c.Name, res.After, c.AfterError))
 		}
 	}
@@ -594,6 +624,14 @@ func renderForkSummary(w io.Writer, res *forkResult) {
 			fmt.Fprintf(w, "  %s  collect failed: %s\n", c.Name, c.CollectError)
 		case c.CollectNote != "":
 			fmt.Fprintf(w, "  %s  %s\n", c.Name, c.CollectNote)
+		}
+	}
+	heading := "\n" + fanout.UnsavedHeading + "\n"
+	for _, c := range res.Clones {
+		if c.Unsaved != nil {
+			fmt.Fprint(w, heading)
+			heading = ""
+			fanout.RenderUnsaved(w, c.Member, c.Unsaved)
 		}
 	}
 }

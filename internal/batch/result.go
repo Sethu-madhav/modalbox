@@ -31,6 +31,9 @@ type Sandbox struct {
 	Output       string
 	CollectNote  string
 	CollectError string
+	// Unsaved is set when output could not be copied and is only in the sandbox,
+	// which then is not removed and takes no more items.
+	Unsaved *fanout.Unsaved
 }
 
 func (s *Sandbox) MarshalJSON() ([]byte, error) {
@@ -54,10 +57,13 @@ func (s *Sandbox) MarshalJSON() ([]byte, error) {
 		AfterError   string  `json:"after_error,omitempty"`
 		RunningSecs  float64 `json:"running_secs"`
 		EstUSD       float64 `json:"est_usd"`
+
+		Unsaved *fanout.Unsaved `json:"unsaved_output,omitempty"`
 	}{
 		s.Index, s.Name, s.SandboxID, s.Status, s.CreateError, s.PrepareError, s.ExitCode, s.CommandError,
 		s.DurationMS, s.ItemsDone, s.ItemsFailed, s.Retired, s.Output, s.CollectNote, s.CollectError, s.AfterError,
 		s.RunningTime(now).Seconds(), s.EstimatedUSD(now),
+		s.Unsaved,
 	})
 }
 
@@ -124,7 +130,12 @@ func (res *Result) problems() []string {
 		if s.CollectError != "" {
 			problems = append(problems, fmt.Sprintf("%s: collect failed (%s)", s.Name, s.CollectError))
 		}
-		if s.AfterError != "" {
+		if s.Unsaved != nil {
+			problems = append(problems, s.Unsaved.Problem(s.Member))
+		}
+		if s.AfterError != "" && s.Unsaved != nil {
+			problems = append(problems, fmt.Sprintf("%s: pausing it failed (%s)", s.Name, s.AfterError))
+		} else if s.AfterError != "" {
 			problems = append(problems, fmt.Sprintf("%s: --after %s failed (%s)", s.Name, res.After, s.AfterError))
 		}
 	}

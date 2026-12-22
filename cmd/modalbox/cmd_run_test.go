@@ -171,6 +171,7 @@ func (h *runHarness) deps() runDeps {
 		Remove:         h.remove,
 		NewRunID:       func() (string, error) { return "abc123", nil },
 		InterruptGrace: 5 * time.Second,
+		CollectBackoff: time.Millisecond,
 	}
 }
 
