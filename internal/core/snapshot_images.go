@@ -92,19 +92,21 @@ func (c *ModalClient) setSnapshot(ctx context.Context, box *types.Box, info *typ
 
 // adoptExitSnapshot points a box whose sandbox exited by itself at Modal's exit
 // snapshot, so its expiry is known and clones start from the latest state. It
-// does nothing without a store that supports it. The caller does not hold the
-// box lock; the store ignores the update if the box changed meanwhile.
-func (c *ModalClient) adoptExitSnapshot(ctx context.Context, sb sandboxHandle, box *types.Box) bool {
-	images, ok := c.store.(types.SnapshotImageStore)
-	if !ok || box.Name == "" || box.SnapshotIsFinal() {
-		return false
+// needs a store that supports it. The caller does not hold the box lock; the
+// store ignores the update if the box changed meanwhile. Errors are those of
+// findExitSnapshot, or nil when the box already has its last state.
+func (c *ModalClient) adoptExitSnapshot(ctx context.Context, sb sandboxHandle, box *types.Box) error {
+	if box.SnapshotIsFinal() {
+		return nil
 	}
-	id, err := sb.ExperimentalGetExitSnapshot(ctx, readyStatusCheckTimeout)
-	if err != nil || strings.TrimSpace(id) == "" {
-		return false
+	id, err := findExitSnapshot(ctx, sb, readyStatusCheckTimeout)
+	if err != nil {
+		return err
 	}
-	adopted, err := images.AdoptSnapshotImage(ctx, box, exitImageInfo(strings.TrimSpace(id), box))
-	return err == nil && adopted
+	if images, ok := c.store.(types.SnapshotImageStore); ok && box.Name != "" {
+		_, _ = images.AdoptSnapshotImage(ctx, box, exitImageInfo(id, box))
+	}
+	return nil
 }
 
 // isImageGoneError reports whether a create failed because imageID no longer
@@ -144,7 +146,7 @@ func wakeImageGoneError(box *types.Box, info *types.ImageInfo, imageID, older st
 	}
 	remedy := fmt.Sprintf("remove its record with `modalbox rm %s`", box.Name)
 	if older != "" && older != imageID {
-		remedy = fmt.Sprintf("an older snapshot of it may still exist: `modalbox up <new-box> --from %s`", older)
+		remedy = fmt.Sprintf("an older snapshot of it may still exist: `modalbox wake %s --accept-older-snapshot` continues from it, and `modalbox up <new-box> --from %s` starts a new box from it", box.Name, older)
 	}
 	return fmt.Errorf("%w: box %q cannot be recovered because its snapshot image %s no longer exists on Modal (%s); %s: %w",
 		types.ErrSnapshotExpired, box.Name, imageID, detail, remedy, err)

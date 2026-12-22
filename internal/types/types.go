@@ -191,6 +191,9 @@ type Box struct {
 	// ExitSnapshotRejected is set when Modal refused enable_exit_snapshot for
 	// the current sandbox: nothing saves its files if it stops by itself.
 	ExitSnapshotRejected bool `json:"exit_snapshot_rejected,omitempty"`
+	// Warning is something the user should know about the wake or pause that
+	// returned this box. It is not stored.
+	Warning string `json:"warning,omitempty"`
 }
 
 // GPUPreferences returns the box's GPU request as an ordered preference list

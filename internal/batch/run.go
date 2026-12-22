@@ -428,6 +428,9 @@ func sourceImage(ctx context.Context, st types.Store, lc types.LifecycleClient, 
 			_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("run snapshot failed: %v", err))
 			return "", "", err
 		}
+		if w := boxops.SourceWarning(ctx, st, box.Name, imageID); w != "" {
+			console.Progressf("Warning: %s.", w)
+		}
 		_ = st.LogEvent(ctx, box.Name, types.EventSnapshot, fmt.Sprintf("image=%s run sandboxes=%d", imageID, count))
 	} else {
 		console.Progressf("Using %s for --from %s.", imageID, opts.From)

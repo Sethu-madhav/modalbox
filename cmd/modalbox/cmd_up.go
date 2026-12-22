@@ -202,6 +202,9 @@ func newUpCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if w := boxops.SourceWarning(ctx, st, fromBoxToSnapshot.Name, snapImageID); w != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s.\n", w)
+				}
 				resolvedOpts.Image = snapImageID
 			}
 

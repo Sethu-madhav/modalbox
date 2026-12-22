@@ -18,10 +18,19 @@ import (
 )
 
 func newWakeCmd() *cobra.Command {
-	return &cobra.Command{
+	var acceptOlder bool
+
+	cmd := &cobra.Command{
 		Use:   "wake <name>",
 		Short: "Wake a paused or stopped devbox",
-		Args:  cobra.ExactArgs(1),
+		Long: `Resumes a persistent box, or starts a new sandbox from the snapshot of any other.
+
+When such a box stopped by itself (idle, session limit), its last state is in a
+snapshot that Modal takes at that moment. If Modal cannot say whether that
+snapshot exists, wake fails instead of quietly continuing from an older one, and
+can be tried again. --accept-older-snapshot continues from the older one when the
+last state cannot be had; what changed after it is lost.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			out := cmd.OutOrStdout()
@@ -38,6 +47,9 @@ func newWakeCmd() *cobra.Command {
 
 			var updated *types.Box
 			if hub := newHubClient(cfg); hub != nil {
+				if acceptOlder {
+					return fmt.Errorf("--accept-older-snapshot is not available through a hub (%s); run it on the hub host", cfg.HubURL)
+				}
 				updated, err = hub.WakeBox(ctx, name)
 				if err != nil {
 					return err
@@ -60,7 +72,11 @@ func newWakeCmd() *cobra.Command {
 				}
 				defer lifecycle.Close()
 
-				updated, err = lifecycle.EnsureRunning(ctx, box)
+				if acceptOlder {
+					updated, err = lifecycle.WakeFromOlderSnapshot(ctx, box)
+				} else {
+					updated, err = lifecycle.EnsureRunning(ctx, box)
+				}
 				if err != nil {
 					_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("wake failed: %v", err))
 					return err
@@ -84,8 +100,20 @@ func newWakeCmd() *cobra.Command {
 			fmt.Fprintf(out, "  SSH host:   %s\n", updated.SSHHost())
 			fmt.Fprintf(out, "  Proxy URL:  %s\n", proxy.BoxProxyURL(updated.Name, cfg))
 			printSandboxWarnings(cmd.ErrOrStderr(), updated)
+			printBoxWarning(cmd.ErrOrStderr(), updated)
 			return nil
 		},
+	}
+
+	cmd.Flags().BoolVar(&acceptOlder, "accept-older-snapshot", false, "If the last state of the box cannot be had, continue from its older snapshot and lose what changed after it")
+
+	return cmd
+}
+
+// printBoxWarning reports what went wrong in the wake or pause that returned box.
+func printBoxWarning(w io.Writer, box *types.Box) {
+	if box != nil && box.Warning != "" {
+		fmt.Fprintf(w, "Warning: %s.\n", box.Warning)
 	}
 }
 
@@ -160,6 +188,7 @@ func newPauseCmd() *cobra.Command {
 			if updated.SnapshotImageID != "" {
 				fmt.Fprintf(out, "  Snapshot: %s\n", formatPauseSnapshot(updated))
 			}
+			printBoxWarning(errOut, updated)
 			return nil
 		},
 	}
@@ -264,6 +293,7 @@ func pauseAllBoxes(
 		if updated.SnapshotImageID != "" {
 			fmt.Fprintf(out, "  Snapshot: %s\n", formatPauseSnapshot(updated))
 		}
+		printBoxWarning(errOut, updated)
 	}
 
 	if pausedCount > 0 {

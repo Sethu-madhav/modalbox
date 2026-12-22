@@ -2,6 +2,7 @@ package types
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -71,6 +72,19 @@ type ImageDeleter interface {
 	DeleteImage(ctx context.Context, imageID string) error
 }
 
+// ErrExitSnapshotUnknown means that a sandbox stopped and Modal may have saved
+// its last state in an exit snapshot, but the lookup failed. Trying again can
+// help.
+var ErrExitSnapshotUnknown = errors.New("exit snapshot lookup failed")
+
+// OlderSnapshotWaker is an optional LifecycleClient capability: EnsureRunning
+// for a caller who accepts losing what changed after the box's latest known
+// snapshot, when EnsureRunning fails with ErrExitSnapshotUnknown or because the
+// exit snapshot is gone. The last state is still used if it can be had.
+type OlderSnapshotWaker interface {
+	WakeFromOlderSnapshot(ctx context.Context, box *Box) (*Box, error)
+}
+
 // SnapshotIsFinal reports whether SnapshotImageID holds the last state of the
 // box's current sandbox. It is false while the box runs, when the sandbox exited
 // by itself and its exit snapshot was not picked up yet, and when nothing is
@@ -137,16 +151,38 @@ func boxSnapshotExpiry(box *Box) imageExpiry {
 	return expiryOf(info, box.LastActiveAt)
 }
 
+// LastStateMissing reports whether a paused box's sandbox stopped by itself and
+// modalbox has no snapshot from after that. Wake asks Modal for one again. A
+// snapshot without a record may be the last state, so it does not count.
+func LastStateMissing(box *Box) bool {
+	if box == nil || box.Status != StatusPaused || box.IsPersistent() || box.SandboxID == "" || box.SnapshotIsFinal() {
+		return false
+	}
+	return box.SnapshotImageID == "" || box.SnapshotInfo != nil
+}
+
 // BoxSnapshotWarning returns a warning when a paused box depends on a snapshot
-// image that expires within SnapshotExpiryWarnWindow or already has, and ""
-// otherwise. Native persistent boxes do not depend on a snapshot image.
+// image that expires within SnapshotExpiryWarnWindow or already has, or when
+// its last state is missing, and "" otherwise. Native persistent boxes do not
+// depend on a snapshot image.
 func BoxSnapshotWarning(box *Box, now time.Time) string {
-	if box == nil || box.Status == StatusRunning || box.IsPersistent() || strings.TrimSpace(box.SnapshotImageID) == "" {
+	if box == nil || box.Status == StatusRunning || box.IsPersistent() {
 		return ""
 	}
-	text, past := boxSnapshotExpiry(box).problem(now)
+	var text string
+	var past bool
+	if strings.TrimSpace(box.SnapshotImageID) != "" {
+		text, past = boxSnapshotExpiry(box).problem(now)
+	}
 	if text == "" {
-		return ""
+		if !LastStateMissing(box) {
+			return ""
+		}
+		known := "It has no older one."
+		if box.SnapshotImageID != "" {
+			known = "The one it has, " + box.SnapshotImageID + ", is older."
+		}
+		return fmt.Sprintf("box %q: its sandbox stopped by itself and modalbox has no snapshot of its last state. %s `modalbox wake %s` asks Modal for it again.", box.Name, known, box.Name)
 	}
 	if past {
 		return fmt.Sprintf("box %q: its pause snapshot %s %s. Try `modalbox wake %s`; if that fails, the box cannot be recovered.", box.Name, box.SnapshotImageID, text, box.Name)

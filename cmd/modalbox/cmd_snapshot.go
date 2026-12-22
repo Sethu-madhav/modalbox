@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -101,6 +102,9 @@ func newSnapshotCmd() *cobra.Command {
 			fmt.Fprintf(out, "  Expires:        %s\n", types.FormatImageExpiry(snap.ImageInfo))
 			if lifetime == 0 && (snap.ImageInfo == nil || !snap.ImageInfo.NoExpiry) {
 				fmt.Fprintf(errOut, "Warning: box %q was not running, so its existing snapshot was saved, and Modal may delete that one after 30 days. For one that is kept, run `modalbox wake %s` and take the snapshot again.\n", box.Name, box.Name)
+			}
+			if w := boxops.SourceWarning(ctx, st, box.Name, snap.ImageID); w != "" {
+				fmt.Fprintf(errOut, "Warning: %s.\n", w)
 			}
 			fmt.Fprintf(out, "\nClone into a new box:\n")
 			fmt.Fprintf(out, "  modalbox up <new-box> --from %s\n", snap.ID)

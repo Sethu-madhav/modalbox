@@ -538,6 +538,9 @@ func forkSourceImage(ctx context.Context, st types.Store, lc types.LifecycleClie
 		_ = st.LogEvent(ctx, src.Name, types.EventError, fmt.Sprintf("fork snapshot failed: %v", err))
 		return "", err
 	}
+	if w := boxops.SourceWarning(ctx, st, src.Name, imageID); w != "" {
+		console.Progressf("Warning: %s.", w)
+	}
 	_ = st.LogEvent(ctx, src.Name, types.EventSnapshot, fmt.Sprintf("image=%s fork clones=%d", imageID, clones))
 	return imageID, nil
 }
