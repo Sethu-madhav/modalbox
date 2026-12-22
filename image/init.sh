@@ -642,6 +642,16 @@ const shutdown = () => {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
+// Nothing starts this proxy again if it exits, so a port that is still taken, for
+// example by the proxy it replaces, is tried for a while.
+const listenDeadline = Date.now() + 30000;
+server.on('error', (err) => {
+  if (err.code !== 'EADDRINUSE' || Date.now() > listenDeadline) {
+    console.error(`auth proxy: ${err.message}`);
+    process.exit(1);
+  }
+  setTimeout(() => server.listen(listenPort, '0.0.0.0'), 200);
+});
 server.listen(listenPort, '0.0.0.0');
 EOF
 }

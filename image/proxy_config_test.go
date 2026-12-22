@@ -93,6 +93,23 @@ func TestInitScriptBootstrapDuringStart(t *testing.T) {
 	}
 }
 
+// Something else can hold the port for a moment when the proxy starts.
+func TestInitScriptProxyWaitsForItsPort(t *testing.T) {
+	port := pickFreePort(t)
+	b := newT3Box(t, recordT3("token", port))
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	b.boot(t)
+	pidFile := filepath.Join(b.dir, "run/modalbox/service-proxy.pid")
+	b.eventually(t, "the proxy is started", func() bool { _, err := os.Stat(pidFile); return err == nil })
+	time.Sleep(time.Second) // it has tried by now
+	_ = ln.Close()
+	b.eventually(t, "the proxy listens once the port is free", func() bool { return proxyStatus(port, "token") == http.StatusOK })
+}
+
 func TestInitScriptBootstrapMovesTheProxyPort(t *testing.T) {
 	oldPort, port := pickFreePort(t), pickFreePort(t)
 	b := newT3Box(t, recordT3("token", oldPort))

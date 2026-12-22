@@ -3,6 +3,7 @@
 package image_test
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,9 +115,26 @@ func (b *initBox) eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting: %s", what)
+			t.Fatalf("timed out waiting: %s\n%s", what, b.state())
 		}
 	}
+}
+
+// state is what helps to see why a service is not as expected.
+func (b *initBox) state() string {
+	var out strings.Builder
+	for _, pattern := range []string{"run/modalbox/*.pid", "run/modalbox/*.conf", "etc/modalbox/config.env", "var/log/*.log"} {
+		files, _ := filepath.Glob(filepath.Join(b.dir, pattern))
+		for _, f := range files {
+			data, _ := os.ReadFile(f)
+			fmt.Fprintf(&out, "--- %s\n%s\n", filepath.Base(f), data)
+			if strings.HasSuffix(f, ".pid") {
+				ps, _ := exec.Command("ps", "-o", "pid,stat,etime,command", "-p", strings.TrimSpace(string(data))).CombinedOutput()
+				fmt.Fprintf(&out, "%s\n", ps)
+			}
+		}
+	}
+	return out.String()
 }
 
 func (b *initBox) serviceRuns() bool {

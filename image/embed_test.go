@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -235,14 +236,25 @@ func extractNodeProxyScript(t *testing.T) string {
 	return rest[:end+1]
 }
 
+// pickFreePort returns a port that is free, as is the next one, which init.sh
+// gives to T3. It is below the ports that systems hand out by themselves, so that
+// the tests of other packages, which run at the same time, do not take it.
 func pickFreePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen ephemeral port: %v", err)
+	free := func(port int) bool {
+		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		if err != nil {
+			return false
+		}
+		return ln.Close() == nil
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
+	for range 100 {
+		if port := 20000 + 2*rand.IntN(6000); free(port) && free(port+1) {
+			return port
+		}
+	}
+	t.Fatal("no free port found")
+	return 0
 }
 
 func waitForProxyReady(t *testing.T, port int, token string) {
