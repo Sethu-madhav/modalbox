@@ -27,6 +27,9 @@ const (
 	maxMessageBytes    = 16 << 20 // 16 MiB
 	maxExecOutputBytes = 4 << 20  // 4 MiB per stream
 	defaultEventLimit  = 20
+
+	stdioQueueLen         = 64
+	maxConcurrentRequests = 16
 )
 
 // Standard JSON-RPC 2.0 error codes.
@@ -66,6 +69,7 @@ type Server struct {
 	cfg            *types.Config
 	version        string
 	pubKeyProvider PublicKeyProvider
+	runs           *runManager // nil unless WithRuns
 	writeMu        sync.Mutex
 }
 
@@ -161,37 +165,126 @@ type toolCallResult struct {
 
 // ServeStdio serves JSON-RPC 2.0 MCP requests from in and writes newline-delimited JSON responses to out.
 // Accepts both standard newline-delimited JSON messages and Content-Length framed messages.
+//
+// Requests are handled one at a time in the order they arrive, except those
+// that look at or cancel runs (and ping), which are answered while another
+// request is in progress. When in ends, a write fails, or ctx is done, active
+// runs are stopped at once, and ServeStdio returns after their sandboxes are
+// removed (see StopRuns). When ctx is done it returns without waiting for a
+// blocked read of in.
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
-	br := bufio.NewReaderSize(in, 64*1024)
+	defer s.StopRuns()
+	// Not only on return: a request in progress can hold that up.
+	defer context.AfterFunc(ctx, s.runs.beginStop)()
+
+	type message struct {
+		payload []byte
+		err     error
+	}
+	queue := make(chan message, stdioQueueLen)
+	writeFailed := make(chan error, 1)
+	quit := make(chan struct{})
+	defer close(quit)
+	answer := func(payload []byte) error {
+		respBytes, shouldReply := s.HandleRequest(ctx, payload)
+		if !shouldReply {
+			return nil
+		}
+		// One Write under a lock per response, so responses never mix.
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		if _, err := out.Write(append(respBytes, '\n')); err != nil {
+			s.runs.beginStop()
+			return fmt.Errorf("write mcp response: %w", err)
+		}
+		return nil
+	}
+
+	var concurrent sync.WaitGroup
+	slots := make(chan struct{}, maxConcurrentRequests)
+	go func() {
+		br := bufio.NewReaderSize(in, 64*1024)
+		for {
+			payload, err := readMessage(br)
+			if err != nil {
+				// The client is gone, so nobody can follow or cancel its runs.
+				s.runs.beginStop()
+			} else if len(payload) == 0 {
+				continue
+			} else if s.answersConcurrently(payload) {
+				select {
+				case slots <- struct{}{}:
+					concurrent.Add(1)
+					go func() {
+						defer concurrent.Done()
+						defer func() { <-slots }()
+						if err := answer(payload); err != nil {
+							select {
+							case writeFailed <- err:
+							default:
+							}
+						}
+					}()
+					continue
+				default: // too many at once: queue it like any other
+				}
+			}
+			select {
+			case queue <- message{payload, err}:
+			case <-quit:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-
-		payload, err := readMessage(br)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-writeFailed:
 			return err
-		}
-		if len(payload) == 0 {
-			continue
-		}
-
-		respBytes, shouldReply := s.HandleRequest(ctx, payload)
-		if !shouldReply {
-			continue
-		}
-
-		s.writeMu.Lock()
-		_, werr := out.Write(append(respBytes, '\n'))
-		s.writeMu.Unlock()
-		if werr != nil {
-			return fmt.Errorf("write mcp response: %w", werr)
+		case msg := <-queue:
+			if msg.err != nil {
+				// Stopping ended the status calls that were waiting for a run.
+				concurrent.Wait()
+				if errors.Is(msg.err, io.EOF) {
+					return nil
+				}
+				return msg.err
+			}
+			if err := answer(msg.payload); err != nil {
+				return err
+			}
 		}
 	}
+}
+
+// answersConcurrently reports whether a request may be answered while another
+// one is in progress: those that must get through during a long modalbox_exec
+// and that no other request's outcome depends on.
+func (s *Server) answersConcurrently(payload []byte) bool {
+	var req struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	if s.runs == nil || json.Unmarshal(payload, &req) != nil {
+		return false
+	}
+	switch req.Method {
+	case "ping":
+		return true
+	case "tools/call":
+		return req.Params.Name == toolNameRunStatus || req.Params.Name == toolNameRunCancel
+	}
+	return false
 }
 
 func readMessage(br *bufio.Reader) ([]byte, error) {
@@ -320,7 +413,7 @@ func (s *Server) HandleRequest(ctx context.Context, reqBytes []byte) ([]byte, bo
 			return nil, false
 		}
 		return marshalResult(id, toolsListResult{
-			Tools: toolDefinitions(),
+			Tools: s.allToolDefinitions(),
 		}), true
 
 	case "tools/call":
@@ -391,6 +484,14 @@ func toolErrorResult(msg string) toolCallResult {
 
 // --- Tool Definitions ---
 
+func (s *Server) allToolDefinitions() []toolDefinition {
+	defs := toolDefinitions()
+	if s.runs != nil {
+		defs = append(defs, runToolDefinitions(s.runs.cfg.AllowedDirs)...)
+	}
+	return defs
+}
+
 func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
@@ -419,7 +520,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"gpu": map[string]any{
 						"type":        "string",
-						"description": "GPU type for the gpu profile (e.g. T4, L4, A10G, A100, H100).",
+						"description": "GPU type for the gpu profile (T4, L4, A10G, L40S, A100, H100, H200, B200), optionally with a memory size (A100-80GB) or count (A100:2), or a comma-separated list in order of preference (L4,A10G,A100) from which Modal picks by availability.",
 					},
 					"idle_secs": map[string]any{
 						"type":        "integer",
@@ -587,6 +688,18 @@ func toolDefinitions() []toolDefinition {
 // --- Tool Dispatch & Implementations ---
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) toolCallResult {
+	if s.runs != nil {
+		switch name {
+		case toolNameRecipes:
+			return s.toolRecipes(rawArgs)
+		case toolNameRun:
+			return s.toolRun(ctx, rawArgs)
+		case toolNameRunStatus:
+			return s.toolRunStatus(ctx, rawArgs)
+		case toolNameRunCancel:
+			return s.toolRunCancel(rawArgs)
+		}
+	}
 	switch name {
 	case "modalbox_list":
 		return s.toolList(ctx)
@@ -624,6 +737,7 @@ type boxSummary struct {
 	Volumes            []types.VolumeMount `json:"volumes,omitempty"`
 	RepoURL            string              `json:"repo_url,omitempty"`
 	EstimatedHourlyUSD float64             `json:"estimated_hourly_usd"`
+	EstimateUpperBound bool                `json:"estimated_hourly_usd_is_upper_bound,omitempty"` // granted GPU of a preference list unknown
 	LastActiveAt       time.Time           `json:"last_active_at"`
 }
 
@@ -656,6 +770,7 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 		Volumes:            b.Volumes,
 		RepoURL:            b.RepoURL,
 		EstimatedHourlyUSD: types.EstimateHourlyRate(b),
+		EstimateUpperBound: b.Status == types.StatusRunning && types.EstimateIsUpperBound(b),
 		LastActiveAt:       b.LastActiveAt,
 	}
 }

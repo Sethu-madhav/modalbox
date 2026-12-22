@@ -1,0 +1,558 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Sethu-madhav/modalbox/internal/batch"
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
+	"github.com/Sethu-madhav/modalbox/internal/types"
+)
+
+const (
+	// maxActiveRuns and maxActiveSandboxes bound what one server can have
+	// billing at a time: together, its runs get no more sandboxes than a
+	// single `modalbox run`. A sandbox that prepares a recipe is extra.
+	maxActiveRuns      = 3
+	maxActiveSandboxes = batch.MaxCount
+
+	maxFinishedRuns   = 20        // kept for status queries
+	maxRunOutputBytes = 256 << 10 // kept per run
+	defaultStopWait   = 5 * time.Minute
+	stopRemoveTimeout = time.Minute
+)
+
+// Run states.
+const (
+	runRunning   = "running"
+	runStopping  = "stopping"
+	runSucceeded = "succeeded"
+	runFailed    = "failed"
+	runCancelled = "cancelled"
+)
+
+// RunsConfig enables the modalbox_run tools; see WithRuns.
+type RunsConfig struct {
+	// Deps are used for every run. Out and ErrOut are ignored (a run's output
+	// is kept in memory for modalbox_run_status), and SSHPubKey is filled in
+	// from the server's PublicKeyProvider if empty.
+	Deps batch.Deps
+	// AllowedDirs are the directories runs may read inputs from and write
+	// outputs to; see ResolveAllowedDirs.
+	AllowedDirs []string
+	// Unavailable, when set, is why this server cannot do runs.
+	Unavailable error
+	// Log receives a message when the server stops while runs are active.
+	Log io.Writer
+}
+
+// WithRuns adds the tools that start, follow and stop runs. A run lives until
+// it is done, cancelled, or the server stops: ServeStdio cancels all runs and
+// waits for their sandboxes to be removed before it returns. Anything else
+// that serves requests must call StopRuns itself.
+func WithRuns(cfg RunsConfig) ServerOption {
+	return func(s *Server) {
+		if cfg.Log == nil {
+			cfg.Log = io.Discard
+		}
+		if cfg.Deps.NewRunID == nil {
+			cfg.Deps.NewRunID = fanout.NewRunID
+		}
+		s.runs = &runManager{cfg: cfg, paths: localPaths{dirs: cfg.AllowedDirs}, stopWait: defaultStopWait, stopping: make(chan struct{})}
+	}
+}
+
+// runManager owns the runs of one server. Their contexts do not descend from
+// any request's.
+type runManager struct {
+	cfg      RunsConfig
+	paths    localPaths
+	stopWait time.Duration
+
+	mu       sync.Mutex
+	runs     []*managedRun // oldest first
+	stopOnce sync.Once
+	stopping chan struct{} // closed when the server is stopping
+	wg       sync.WaitGroup
+}
+
+func (m *runManager) isStopping() bool {
+	select {
+	case <-m.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+// start registers and launches a run and returns at once.
+func (m *runManager) start(deps batch.Deps, opts batch.Options, plan runPlan) (*managedRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.isStopping() {
+		return nil, errors.New("the server is stopping")
+	}
+	active, sandboxes := 0, 0
+	for _, r := range m.runs {
+		if !r.finished() {
+			active++
+			sandboxes += r.plan.Sandboxes
+		}
+	}
+	if active >= maxActiveRuns {
+		return nil, fmt.Errorf("%d runs are already active, the most this server allows; wait for one or cancel it", active)
+	}
+	if sandboxes+plan.Sandboxes > maxActiveSandboxes {
+		return nil, fmt.Errorf("the active runs use %d sandboxes and this one needs %d; this server allows %d at a time", sandboxes, plan.Sandboxes, maxActiveSandboxes)
+	}
+
+	id, err := m.newRunID(deps.NewRunID, opts.CollectDir)
+	if err != nil {
+		return nil, err
+	}
+	opts.RunID = id
+	opts.JSON = true // live stdout goes to ErrOut with the rest
+	if opts.CollectDir != "" {
+		plan.CollectDir = filepath.Join(opts.CollectDir, id)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &managedRun{id: id, plan: plan, cancel: cancel, startedAt: time.Now(), done: make(chan struct{}), log: &outputLog{limit: maxRunOutputBytes}}
+	r.boxes = trackBoxes(&deps)
+	deps.Out, deps.ErrOut = io.Discard, r.log
+	m.runs = append(m.runs, r)
+	m.wg.Go(func() {
+		defer cancel()
+		res, err := batch.Run(ctx, deps, opts)
+		r.finish(res, err, ctx.Err() != nil)
+		m.forgetOld()
+	})
+	return r, nil
+}
+
+// newRunID picks an id that no run of this server has and whose collect
+// directory does not exist yet, so a run only ever writes into a new one.
+func (m *runManager) newRunID(gen func() (string, error), collectDir string) (string, error) {
+	for range 10 {
+		id, err := gen()
+		if err != nil {
+			return "", fmt.Errorf("generate run id: %w", err)
+		}
+		if m.find(id) != nil {
+			continue
+		}
+		if collectDir != "" {
+			if _, err := os.Lstat(filepath.Join(collectDir, id)); err == nil {
+				continue
+			}
+		}
+		return id, nil
+	}
+	return "", errors.New("could not find a free run id")
+}
+
+func (m *runManager) find(id string) *managedRun {
+	for _, r := range m.runs {
+		if r.id == id {
+			return r
+		}
+	}
+	return nil
+}
+
+func (m *runManager) get(id string) (*managedRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r := m.find(strings.TrimSpace(id)); r != nil {
+		return r, nil
+	}
+	return nil, fmt.Errorf("no run %q in this server; it knows the runs it started itself, and the last %d finished ones", id, maxFinishedRuns)
+}
+
+func (m *runManager) list() []*managedRun {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]*managedRun(nil), m.runs...)
+}
+
+// forgetOld drops the oldest finished runs beyond maxFinishedRuns.
+func (m *runManager) forgetOld() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	finished := 0
+	for _, r := range m.runs {
+		if r.finished() {
+			finished++
+		}
+	}
+	kept := m.runs[:0]
+	for _, r := range m.runs {
+		if finished > maxFinishedRuns && r.finished() {
+			finished--
+			continue
+		}
+		kept = append(kept, r)
+	}
+	clear(m.runs[len(kept):])
+	m.runs = kept
+}
+
+// beginStop refuses new runs and stops the active ones, without waiting.
+//
+// It removes their sandboxes itself instead of leaving that to batch.Run,
+// which first waits for the interrupted commands: MCP clients typically give
+// a server a few seconds between closing its stdin and killing it, and every
+// sandbox still there at that point is billed until its max_runtime.
+func (m *runManager) beginStop() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		m.mu.Lock()
+		close(m.stopping)
+		runs := append([]*managedRun(nil), m.runs...)
+		m.mu.Unlock()
+		for _, r := range runs {
+			if !r.finished() {
+				r.stop()
+				r.boxes.removeAll(&m.wg)
+			}
+		}
+	})
+}
+
+// waitStopped waits up to stopWait for beginStop to take effect and reports
+// sandboxes that may still be running.
+func (m *runManager) waitStopped() {
+	if m == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(m.stopWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		fmt.Fprintf(m.cfg.Log, "[modalbox mcp] gave up waiting for runs to stop after %s\n", m.stopWait)
+	}
+	for _, r := range m.list() {
+		if left := r.boxes.running(); len(left) > 0 {
+			fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: may still be running and billed: %s (remove with `modalbox rm --force NAME`; Modal ends them at their maximum runtime)\n", r.id, strings.Join(left, ", "))
+		}
+	}
+}
+
+// StopRuns cancels every active run, removes its sandboxes and waits for that
+// (at most a few minutes). No run can be started afterwards.
+func (s *Server) StopRuns() {
+	s.runs.beginStop()
+	s.runs.waitStopped()
+}
+
+// managedRun is one run, active or finished.
+type managedRun struct {
+	id        string
+	plan      runPlan
+	cancel    context.CancelFunc
+	startedAt time.Time
+	done      chan struct{} // closed when outcome is set
+	log       *outputLog
+	boxes     *boxTracker
+
+	stopped atomic.Bool
+	outcome *runOutcome // set before done is closed
+}
+
+// runOutcome is what is kept of a finished run.
+type runOutcome struct {
+	state      string
+	err        string
+	finishedAt time.Time
+	sandboxes  []sandboxView
+	items      []itemView
+	problems   []string
+	cost       fanout.CostEstimate
+	billedNote string
+	running    []string
+}
+
+func (r *managedRun) finished() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *managedRun) stop() {
+	r.stopped.Store(true)
+	r.cancel()
+}
+
+// activeState is the state of a run that is not finished.
+func (r *managedRun) activeState() string {
+	if r.stopped.Load() {
+		return runStopping
+	}
+	return runRunning
+}
+
+func (r *managedRun) finish(res *batch.Result, err error, cancelled bool) {
+	now := time.Now()
+	members := r.boxes.snapshot()
+	o := &runOutcome{
+		state:      runSucceeded,
+		finishedAt: now,
+		cost:       fanout.EstimateCost(members, now),
+		billedNote: fanout.BilledCostNote(members),
+		running:    r.boxes.running(),
+	}
+	switch {
+	case err == nil:
+	case cancelled:
+		o.state = runCancelled
+	default:
+		o.state = runFailed
+	}
+	inResult := map[string]bool{}
+	if res != nil {
+		for _, s := range res.Sandboxes {
+			inResult[s.Name] = true
+			o.sandboxes = append(o.sandboxes, newSandboxView(s, now))
+		}
+		for _, it := range res.Items {
+			o.items = append(o.items, newItemView(it))
+		}
+		o.problems = clipList(res.Problems, 20)
+	} else if err != nil {
+		o.err = clip(err.Error(), 4000)
+	}
+	for _, m := range members { // the sandbox that prepared the recipe
+		if !inResult[m.Name] {
+			o.sandboxes = append(o.sandboxes, liveSandboxView(m, now))
+		}
+	}
+	r.outcome = o
+	close(r.done)
+}
+
+// boxTracker follows the sandboxes a run creates, for status while batch.Run
+// is still going and for removing them quickly when the server stops.
+type boxTracker struct {
+	remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
+
+	mu    sync.Mutex
+	boxes []*trackedBox
+}
+
+type trackedBox struct {
+	member fanout.Member // guarded by boxTracker.mu
+
+	removeMu sync.Mutex // held while removing
+	removed  bool       // guarded by removeMu
+}
+
+// trackBoxes makes deps report to a new tracker.
+func trackBoxes(deps *batch.Deps) *boxTracker {
+	t := &boxTracker{remove: deps.Remove}
+	st, lc := deps.Store, deps.Lifecycle
+	if t.remove == nil {
+		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error { return boxops.Remove(ctx, b, st, lc) }
+	}
+	deps.Lifecycle = trackedLifecycle{LifecycleClient: lc, boxes: t}
+	deps.Remove = t.removeOnce
+	return t
+}
+
+type trackedLifecycle struct {
+	types.LifecycleClient
+	boxes *boxTracker
+}
+
+func (l trackedLifecycle) Create(ctx context.Context, opts types.CreateOpts) (*types.Box, error) {
+	box, err := l.LifecycleClient.Create(ctx, opts)
+	if err == nil && box != nil {
+		l.boxes.add(box)
+	}
+	return box, err
+}
+
+func (l trackedLifecycle) Terminate(ctx context.Context, box *types.Box) error {
+	err := l.LifecycleClient.Terminate(ctx, box)
+	if err == nil && box != nil {
+		l.boxes.ended(box.Name)
+	}
+	return err
+}
+
+func (t *boxTracker) add(box *types.Box) {
+	cp := *box
+	cp.Status = types.StatusRunning
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.boxes = append(t.boxes, &trackedBox{member: fanout.Member{
+		Name: cp.Name, SandboxID: cp.SandboxID, Status: fanout.StateRunning, Box: &cp,
+		StartedAt: time.Now(), HourlyUSD: types.EstimateHourlyRate(&cp), UpperBound: types.EstimateIsUpperBound(&cp),
+	}})
+}
+
+func (t *boxTracker) find(name string) *trackedBox {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, b := range t.boxes {
+		if b.member.Name == name {
+			return b
+		}
+	}
+	return nil
+}
+
+func (t *boxTracker) ended(name string) {
+	b := t.find(name)
+	if b == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if b.member.EndedAt.IsZero() {
+		b.member.EndedAt, b.member.Status = time.Now(), fanout.StateRemoved
+	}
+}
+
+// removeOnce removes a sandbox unless that was already done, so that batch.Run
+// and a stopping server can both ask for it. A failed attempt can be repeated.
+func (t *boxTracker) removeOnce(ctx context.Context, box *types.Box, errOut io.Writer) error {
+	b := t.find(box.Name)
+	if b == nil {
+		return t.remove(ctx, box, errOut)
+	}
+	b.removeMu.Lock()
+	defer b.removeMu.Unlock()
+	if b.removed {
+		return nil
+	}
+	if err := t.remove(ctx, box, errOut); err != nil {
+		return err
+	}
+	b.removed = true
+	t.ended(box.Name)
+	return nil
+}
+
+// removeAll starts removing every sandbox that is still running.
+func (t *boxTracker) removeAll(wg *sync.WaitGroup) {
+	for _, m := range t.snapshot() {
+		if !m.EndedAt.IsZero() {
+			continue
+		}
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), stopRemoveTimeout)
+			defer cancel()
+			_ = t.removeOnce(ctx, m.Box, io.Discard) // batch.Run tries again and reports it
+		})
+	}
+}
+
+// snapshot returns copies of the tracked sandboxes.
+func (t *boxTracker) snapshot() []*fanout.Member {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]*fanout.Member, 0, len(t.boxes))
+	for _, b := range t.boxes {
+		m := b.member
+		out = append(out, &m)
+	}
+	return out
+}
+
+func (t *boxTracker) running() []string {
+	var names []string
+	for _, m := range t.snapshot() {
+		if m.EndedAt.IsZero() {
+			names = append(names, m.Name)
+		}
+	}
+	return names
+}
+
+// outputLog keeps the last limit bytes of a run's output.
+type outputLog struct {
+	limit int
+
+	mu      sync.Mutex
+	buf     []byte
+	dropped bool
+}
+
+func (l *outputLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf = append(l.buf, p...)
+	// Cut only now and then, so that not every write moves the buffer.
+	if len(l.buf) > 2*l.limit {
+		l.buf = append([]byte(nil), l.buf[len(l.buf)-l.limit:]...)
+		if i := bytes.IndexByte(l.buf, '\n'); i >= 0 {
+			l.buf = l.buf[i+1:]
+		}
+		l.dropped = true
+	}
+	return len(p), nil
+}
+
+// tail returns at most n lines and maxBytes bytes from the end, and whether
+// there was more before them. Of a line rewritten with carriage returns, as
+// progress bars do, only the last state is returned.
+func (l *outputLog) tail(n, maxBytes int) (text string, more bool) {
+	l.mu.Lock()
+	data, more := string(l.buf), l.dropped
+	l.mu.Unlock()
+	lines := strings.Split(strings.TrimRight(data, "\n"), "\n")
+	size, first := 0, len(lines)
+	for first > 0 && len(lines)-first < n {
+		line := strings.TrimRight(lines[first-1], "\r")
+		if i := strings.LastIndexByte(line, '\r'); i >= 0 {
+			line = line[i+1:]
+		}
+		line = clip(line, 1000)
+		if size += len(line) + 1; size > maxBytes {
+			break
+		}
+		first--
+		lines[first] = line
+	}
+	return strings.Join(lines[first:], "\n"), more || first > 0
+}
+
+// clip shortens s to about n bytes without splitting a character.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + "..."
+}
+
+func clipList(list []string, n int) []string {
+	out := make([]string, 0, min(len(list), n+1))
+	for i, s := range list {
+		if i == n {
+			return append(out, fmt.Sprintf("... and %d more", len(list)-n))
+		}
+		out = append(out, clip(s, 500))
+	}
+	return out
+}
