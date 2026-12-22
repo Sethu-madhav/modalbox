@@ -30,6 +30,19 @@ const (
 	stdinFinishGrace = 10 * time.Second
 )
 
+// CheckTimeout validates a time limit for StreamCommand; 0 means none. Modal's SDK
+// refuses to start a command whose limit is not in whole seconds, which would
+// show only once sandboxes exist and are billed.
+func CheckTimeout(d time.Duration) error {
+	switch {
+	case d < 0:
+		return fmt.Errorf("%w: --timeout must not be negative", types.ErrInvalidConfig)
+	case d%time.Second != 0:
+		return fmt.Errorf("%w: --timeout must be whole seconds (got %s)", types.ErrInvalidConfig, d)
+	}
+	return nil
+}
+
 // StreamCommand runs argv in box, streaming stdout/stderr into the writers
 // (which it closes when done), and returns the exit code. started reports
 // whether the remote process was launched. A non-nil error means no exit code

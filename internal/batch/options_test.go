@@ -45,6 +45,8 @@ func TestRunOptionsNormalize(t *testing.T) {
 		{name: "bad after", mut: func(o *Options) { o.After = "nuke" }, wantErr: "--after"},
 		{name: "too many", mut: func(o *Options) { o.Count = MaxCount + 1 }, wantErr: "maximum of 16"},
 		{name: "retries need items", mut: func(o *Options) { o.Retries = 1 }, wantErr: "--retries needs work items"},
+		{name: "timeout not whole seconds", mut: func(o *Options) { o.Timeout = 1500 * time.Millisecond }, wantErr: "whole seconds (got 1.5s)"},
+		{name: "negative timeout", mut: func(o *Options) { o.Timeout = -time.Second }, wantErr: "negative"},
 		{name: "timeout beyond lifetime", mut: func(o *Options) { o.Timeout = 2 * time.Hour }, wantErr: "longer than --max-runtime"},
 		{name: "lifetime too long", mut: func(o *Options) { o.MaxRuntime = 25 * time.Hour }, wantErr: "--max-runtime"},
 		{name: "lifetime too short", mut: func(o *Options) { o.MaxRuntime = time.Second }, wantErr: "--max-runtime"},

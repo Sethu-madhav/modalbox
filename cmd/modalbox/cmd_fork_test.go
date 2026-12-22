@@ -405,6 +405,7 @@ func TestForkOptionsNormalize(t *testing.T) {
 		{name: "bad after", opts: forkOptions{Count: 2, Parallel: 1, After: "nuke"}, wantErr: "--after"},
 		{name: "collect needs command", opts: forkOptions{Count: 2, Parallel: 1, CollectDir: "out"}, wantErr: "--collect requires a command"},
 		{name: "timeout needs command", opts: forkOptions{Count: 2, Parallel: 1, Timeout: time.Second}, wantErr: "--timeout requires a command"},
+		{name: "timeout not whole seconds", opts: forkOptions{Count: 2, Parallel: 1, Command: cmd, Timeout: 1500 * time.Millisecond}, wantErr: "whole seconds (got 1.5s)"},
 		{name: "default with command", opts: forkOptions{Count: 2, Parallel: 1, Command: cmd}, after: forkAfterPause},
 		{name: "default without command", opts: forkOptions{Count: 2, Parallel: 1}, after: forkAfterKeep},
 		{name: "explicit rm without command", opts: forkOptions{Count: 2, Parallel: 1, After: "RM"}, after: forkAfterRm},
@@ -799,9 +800,9 @@ func TestRunForkTimeout(t *testing.T) {
 	h := newForkHarness(t, forkSourceBox("dev1"))
 	start := time.Now()
 	err := runFork(context.Background(), h.deps(), forkOptions{
-		Source: "dev1", Count: 1, Parallel: 1, Timeout: 300 * time.Millisecond, Command: []string{"sleep", "20"},
+		Source: "dev1", Count: 1, Parallel: 1, Timeout: time.Second, Command: []string{"sleep", "20"},
 	})
-	if err == nil || !strings.Contains(err.Error(), "timed out after 300ms") {
+	if err == nil || !strings.Contains(err.Error(), "timed out after 1s") {
 		t.Fatalf("error = %v, want timeout", err)
 	}
 	if time.Since(start) > 10*time.Second {

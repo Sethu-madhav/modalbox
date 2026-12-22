@@ -438,14 +438,14 @@ func TestRunTeardownOnFailureTimeoutAndPartialCreate(t *testing.T) {
 	h.lc.createErr = map[string]error{"run-abc123-3": errors.New("modal quota exceeded")}
 	script := `case "$MODALBOX_RUN_INDEX" in 0) exit 0 ;; 1) exit 7 ;; 2) sleep 30 ;; esac`
 	start := time.Now()
-	err := runRun(ctx, h.deps(), runOptions{Count: 4, Parallel: 4, Timeout: 500 * time.Millisecond, Command: []string{"/bin/sh", "-c", script}})
+	err := runRun(ctx, h.deps(), runOptions{Count: 4, Parallel: 4, Timeout: time.Second, Command: []string{"/bin/sh", "-c", script}})
 	if err == nil {
 		t.Fatal("expected failure")
 	}
 	if time.Since(start) > 15*time.Second {
 		t.Fatalf("timeout not enforced")
 	}
-	for _, want := range []string{"run-abc123-1: exit 7", "run-abc123-2: timed out after 500ms", "run-abc123-3: create failed (modal quota exceeded)"} {
+	for _, want := range []string{"run-abc123-1: exit 7", "run-abc123-2: timed out after 1s", "run-abc123-3: create failed (modal quota exceeded)"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error missing %q: %v", want, err)
 		}

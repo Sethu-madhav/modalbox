@@ -133,7 +133,7 @@ func newForkCmd() *cobra.Command {
 	cmd.Flags().IntVar(&opts.Parallel, "parallel", forkDefaultParallel, "Maximum concurrent clone creates")
 	cmd.Flags().StringVar(&opts.CollectDir, "collect", "", "Write each clone's changes as DIR/<clone>.patch (requires a command)")
 	cmd.Flags().StringVar(&opts.After, "after", "", "What to do with clones afterwards: pause, keep, or rm (default: pause with a command, keep without)")
-	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 0, "Per-clone time limit for the command (e.g. 30m; default: none)")
+	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 0, "Per-clone time limit for the command, in whole seconds (e.g. 30m; default: none)")
 	cmd.Flags().StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp+". Overrides an inherited tag with the same key")
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
 
@@ -165,8 +165,8 @@ func (o *forkOptions) normalize() error {
 	if o.Parallel < 1 {
 		return fmt.Errorf("%w: --parallel must be at least 1 (got %d)", types.ErrInvalidConfig, o.Parallel)
 	}
-	if o.Timeout < 0 {
-		return fmt.Errorf("%w: --timeout must not be negative", types.ErrInvalidConfig)
+	if err := fanout.CheckTimeout(o.Timeout); err != nil {
+		return err
 	}
 	for k := range o.Tags {
 		if strings.EqualFold(strings.TrimSpace(k), fanout.TagRun) {
