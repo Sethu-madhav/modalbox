@@ -48,6 +48,18 @@ type forkFakeLifecycle struct {
 
 	execs  []forkFakeExec
 	onExec func(box *types.Box, argv []string)
+	// wrapPipes, when set, may replace the streams of an exec.
+	wrapPipes func(box *types.Box, argv []string, p *types.ExecPipes)
+}
+
+func (f *forkFakeLifecycle) wrapped(box *types.Box, argv []string, p *types.ExecPipes, err error) (*types.ExecPipes, error) {
+	f.mu.Lock()
+	wrap := f.wrapPipes
+	f.mu.Unlock()
+	if err == nil && wrap != nil {
+		wrap(box, argv, p)
+	}
+	return p, err
 }
 
 type forkFakeExec struct {
@@ -171,7 +183,8 @@ func (f *forkFakeLifecycle) ExecStream(ctx context.Context, box *types.Box, argv
 	for i, a := range argv {
 		local[i] = strings.ReplaceAll(a, "/home/dev/workspace", ws)
 	}
-	return localExecPipes(ctx, local, env)
+	p, err := localExecPipes(ctx, local, env)
+	return f.wrapped(box, argv, p, err)
 }
 
 func (f *forkFakeLifecycle) commandExecs(marker string) []forkFakeExec {
@@ -308,6 +321,8 @@ func (h *forkHarness) deps() forkDeps {
 		BaseOpts:  types.CreateOpts{AppName: "modalbox", SSHPubKey: "ssh-ed25519 AAAAtest user@mac"},
 		Out:       h.out,
 		ErrOut:    h.errOut,
+
+		CollectBackoff: time.Millisecond,
 	}
 }
 
@@ -392,6 +407,7 @@ func TestForkOptionsNormalize(t *testing.T) {
 		{name: "bad after", opts: forkOptions{Count: 2, Parallel: 1, After: "nuke"}, wantErr: "--after"},
 		{name: "collect needs command", opts: forkOptions{Count: 2, Parallel: 1, CollectDir: "out"}, wantErr: "--collect requires a command"},
 		{name: "timeout needs command", opts: forkOptions{Count: 2, Parallel: 1, Timeout: time.Second}, wantErr: "--timeout requires a command"},
+		{name: "timeout not whole seconds", opts: forkOptions{Count: 2, Parallel: 1, Command: cmd, Timeout: 1500 * time.Millisecond}, wantErr: "whole seconds (got 1.5s)"},
 		{name: "default with command", opts: forkOptions{Count: 2, Parallel: 1, Command: cmd}, after: forkAfterPause},
 		{name: "default without command", opts: forkOptions{Count: 2, Parallel: 1}, after: forkAfterKeep},
 		{name: "explicit rm without command", opts: forkOptions{Count: 2, Parallel: 1, After: "RM"}, after: forkAfterRm},
@@ -786,9 +802,9 @@ func TestRunForkTimeout(t *testing.T) {
 	h := newForkHarness(t, forkSourceBox("dev1"))
 	start := time.Now()
 	err := runFork(context.Background(), h.deps(), forkOptions{
-		Source: "dev1", Count: 1, Parallel: 1, Timeout: 300 * time.Millisecond, Command: []string{"sleep", "20"},
+		Source: "dev1", Count: 1, Parallel: 1, Timeout: time.Second, Command: []string{"sleep", "20"},
 	})
-	if err == nil || !strings.Contains(err.Error(), "timed out after 300ms") {
+	if err == nil || !strings.Contains(err.Error(), "timed out after 1s") {
 		t.Fatalf("error = %v, want timeout", err)
 	}
 	if time.Since(start) > 10*time.Second {
@@ -889,6 +905,10 @@ esac`
 // as it was, instead of repeating (and conflicting with) that earlier work.
 func TestRunForkCollectExcludesSourceUncommittedChanges(t *testing.T) {
 	requireGit(t)
+	// The scripts run with this process's environment, so their temporary files
+	// go here and not where other test runs have theirs.
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
 	src := forkSourceBox("dev1")
 	src.RepoURL = "git@github.com:acme/webapp.git"
 	h := newForkHarness(t, src)
@@ -949,7 +969,7 @@ esac`
 	if !strings.Contains(status, "?? wip.txt") || !strings.Contains(status, " M a.txt") {
 		t.Errorf("clone index was modified while recording the starting tree; status:\n%s", status)
 	}
-	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "modalbox-fork-index.*"))
+	leftovers, _ := filepath.Glob(filepath.Join(tmpDir, "modalbox-fork-index.*"))
 	if len(leftovers) != 0 {
 		t.Errorf("temporary index files left behind: %v", leftovers)
 	}

@@ -576,6 +576,9 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (create
 	c.noteImageUse(ctx, imgSpec.ImageID)
 	modalRuntime := modalRuntimeFromType(resolved.Runtime)
 	bootstrapEnv := buildBootstrapEnv(resolved.SSHPubKey, resolved.AuthToken, resolved.Services, resolved.EncryptedPort, resolved.Runtime, resolved.EnvVars)
+	if resolved.NoServices && len(resolved.Services) == 0 {
+		bootstrapEnv["MODALBOX_SERVICES"] = noServices
+	}
 
 	var sb sandboxHandle
 	var refused refusedOptions
@@ -1971,12 +1974,21 @@ func buildImageSpec(opts types.CreateOpts) imageSpec {
 	}
 }
 
+// noServices is a MODALBOX_SERVICES value that enables nothing. An empty value
+// means the same to image/init.sh, but the init script is part of the image, and
+// the one in boxes and snapshots made by older versions ignores an empty value.
+const noServices = ","
+
+// buildBootstrapEnv renders the environment modalbox-init reads. Without services
+// MODALBOX_SERVICES is left out, which keeps what the filesystem has on record.
 func buildBootstrapEnv(sshPubKey, authToken string, services []string, port int, rt types.Runtime, envVars map[string]string) map[string]string {
 	env := map[string]string{
 		"MODALBOX_AUTH_TOKEN": authToken,
-		"MODALBOX_SERVICES":   strings.Join(services, ","),
 		"MODALBOX_PORT":       strconv.Itoa(port),
 		"MODALBOX_RUNTIME":    string(rt),
+	}
+	if len(services) > 0 {
+		env["MODALBOX_SERVICES"] = strings.Join(services, ",")
 	}
 	if strings.TrimSpace(sshPubKey) != "" {
 		env["MODALBOX_SSH_PUBKEY"] = strings.TrimSpace(sshPubKey)

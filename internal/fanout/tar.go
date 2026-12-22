@@ -36,6 +36,37 @@ func (r *TarResult) skip(name, reason string) {
 	}
 }
 
+// ErrTruncated is returned by ExtractTar for an archive that stops without the
+// end marker every tar writes last.
+var ErrTruncated = errors.New("the archive is incomplete: it stops before its end marker")
+
+// archiveReader remembers whether its source has ended. tar.Reader reports a
+// source that ends between two entries with the same io.EOF as the end marker,
+// but reads up to the end of the source only in the first case.
+type archiveReader struct {
+	r     io.Reader
+	ended error // what the source ended with, usually io.EOF
+}
+
+func (a *archiveReader) Read(p []byte) (int, error) {
+	if a.ended != nil {
+		return 0, a.ended
+	}
+	n, err := a.r.Read(p)
+	if n > 0 && err != nil {
+		// Not seen as the end until the next Read, which comes only if the
+		// tar reader wants more.
+		a.r = eofReader{err}
+		err = nil
+	}
+	a.ended = err
+	return n, err
+}
+
+type eofReader struct{ err error }
+
+func (e eofReader) Read([]byte) (int, error) { return 0, e.err }
+
 // ExtractTar unpacks a tar stream into the existing directory dest without
 // ever writing outside it:
 //
@@ -46,26 +77,48 @@ func (r *TarResult) skip(name, reason string) {
 //   - nothing is written through a symlink: every parent directory is checked
 //     with Lstat and must be a real directory, and files are created with
 //     O_EXCL, so an existing name (including a symlink) is an error;
-//   - symlinks are recreated only if their target is relative and resolves
-//     inside dest; hard links only if they point at a regular file already
-//     extracted; other links, devices, and FIFOs are skipped and reported in
+//   - symlinks are recreated only if their target is relative and stays inside
+//     dest, also when followed through the other links in the archive;
+//     hard links only if they point at a regular file already extracted;
+//     other links, devices, and FIFOs are skipped and reported in
 //     the result;
 //   - setuid, setgid, and sticky bits are dropped, and the owner can always
 //     read and write what was extracted.
 //
 // All writes go through an os.Root on dest as a second line of defence.
-func ExtractTar(r io.Reader, dest string) (TarResult, error) {
-	var res TarResult
+//
+// The extraction succeeds only if the archive is complete, which its end marker
+// shows: a stream that breaks between two entries is ErrTruncated. Errors that
+// come from this machine or from what is in the archive, not from the stream,
+// are Permanent.
+func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return res, err
 	}
 	defer root.Close()
 
-	tr := tar.NewReader(r)
+	// Where a link leads depends on links that may come later, so they are
+	// checked again at the end, also of an extraction that fails: the caller may
+	// keep what has arrived.
+	var links []string
+	src := &archiveReader{r: r}
+	defer func() {
+		if err != nil && src.ended == nil && !errors.Is(err, tar.ErrHeader) {
+			err = Permanent(err)
+		}
+		if lerr := removeEscapingLinks(root, links, &res); err == nil {
+			err = lerr
+		}
+	}()
+
+	tr := tar.NewReader(src)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if src.ended != nil {
+				return res, ErrTruncated
+			}
 			return res, nil
 		}
 		if err != nil {
@@ -105,11 +158,14 @@ func ExtractTar(r io.Reader, dest string) (TarResult, error) {
 				res.skip(name, reason)
 				continue
 			}
-			if err := root.Symlink(hdr.Linkname, name); err != nil {
+			if err := root.Symlink(hdr.Linkname, name); errors.Is(err, fs.ErrExist) {
+				return res, nameTaken(name)
+			} else if err != nil {
 				res.skip(name, fmt.Sprintf("could not create symlink: %v", err))
 				continue
 			}
 			res.Links++
+			links = append(links, name)
 		case tar.TypeLink:
 			target, err := archiveName(hdr.Linkname)
 			if err != nil || target == "." {
@@ -194,8 +250,17 @@ func ensureParents(root *os.Root, name string) error {
 	return nil
 }
 
+// nameTaken is the error for an entry whose name exists already. tar archives a
+// file once, so this is nearly always the disk's doing.
+func nameTaken(name string) error {
+	return fmt.Errorf("create %q: %w; this disk may not tell apart names that differ only in upper and lower case", name, fs.ErrExist)
+}
+
 func writeFileExclusive(root *os.Root, name string, perm fs.FileMode, src io.Reader) (int64, error) {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if errors.Is(err, fs.ErrExist) {
+		return 0, nameTaken(name)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("create %q: %w", name, err)
 	}
@@ -209,8 +274,8 @@ func writeFileExclusive(root *os.Root, name string, perm fs.FileMode, src io.Rea
 	return n, nil
 }
 
-// unsafeSymlink returns why a symlink at name pointing at target would escape
-// the extraction root, or "" if it stays inside.
+// unsafeSymlink returns why a symlink at name pointing at target must not be
+// created, or "". It looks only at the text; removeEscapingLinks does the rest.
 func unsafeSymlink(name, target string) string {
 	switch {
 	case target == "":
@@ -230,13 +295,87 @@ func unsafeSymlink(name, target string) string {
 	return ""
 }
 
+// maxLinkHops bounds how many symlinks escapes follows. Operating systems give
+// up earlier (Linux after 40, macOS after 32).
+const maxLinkHops = 255
+
+// removeEscapingLinks deletes those of the extracted links that lead out of
+// root when followed.
+func removeEscapingLinks(root *os.Root, links []string, res *TarResult) error {
+	var bad []string
+	for _, name := range links {
+		out, err := escapes(root, name)
+		if err != nil {
+			return fmt.Errorf("check symlink %q: %w", name, err)
+		}
+		if out {
+			bad = append(bad, name)
+		}
+	}
+	// Only now, so that every link was judged with all of them in place. One that
+	// stays inside passes through none that does not, so it is still fine.
+	for _, name := range bad {
+		if err := root.Remove(name); err != nil {
+			return fmt.Errorf("remove unsafe symlink %q: %w", name, err)
+		}
+		res.Links--
+		res.skip(name, "symlink leads outside the output directory through other symlinks")
+	}
+	return nil
+}
+
+// escapes follows the symlink name the way an operating system does, one path
+// element at a time, and reports whether that ever leaves root. It asks the disk
+// about each element instead of using the names in the archive, because on some
+// disks "S" also finds "s". Elements that cannot be found count as directories, and
+// a chain that does not end counts as escaping.
+func escapes(root *os.Root, name string) (bool, error) {
+	var at []string // where we are, below root and free of symlinks
+	todo := strings.Split(name, "/")
+	for hops := 0; len(todo) > 0; {
+		elem := todo[0]
+		todo = todo[1:]
+		switch elem {
+		case "", ".":
+			continue
+		case "..":
+			if len(at) == 0 {
+				return true, nil
+			}
+			at = at[:len(at)-1]
+			continue
+		}
+		at = append(at, elem)
+		p := strings.Join(at, "/")
+		fi, err := root.Lstat(p)
+		if err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+			continue // not there, below a file, or a name this system refuses
+		}
+		if hops++; hops > maxLinkHops {
+			return true, nil
+		}
+		target, err := root.Readlink(p)
+		if err != nil {
+			return false, err
+		}
+		target = filepath.ToSlash(target)
+		if strings.HasPrefix(target, "/") || filepath.VolumeName(target) != "" {
+			return true, nil
+		}
+		at = at[:len(at)-1]
+		todo = append(strings.Split(target, "/"), todo...)
+	}
+	return false, nil
+}
+
 func filePerm(mode int64) fs.FileMode { return fs.FileMode(mode)&0o777 | 0o600 }
 func dirPerm(mode int64) fs.FileMode  { return fs.FileMode(mode)&0o777 | 0o700 }
 
 // WriteTar writes local (a file or a directory) as a tar stream for
 // `tar -x -C <dir>` on the remote side. A directory's contents are written
 // relative to it (the directory itself becomes <dir>); a file is written as a
-// single entry named fileName. Symlinks inside a directory are kept as
+// single entry named fileName. If local itself is a symlink, what it points at
+// is sent. Symlinks inside a directory are kept as
 // symlinks, never followed; other special files are skipped and reported.
 // Ownership is not recorded, and permission bits are kept except setuid,
 // setgid, and sticky (on Windows, 0644 files and 0755 directories).
@@ -256,11 +395,17 @@ func WriteTar(w io.Writer, local, fileName string) (TarResult, error) {
 			return res, err
 		}
 	case fi.IsDir():
-		err := filepath.WalkDir(local, func(p string, d fs.DirEntry, walkErr error) error {
+		// With a separator at the end a symlink to a directory is walked too;
+		// WalkDir would otherwise see only the link.
+		top := local
+		if !os.IsPathSeparator(top[len(top)-1]) {
+			top += string(filepath.Separator)
+		}
+		err := filepath.WalkDir(top, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
-			if p == local {
+			if p == top {
 				return nil
 			}
 			rel, err := filepath.Rel(local, p)

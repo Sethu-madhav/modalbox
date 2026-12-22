@@ -91,7 +91,7 @@ func (f *runFakeLifecycle) ExecStream(ctx context.Context, box *types.Box, argv 
 		return nil, err
 	}
 	pipes.Stdin = stdin
-	return pipes, nil
+	return f.wrapped(box, argv, pipes, nil)
 }
 
 // startLocal starts cmd with stdout/stderr pipes adapted to types.ExecPipes.
@@ -171,6 +171,7 @@ func (h *runHarness) deps() runDeps {
 		Remove:         h.remove,
 		NewRunID:       func() (string, error) { return "abc123", nil },
 		InterruptGrace: 5 * time.Second,
+		CollectBackoff: time.Millisecond,
 	}
 }
 
@@ -438,14 +439,14 @@ func TestRunTeardownOnFailureTimeoutAndPartialCreate(t *testing.T) {
 	h.lc.createErr = map[string]error{"run-abc123-3": errors.New("modal quota exceeded")}
 	script := `case "$MODALBOX_RUN_INDEX" in 0) exit 0 ;; 1) exit 7 ;; 2) sleep 30 ;; esac`
 	start := time.Now()
-	err := runRun(ctx, h.deps(), runOptions{Count: 4, Parallel: 4, Timeout: 500 * time.Millisecond, Command: []string{"/bin/sh", "-c", script}})
+	err := runRun(ctx, h.deps(), runOptions{Count: 4, Parallel: 4, Timeout: time.Second, Command: []string{"/bin/sh", "-c", script}})
 	if err == nil {
 		t.Fatal("expected failure")
 	}
 	if time.Since(start) > 15*time.Second {
 		t.Fatalf("timeout not enforced")
 	}
-	for _, want := range []string{"run-abc123-1: exit 7", "run-abc123-2: timed out after 500ms", "run-abc123-3: create failed (modal quota exceeded)"} {
+	for _, want := range []string{"run-abc123-1: exit 7", "run-abc123-2: timed out after 1s", "run-abc123-3: create failed (modal quota exceeded)"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error missing %q: %v", want, err)
 		}
@@ -625,6 +626,9 @@ func TestRunFromSourcesAndGPUDefaults(t *testing.T) {
 		t.Errorf("a saved snapshot must not be re-snapshotted")
 	}
 	for _, o := range h.lc.createOpts {
+		if len(o.Services) != 0 || !o.NoServices {
+			t.Errorf("services = %v, none = %v; a service on record in the source box must not start", o.Services, o.NoServices)
+		}
 		if o.Image != "im-render-base" || o.Profile != types.ProfileGPU || o.GPU != "L4" || o.IdleSecs != types.DefaultGPUIdleSecs || o.SessionSecs != 5400 {
 			t.Errorf("create opts = image=%q profile=%s gpu=%q idle=%d session=%d", o.Image, o.Profile, o.GPU, o.IdleSecs, o.SessionSecs)
 		}
@@ -673,6 +677,31 @@ func TestRunCollectSkipsEscapingLinks(t *testing.T) {
 	}
 	if !strings.Contains(h.errOut.String(), "skipped 2 unsafe or special entries") {
 		t.Errorf("skipped links should be reported:\n%s", h.errOut.String())
+	}
+}
+
+// The healthy worker has nothing left to do when the last item's sandbox turns
+// out to be broken before the command could start.
+func TestRunHealthyWorkerWaitsForItemThatHasNotStarted(t *testing.T) {
+	h := newRunHarness(t)
+	h.lc.execErr = func(box *types.Box, argv []string) error {
+		line := strings.Join(argv, " ")
+		if box.Name == "run-abc123-0" && (strings.Contains(line, "item-marker") || line == "true") {
+			time.Sleep(300 * time.Millisecond)
+			return errors.New("sandbox sb-dead has terminated")
+		}
+		return nil
+	}
+	err := runRun(context.Background(), h.deps(), runOptions{
+		Count: 2, Parallel: 2, Items: []string{"a", "b"}, Command: []string{"echo", "item-marker {}"},
+	})
+	if err == nil || strings.Contains(err.Error(), "item #") {
+		t.Errorf("error = %v; only the broken sandbox is a problem, both items can be done", err)
+	}
+	for _, it := range []string{"a", "b"} {
+		if !strings.Contains(h.out.String(), "item-marker "+it) {
+			t.Errorf("item %s never ran:\n%s", it, h.errOut.String())
+		}
 	}
 }
 

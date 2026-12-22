@@ -30,12 +30,27 @@ const (
 	stdinFinishGrace = 10 * time.Second
 )
 
+// CheckTimeout validates a time limit for StreamCommand; 0 means none. Modal's SDK
+// refuses to start a command whose limit is not in whole seconds, which would
+// show only once sandboxes exist and are billed.
+func CheckTimeout(d time.Duration) error {
+	switch {
+	case d < 0:
+		return fmt.Errorf("%w: --timeout must not be negative", types.ErrInvalidConfig)
+	case d%time.Second != 0:
+		return fmt.Errorf("%w: --timeout must be whole seconds (got %s)", types.ErrInvalidConfig, d)
+	}
+	return nil
+}
+
 // StreamCommand runs argv in box, streaming stdout/stderr into the writers
 // (which it closes when done), and returns the exit code. started reports
 // whether the remote process was launched. A non-nil error means no exit code
 // is known (timeout, interrupt, or transport failure); for an interrupt its
-// text is ErrInterrupted.
-func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, stdoutW, stderrW io.WriteCloser) (code int, started bool, err error) {
+// text is ErrInterrupted. The output is for people to follow along: when some of
+// it is lost a line in stderrW says so, and the exit code still counts. onStart,
+// if not nil, is called as soon as the remote process is launched.
+func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, onStart func(), stdoutW, stderrW io.WriteCloser) (code int, started bool, err error) {
 	defer stdoutW.Close()
 	defer stderrW.Close()
 
@@ -56,8 +71,14 @@ func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box
 		return -1, false, fmt.Errorf("start command: %w", err)
 	}
 
-	code, waitErr := WaitDrained(cctx, pipes, stdoutW, stderrW, OutputDrainGrace)
-	if waitErr != nil {
+	if onStart != nil {
+		onStart()
+	}
+	res := waitDrained(cctx, pipes, nil, stdoutW, stderrW, OutputDrainGrace)
+	if res.stdoutErr != nil && !res.cut && cctx.Err() == nil {
+		fmt.Fprintf(stderrW, "(modalbox lost part of this command's output: %v)\n", res.stdoutErr)
+	}
+	if waitErr := res.waitErr; waitErr != nil {
 		var exitErr *types.ExitError
 		switch {
 		case errors.As(waitErr, &exitErr):
@@ -70,7 +91,7 @@ func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box
 			return -1, true, fmt.Errorf("wait for command: %w", waitErr)
 		}
 	}
-	return code, true, nil
+	return res.code, true, nil
 }
 
 // ExecCapture runs argv in box, streaming stdout into stdout and keeping up to
@@ -83,6 +104,9 @@ func ExecCapture(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 // closes stdin at once). The remote stdin receives EOF after the reader is
 // exhausted. A failure to read stdin or to send it is returned as err even if
 // the remote command exited 0, because the command then saw truncated input.
+// So is a failure to read stdout to its end or to write it to the given writer,
+// because the caller then has truncated output; only with io.Discard, which says
+// that nobody wants the output, is that ignored.
 func ExecWithStdin(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, stdin io.Reader, stdout io.Writer) (code int, stderr string, err error) {
 	pipes, err := lc.ExecStream(ctx, box, argv, &types.ExecOpts{Env: env, Timeout: timeout})
 	if err == nil && pipes == nil {
@@ -92,30 +116,45 @@ func ExecWithStdin(ctx context.Context, lc types.LifecycleClient, box *types.Box
 		return -1, "", err
 	}
 	errBuf := NewLimitedBuffer(8192)
-	code, stdinErr, err := waitDrained(ctx, pipes, stdin, stdout, errBuf, 0)
-	if err != nil {
+	res := waitDrained(ctx, pipes, stdin, stdout, errBuf, 0)
+	code, stderr = res.code, errBuf.String()
+	if res.waitErr != nil {
 		var exitErr *types.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.Code, errBuf.String(), nil
+		if !errors.As(res.waitErr, &exitErr) {
+			return -1, stderr, res.waitErr
 		}
-		return -1, errBuf.String(), err
+		code = exitErr.Code
 	}
-	if stdinErr != nil && code == 0 {
-		return code, errBuf.String(), fmt.Errorf("send input: %w", stdinErr)
+	if res.stdoutErr != nil && stdout != io.Discard {
+		if code != 0 {
+			return code, stderr, fmt.Errorf("read output: %w (the command failed too: %v)", res.stdoutErr, ExitErrorWithStderr(code, stderr))
+		}
+		return code, stderr, fmt.Errorf("read output: %w", res.stdoutErr)
 	}
-	return code, errBuf.String(), nil
+	if res.stdinErr != nil && code == 0 {
+		return code, stderr, fmt.Errorf("send input: %w", res.stdinErr)
+	}
+	return code, stderr, nil
 }
 
-// WaitDrained closes the exec's stdin, copies its stdout/stderr into the
-// writers while waiting for it to exit, and after exit keeps draining output
-// for up to grace (0 = until ctx is done); if ctx ends first, the streams are
-// closed so the caller stops waiting.
-func WaitDrained(ctx context.Context, pipes *types.ExecPipes, stdout, stderr io.Writer, grace time.Duration) (int, error) {
-	code, _, err := waitDrained(ctx, pipes, nil, stdout, stderr, grace)
-	return code, err
+// drained is how an exec ended and what became of its streams.
+type drained struct {
+	code     int
+	waitErr  error
+	stdinErr error
+	// stdoutErr is set unless stdout was copied up to its end.
+	stdoutErr error
+	// cut is set when stdoutErr only says that waitDrained stopped reading: ctx
+	// ended, or something held the stream open for longer than grace.
+	cut bool
 }
 
-func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, stdout, stderr io.Writer, grace time.Duration) (int, error, error) {
+// waitDrained feeds stdin to the exec (nil closes it at once), copies its
+// stdout/stderr into the writers while waiting for it to exit, and after exit
+// keeps draining output for up to grace (0 = until ctx is done); then, or if ctx
+// ends first, the streams are closed so the caller stops waiting.
+func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, stdout, stderr io.Writer, grace time.Duration) drained {
+	var res drained
 	var stdinDone chan error
 	switch {
 	case stdin == nil:
@@ -131,23 +170,27 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 	}
 
 	var wg sync.WaitGroup
-	copyStream := func(r io.ReadCloser, w io.Writer) {
+	copyStream := func(r io.ReadCloser, w io.Writer) <-chan error {
+		done := make(chan error, 1)
 		if r == nil {
-			return
+			done <- nil
+			return done
 		}
 		wg.Go(func() {
-			_, _ = io.Copy(w, r)
+			_, err := io.Copy(w, r)
+			done <- err
 		})
+		return done
 	}
-	copyStream(pipes.Stdout, stdout)
-	copyStream(pipes.Stderr, stderr)
-	drained := make(chan struct{})
+	stdoutDone := copyStream(pipes.Stdout, stdout)
+	copyStream(pipes.Stderr, stderr) // only used in messages, so its errors do not matter
+	allDone := make(chan struct{})
 	go func() {
 		wg.Wait()
-		close(drained)
+		close(allDone)
 	}()
 
-	code, waitErr := pipes.WaitContext(ctx)
+	res.code, res.waitErr = pipes.WaitContext(ctx)
 
 	var graceC <-chan time.Time
 	if grace > 0 {
@@ -156,12 +199,22 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 		graceC = timer.C
 	}
 	select {
-	case <-drained:
+	case <-allDone:
 	case <-ctx.Done():
 	case <-graceC:
 	}
+	// Take the result before closing anything: closing a stream that is still
+	// being read makes it fail or, worse, look finished.
 	select {
-	case <-drained:
+	case res.stdoutErr = <-stdoutDone:
+	default:
+		res.cut = true
+		if res.stdoutErr = ctx.Err(); res.stdoutErr == nil {
+			res.stdoutErr = errors.New("the output stream was still open after the command had exited")
+		}
+	}
+	select {
+	case <-allDone:
 	default:
 		if pipes.Stdout != nil {
 			_ = pipes.Stdout.Close()
@@ -170,20 +223,19 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 			_ = pipes.Stderr.Close()
 		}
 		select {
-		case <-drained:
+		case <-allDone:
 		case <-time.After(2 * time.Second):
 		}
 	}
 
-	var stdinErr error
 	if stdinDone != nil {
 		select {
-		case stdinErr = <-stdinDone:
+		case res.stdinErr = <-stdinDone:
 		case <-time.After(stdinFinishGrace):
-			stdinErr = errors.New("input was still being sent when the command exited")
+			res.stdinErr = errors.New("input was still being sent when the command exited")
 		}
 	}
-	return code, stdinErr, waitErr
+	return res
 }
 
 // feedStdin copies src into the remote stdin and then closes it (EOF). It goes

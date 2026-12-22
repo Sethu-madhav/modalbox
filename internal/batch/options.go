@@ -91,12 +91,12 @@ type Options struct {
 	ItemsFile  string
 	Items      []string
 	Retries    int
-	Inputs     []string // LOCAL[:REMOTE]
-	CollectDir string   // local directory; "" collects nothing
-	OutputPath string   // default fanout.DefaultOutputDir
-	Workdir    string   // default core.WorkspaceDir
-	After      string   // fanout.AfterRm (default), AfterPause or AfterKeep
-	Timeout    time.Duration
+	Inputs     []string      // LOCAL[:REMOTE]
+	CollectDir string        // local directory; "" collects nothing
+	OutputPath string        // default fanout.DefaultOutputDir
+	Workdir    string        // default core.WorkspaceDir
+	After      string        // fanout.AfterRm (default), AfterPause or AfterKeep
+	Timeout    time.Duration // whole seconds; 0 for none
 	MaxRuntime time.Duration // default DefaultMaxRuntime
 	Command    []string      // argv; required unless the recipe has [batch]
 
@@ -163,8 +163,8 @@ func (o *Options) Normalize() error {
 	if o.Parallel < 1 {
 		return invalid("--parallel must be at least 1 (got %d)", o.Parallel)
 	}
-	if o.Timeout < 0 {
-		return invalid("--timeout must not be negative")
+	if err := fanout.CheckTimeout(o.Timeout); err != nil {
+		return err
 	}
 	if o.MaxRuntime == 0 {
 		o.MaxRuntime = DefaultMaxRuntime
@@ -290,6 +290,9 @@ func (o *Options) normalizeMachine() error {
 		c.Services = nil
 		c.Tags[fanout.TagRecipe] = o.recipe.Name
 	}
+
+	// That also goes for a service that the source of --from has on record.
+	c.NoServices = true
 
 	// Check the machine now, with a stand-in name and the run tag that will
 	// be added, so mistakes surface before anything is created.

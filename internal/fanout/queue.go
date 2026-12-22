@@ -60,7 +60,7 @@ type Queue struct {
 	cond     *sync.Cond
 	items    []*Item
 	pending  []*Item
-	inFlight map[*Item]struct{}
+	inFlight map[*Item]bool // true once the item's command has started
 	live     map[string]bool
 	retries  int
 	stopped  bool
@@ -70,7 +70,7 @@ type Queue struct {
 // after a failure.
 func NewQueue(values []string, retries int) *Queue {
 	q := &Queue{
-		inFlight: map[*Item]struct{}{},
+		inFlight: map[*Item]bool{},
 		live:     map[string]bool{},
 		retries:  max(retries, 0),
 	}
@@ -114,7 +114,7 @@ func (q *Queue) Stop() {
 
 // Next blocks until worker can take an item, and returns it, or returns false
 // when there is nothing left for this worker: the queue is stopped or ctx is
-// done, or nothing is pending and no item in flight could still be retried.
+// done, or nothing is pending and no item in flight could still come back.
 func (q *Queue) Next(ctx context.Context, worker string) (*Item, bool) {
 	stop := context.AfterFunc(ctx, func() {
 		q.mu.Lock()
@@ -132,10 +132,10 @@ func (q *Queue) Next(ctx context.Context, worker string) (*Item, bool) {
 		if it := q.pick(worker); it != nil {
 			it.Status = ItemRunning
 			it.tried[worker] = true
-			q.inFlight[it] = struct{}{}
+			q.inFlight[it] = false
 			return it, true
 		}
-		if len(q.pending) == 0 && !q.retryPossible() {
+		if len(q.pending) == 0 && !q.mayComeBack() {
 			return nil, false
 		}
 		q.cond.Wait()
@@ -176,13 +176,28 @@ func (q *Queue) otherCouldTake(it *Item, worker string) bool {
 	return false
 }
 
-func (q *Queue) retryPossible() bool {
-	for it := range q.inFlight {
-		if it.failures < q.retries {
+// mayComeBack reports whether an item in flight could become pending again: by
+// failing with retries left, or by Release, which happens only before its command
+// has started. A worker waiting for the latter costs little, because commands
+// start within seconds, or a sandbox that cannot start one is given up.
+func (q *Queue) mayComeBack() bool {
+	for it, started := range q.inFlight {
+		if !started || it.failures < q.retries {
 			return true
 		}
 	}
 	return false
+}
+
+// Started tells the queue that the command of an item taken with Next is
+// running, so that nobody waits for the item to be released any more.
+func (q *Queue) Started(it *Item) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, ok := q.inFlight[it]; ok {
+		q.inFlight[it] = true
+		q.cond.Broadcast()
+	}
 }
 
 // Finish records a started attempt of an item taken with Next. A failed item

@@ -123,13 +123,16 @@ func TestQueueRetrySameWorkerWhenAlone(t *testing.T) {
 func TestQueueIdleWorkerWaitsOnlyWhileARetryIsPossible(t *testing.T) {
 	ctx := context.Background()
 
-	// No retries: an idle worker leaves at once even while others are busy.
+	// No retries: an idle worker leaves at once even while others are busy with
+	// a command that has started.
 	q := NewQueue([]string{"x"}, 0)
 	q.Join("a")
 	q.Join("b")
-	if _, ok := q.Next(ctx, "a"); !ok {
+	x, ok := q.Next(ctx, "a")
+	if !ok {
 		t.Fatal("a should take x")
 	}
+	q.Started(x)
 	if _, ok, returned := nextWithin(t, q, ctx, "b", time.Second); !returned || ok {
 		t.Fatalf("b must exit when nothing can come back (returned=%v ok=%v)", returned, ok)
 	}
@@ -140,6 +143,7 @@ func TestQueueIdleWorkerWaitsOnlyWhileARetryIsPossible(t *testing.T) {
 	q.Join("a")
 	q.Join("b")
 	it, _ := q.Next(ctx, "a")
+	q.Started(it)
 	done := make(chan bool, 1)
 	go func() {
 		_, ok := q.Next(ctx, "b")
@@ -158,6 +162,44 @@ func TestQueueIdleWorkerWaitsOnlyWhileARetryIsPossible(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("b did not exit after the last item succeeded")
+	}
+}
+
+func TestQueueIdleWorkerWaitsUntilCommandsHaveStarted(t *testing.T) {
+	ctx := context.Background()
+	for _, broken := range []bool{true, false} {
+		q := NewQueue([]string{"x"}, 0)
+		q.Join("a")
+		q.Join("b")
+		it, _ := q.Next(ctx, "a")
+		type next struct {
+			it *Item
+			ok bool
+		}
+		got := make(chan next, 1)
+		go func() {
+			it, ok := q.Next(ctx, "b")
+			got <- next{it, ok}
+		}()
+		select {
+		case <-got:
+			t.Fatal("b must wait: a's sandbox may turn out to be broken")
+		case <-time.After(100 * time.Millisecond):
+		}
+		if broken {
+			q.Release(it, Attempt{Sandbox: "a"})
+			q.Leave("a")
+		} else {
+			q.Started(it)
+		}
+		select {
+		case n := <-got:
+			if n.ok != broken || broken && n.it != it {
+				t.Errorf("broken=%v: b got %v, %v", broken, n.it, n.ok)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("broken=%v: b is still waiting", broken)
+		}
 	}
 }
 

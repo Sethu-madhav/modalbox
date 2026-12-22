@@ -355,6 +355,7 @@ func (r *managedRun) finish(res *batch.Result, err error, cancelled bool) {
 // is still going and for removing them quickly when the server stops.
 type boxTracker struct {
 	remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
+	pause  func(ctx context.Context, box *types.Box) (*types.Box, error)
 
 	mu       sync.Mutex
 	boxes    []*trackedBox
@@ -364,19 +365,23 @@ type boxTracker struct {
 type trackedBox struct {
 	member fanout.Member // guarded by boxTracker.mu
 
-	removeMu sync.Mutex // held while removing
+	removeMu sync.Mutex // held while removing or pausing
 	removed  bool       // guarded by removeMu
+	paused   bool       // guarded by removeMu
 }
 
 // trackBoxes makes deps report to a new tracker.
 func trackBoxes(deps *batch.Deps) *boxTracker {
-	t := &boxTracker{remove: deps.Remove}
+	t := &boxTracker{remove: deps.Remove, pause: deps.Pause}
 	st, lc := deps.Store, deps.Lifecycle
 	if t.remove == nil {
 		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error { return boxops.Remove(ctx, b, st, lc) }
 	}
+	if t.pause == nil {
+		t.pause = func(ctx context.Context, b *types.Box) (*types.Box, error) { return boxops.Pause(ctx, b, st, lc) }
+	}
 	deps.Lifecycle = trackedLifecycle{LifecycleClient: lc, store: st, boxes: t}
-	deps.Remove = t.removeOnce
+	deps.Remove, deps.Pause = t.removeOnce, t.pauseToKeep
 	return t
 }
 
@@ -411,7 +416,7 @@ func (l trackedLifecycle) Create(ctx context.Context, opts types.CreateOpts) (*t
 func (l trackedLifecycle) Terminate(ctx context.Context, box *types.Box) error {
 	err := l.LifecycleClient.Terminate(ctx, box)
 	if err == nil && box != nil {
-		l.boxes.ended(box.Name)
+		l.boxes.ended(box.Name, fanout.StateRemoved)
 	}
 	return err
 }
@@ -444,7 +449,7 @@ func (t *boxTracker) find(name string) *trackedBox {
 	return nil
 }
 
-func (t *boxTracker) ended(name string) {
+func (t *boxTracker) ended(name, state string) {
 	b := t.find(name)
 	if b == nil {
 		return
@@ -452,12 +457,13 @@ func (t *boxTracker) ended(name string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if b.member.EndedAt.IsZero() {
-		b.member.EndedAt, b.member.Status = time.Now(), fanout.StateRemoved
+		b.member.EndedAt, b.member.Status = time.Now(), state
 	}
 }
 
 // removeOnce removes a sandbox unless that was already done, so that batch.Run
 // and a stopping server can both ask for it. A failed attempt can be repeated.
+// One that was paused holds output that exists nowhere else, so it is left alone.
 func (t *boxTracker) removeOnce(ctx context.Context, box *types.Box, errOut io.Writer) error {
 	b := t.find(box.Name)
 	if b == nil {
@@ -465,15 +471,35 @@ func (t *boxTracker) removeOnce(ctx context.Context, box *types.Box, errOut io.W
 	}
 	b.removeMu.Lock()
 	defer b.removeMu.Unlock()
-	if b.removed {
+	if b.removed || b.paused {
 		return nil
 	}
 	if err := t.remove(ctx, box, errOut); err != nil {
 		return err
 	}
 	b.removed = true
-	t.ended(box.Name)
+	t.ended(box.Name, fanout.StateRemoved)
 	return nil
+}
+
+// pauseToKeep pauses a sandbox. Runs of this server always remove their
+// sandboxes, except one whose output could not be copied.
+func (t *boxTracker) pauseToKeep(ctx context.Context, box *types.Box) (*types.Box, error) {
+	b := t.find(box.Name)
+	if b == nil {
+		return t.pause(ctx, box)
+	}
+	b.removeMu.Lock()
+	defer b.removeMu.Unlock()
+	if b.removed {
+		return nil, errors.New("the sandbox was already removed, because the server is stopping")
+	}
+	updated, err := t.pause(ctx, box)
+	if err == nil {
+		b.paused = true
+		t.ended(box.Name, fanout.StatePaused)
+	}
+	return updated, err
 }
 
 // removeAll starts removing every sandbox that is still running.
