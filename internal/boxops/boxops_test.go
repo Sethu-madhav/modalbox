@@ -2,6 +2,7 @@ package boxops
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -57,5 +58,66 @@ func TestSourceOfABoxThatStoppedByItself(t *testing.T) {
 	}
 	if w := types.BoxSnapshotWarning(stopped, time.Now()); !strings.Contains(w, "no snapshot of its last state") {
 		t.Errorf("box warning = %q", w)
+	}
+}
+
+type fakeTerminate struct {
+	types.LifecycleClient
+	err      error
+	deadline time.Duration
+	got      []string
+}
+
+func (f *fakeTerminate) Terminate(ctx context.Context, box *types.Box) error {
+	if d, ok := ctx.Deadline(); ok {
+		f.deadline = time.Until(d)
+	}
+	f.got = append(f.got, box.SandboxID)
+	return f.err
+}
+
+func TestPersistCreatedWhenTheNameIsTaken(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	theirs := &types.Box{Name: "b", SandboxID: "sb-1", AuthToken: "1", Status: types.StatusRunning}
+	if err := st.CreateBox(ctx, theirs); err != nil {
+		t.Fatal(err)
+	}
+	ours := &types.Box{Name: "b", SandboxID: "sb-2", AuthToken: "2", Status: types.StatusRunning}
+	cancel()
+
+	var errOut strings.Builder
+	lc := &fakeTerminate{}
+	err = PersistCreated(ctx, st, lc, ours, "", &errOut)
+	if err == nil || errors.Is(err, types.ErrSandboxLeftRunning) || !strings.Contains(err.Error(), "sb-2 was terminated") {
+		t.Errorf("error = %v", err)
+	}
+	if len(lc.got) != 1 || lc.got[0] != "sb-2" || lc.deadline < time.Minute {
+		t.Errorf("terminated %v within %s", lc.got, lc.deadline)
+	}
+	lc.err = errors.New("unavailable")
+	if err := PersistCreated(ctx, st, lc, ours, "", &errOut); !errors.Is(err, types.ErrSandboxLeftRunning) || !strings.Contains(errOut.String(), "sb-2") {
+		t.Errorf("error = %v, output %q", err, errOut.String())
+	}
+
+	// Removing a box whose name was reused keeps the other box's record.
+	ctx = context.Background()
+	lc.err = nil
+	t.Setenv("MODALBOX_DIR", t.TempDir())
+	if err := Remove(ctx, ours, st, lc); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetBox(ctx, "b"); err != nil || got.SandboxID != "sb-1" {
+		t.Errorf("record = %+v, %v", got, err)
+	}
+	if err := Remove(ctx, theirs, st, lc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetBox(ctx, "b"); !errors.Is(err, types.ErrBoxNotFound) {
+		t.Errorf("record still there: %v", err)
 	}
 }

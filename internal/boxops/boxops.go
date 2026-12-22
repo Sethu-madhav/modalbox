@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -99,15 +98,18 @@ func SourceWarning(ctx context.Context, st types.Store, boxName, imageID string)
 // PersistCreated saves a freshly created box and logs its created event. If
 // the box cannot be saved, its sandbox is terminated (with a fresh bounded
 // context, so a cancelled caller context cannot skip the cleanup) so nothing
-// keeps billing without a local record.
+// keeps billing without a local record. If that fails too, the error wraps
+// types.ErrSandboxLeftRunning.
 func PersistCreated(ctx context.Context, st types.Store, lifecycle types.LifecycleClient, box *types.Box, detail string, errOut io.Writer) error {
 	if err := st.CreateBox(ctx, box); err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil {
-			fmt.Fprintf(errOut, "Warning: failed to terminate sandbox %s after state save error: %v\n", box.SandboxID, termErr)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+		defer cancel()
+		if termErr := lifecycle.Terminate(cleanupCtx, box); termErr != nil && !IsGone(termErr) {
+			left := types.LeftRunningError(box.SandboxID, termErr)
+			fmt.Fprintf(errOut, "Warning: %v\n", left)
+			return fmt.Errorf("save box state: %w; %w", err, left)
 		}
-		cancel()
-		return fmt.Errorf("save box state: %w", err)
+		return fmt.Errorf("save box state: %w (its sandbox %s was terminated)", err, box.SandboxID)
 	}
 	_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
 	return nil
@@ -143,14 +145,18 @@ func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.
 // still be found and removed later.
 func Remove(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) error {
 	if err := lifecycle.Terminate(ctx, box); err != nil && !IsGone(err) {
-		return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, err)
+		return fmt.Errorf("terminate sandbox %s: %w (the box stays on record so that it can be removed later; `modalbox rm --force` drops the record even if the sandbox keeps running)", box.SandboxID, err)
 	}
 	return Forget(ctx, box, st)
 }
 
 // Forget deletes the box's local record and known_hosts entry without touching
-// its sandbox.
+// its sandbox. If the name belongs to another box by now, that one's record,
+// which may be the only trace of a running sandbox, is kept.
 func Forget(ctx context.Context, box *types.Box, st types.Store) error {
+	if cur, err := st.GetBox(ctx, box.Name); err == nil && !cur.SameBox(box) {
+		return nil
+	}
 	if err := st.DeleteBox(ctx, box.Name); err != nil {
 		return err
 	}
@@ -190,14 +196,9 @@ func ParsePorts(specs []string) ([]int, error) {
 	return ports, nil
 }
 
-// IsGone reports whether err means the sandbox no longer exists on Modal.
+// IsGone reports whether err means the sandbox no longer exists on Modal. It
+// does not go by the text: "modal credentials not found" says nothing about the
+// sandbox, and core.ModalClient already turns Modal's own not-found into nil.
 func IsGone(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, types.ErrBoxNotFound) || errors.Is(err, types.ErrSandboxStopped) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not found") || strings.Contains(msg, "notfound") || strings.Contains(msg, "already terminated")
+	return errors.Is(err, types.ErrBoxNotFound) || errors.Is(err, types.ErrSandboxStopped)
 }

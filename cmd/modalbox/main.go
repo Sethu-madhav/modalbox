@@ -33,6 +33,7 @@ func main() {
 	defer stop()
 
 	cmd := newRootCmd()
+	stopOwnersOnHangup(cmd)
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		var exitErr *types.ExitError
 		if errors.As(err, &exitErr) {

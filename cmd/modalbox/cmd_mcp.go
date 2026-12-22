@@ -24,7 +24,7 @@ func newMCPCmd() *cobra.Command {
 		Long: "Exposes Modalbox box management, remote execution and batch run tools over stdio JSON-RPC 2.0 (Model Context Protocol). Stdout carries strictly JSON-RPC frames.\n\n" +
 			"Runs started with the modalbox_run tool belong to this server. When the client disconnects, or on Ctrl-C, SIGTERM or SIGHUP, the server cancels them and removes " +
 			"their sandboxes before it exits. If it is killed outright, Modal ends each sandbox after the run's max_runtime_secs; `modalbox ls` shows what is left, " +
-			"`modalbox rm --force` removes it, and `modalbox reap` finds sandboxes that were still being created. For work that must outlive the client, use `modalbox run`.\n\n" +
+			"`modalbox rm` removes it, and `modalbox reap` finds sandboxes that were still being created. For work that must outlive the client, use `modalbox run`.\n\n" +
 			"Runs may read local files (inputs, env files, recipe files) and write outputs only inside the --allow-dir directories. Without --allow-dir that is the directory the " +
 			"server was started in, unless that is or contains your home directory, in which case runs cannot use local files.",
 		Args:          cobra.NoArgs,

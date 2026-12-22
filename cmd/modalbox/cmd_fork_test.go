@@ -1028,7 +1028,7 @@ func TestRunForkAfterModes(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "dev1-f2: --after pause failed") {
 			t.Fatalf("error = %v", err)
 		}
-		if !strings.Contains(h.errOut.String(), "modalbox rm --force dev1-f2") {
+		if !strings.Contains(h.errOut.String(), "modalbox rm dev1-f2") {
 			t.Errorf("expected removal hint:\n%s", h.errOut.String())
 		}
 	})
@@ -1076,7 +1076,7 @@ func TestRunForkInterruptStillAppliesAfter(t *testing.T) {
 		t.Errorf("dev1-f1 should be paused in the store: %+v", b)
 	}
 	stderr := h.errOut.String()
-	if !strings.Contains(stderr, "Interrupted") || !strings.Contains(stderr, "may still be running") || !strings.Contains(stderr, "modalbox rm --force dev1-f2") {
+	if !strings.Contains(stderr, "Interrupted") || !strings.Contains(stderr, "may still be running") || !strings.Contains(stderr, "modalbox rm dev1-f2") {
 		t.Errorf("interrupt report missing:\n%s", stderr)
 	}
 	if !strings.Contains(h.out.String(), "interrupted") {
