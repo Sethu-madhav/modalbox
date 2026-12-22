@@ -77,8 +77,8 @@ func (e eofReader) Read([]byte) (int, error) { return 0, e.err }
 //   - nothing is written through a symlink: every parent directory is checked
 //     with Lstat and must be a real directory, and files are created with
 //     O_EXCL, so an existing name (including a symlink) is an error;
-//   - symlinks are recreated only if their target is relative and resolves
-//     inside dest; hard links only if they point at a regular file already
+//   - symlinks are recreated only if their target is relative and stays inside
+//     dest, also when followed through the other links in the archive; hard links only if they point at a regular file already
 //     extracted; other links, devices, and FIFOs are skipped and reported in
 //     the result;
 //   - setuid, setgid, and sticky bits are dropped, and the owner can always
@@ -88,13 +88,22 @@ func (e eofReader) Read([]byte) (int, error) { return 0, e.err }
 //
 // The extraction succeeds only if the archive is complete, which its end marker
 // shows: a stream that breaks between two entries is ErrTruncated.
-func ExtractTar(r io.Reader, dest string) (TarResult, error) {
-	var res TarResult
+func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return res, err
 	}
 	defer root.Close()
+
+	// Where a link leads depends on links that may come later, so they are
+	// checked again at the end, also of an extraction that fails: the caller may
+	// keep what has arrived.
+	var links []string
+	defer func() {
+		if lerr := removeEscapingLinks(root, links, &res); err == nil {
+			err = lerr
+		}
+	}()
 
 	src := &archiveReader{r: r}
 	tr := tar.NewReader(src)
@@ -148,6 +157,7 @@ func ExtractTar(r io.Reader, dest string) (TarResult, error) {
 				continue
 			}
 			res.Links++
+			links = append(links, name)
 		case tar.TypeLink:
 			target, err := archiveName(hdr.Linkname)
 			if err != nil || target == "." {
@@ -247,8 +257,8 @@ func writeFileExclusive(root *os.Root, name string, perm fs.FileMode, src io.Rea
 	return n, nil
 }
 
-// unsafeSymlink returns why a symlink at name pointing at target would escape
-// the extraction root, or "" if it stays inside.
+// unsafeSymlink returns why a symlink at name pointing at target must not be
+// created, or "". It looks only at the text; removeEscapingLinks does the rest.
 func unsafeSymlink(name, target string) string {
 	switch {
 	case target == "":
@@ -266,6 +276,79 @@ func unsafeSymlink(name, target string) string {
 		return fmt.Sprintf("symlink target %q points outside the output directory", target)
 	}
 	return ""
+}
+
+// maxLinkHops bounds how many symlinks escapes follows. Operating systems give
+// up earlier (Linux after 40, macOS after 32).
+const maxLinkHops = 255
+
+// removeEscapingLinks deletes those of the extracted links that lead out of
+// root when followed.
+func removeEscapingLinks(root *os.Root, links []string, res *TarResult) error {
+	var bad []string
+	for _, name := range links {
+		out, err := escapes(root, name)
+		if err != nil {
+			return fmt.Errorf("check symlink %q: %w", name, err)
+		}
+		if out {
+			bad = append(bad, name)
+		}
+	}
+	// Only now, so that every link was judged with all of them in place. One that
+	// stays inside passes through none that does not, so it is still fine.
+	for _, name := range bad {
+		if err := root.Remove(name); err != nil {
+			return fmt.Errorf("remove unsafe symlink %q: %w", name, err)
+		}
+		res.Links--
+		res.skip(name, "symlink leads outside the output directory through other symlinks")
+	}
+	return nil
+}
+
+// escapes follows the symlink name the way an operating system does, one path
+// element at a time, and reports whether that ever leaves root. It asks the disk
+// about each element instead of using the names in the archive, because on some
+// disks "S" also finds "s". Elements that cannot be found count as directories, and
+// a chain that does not end counts as escaping.
+func escapes(root *os.Root, name string) (bool, error) {
+	var at []string // where we are, below root and free of symlinks
+	todo := strings.Split(name, "/")
+	for hops := 0; len(todo) > 0; {
+		elem := todo[0]
+		todo = todo[1:]
+		switch elem {
+		case "", ".":
+			continue
+		case "..":
+			if len(at) == 0 {
+				return true, nil
+			}
+			at = at[:len(at)-1]
+			continue
+		}
+		at = append(at, elem)
+		p := strings.Join(at, "/")
+		fi, err := root.Lstat(p)
+		if err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+			continue // not there, below a file, or a name this system refuses
+		}
+		if hops++; hops > maxLinkHops {
+			return true, nil
+		}
+		target, err := root.Readlink(p)
+		if err != nil {
+			return false, err
+		}
+		target = filepath.ToSlash(target)
+		if strings.HasPrefix(target, "/") || filepath.VolumeName(target) != "" {
+			return true, nil
+		}
+		at = at[:len(at)-1]
+		todo = append(strings.Split(target, "/"), todo...)
+	}
+	return false, nil
 }
 
 func filePerm(mode int64) fs.FileMode { return fs.FileMode(mode)&0o777 | 0o600 }

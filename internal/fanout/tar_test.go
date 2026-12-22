@@ -135,6 +135,74 @@ func TestExtractTarSymlinks(t *testing.T) {
 	}
 }
 
+func TestExtractTarSymlinkChains(t *testing.T) {
+	requireSymlinks(t)
+	link := func(name, target string) tarEntry { return tarEntry{name: name, typ: tar.TypeSymlink, link: target} }
+	file := tarEntry{name: "a/b/file.txt", body: "x"}
+	for name, tc := range map[string]struct {
+		entries []tarEntry
+		gone    []string
+		kept    []string
+	}{
+		"through a link to .":        {[]tarEntry{link("s", "."), link("l", "s/s/s/../../../sentinel.txt")}, []string{"l"}, []string{"s"}},
+		"the other link comes later": {[]tarEntry{link("l", "s/s/s/../../../sentinel.txt"), link("s", ".")}, []string{"l"}, []string{"s"}},
+		"through a link upwards":     {[]tarEntry{file, link("a/b/up", "../.."), link("l", "a/b/up/../sentinel.txt")}, []string{"l"}, []string{"a/b/up"}},
+		"through two escaping links": {[]tarEntry{link("s", "."), link("one", "s/../sentinel.txt"), link("two", "one")}, []string{"one", "two"}, []string{"s"}},
+		"never ends":                 {[]tarEntry{link("x", "y"), link("y", "x")}, []string{"x", "y"}, nil},
+		"stays inside":               {[]tarEntry{file, link("s", "a/b"), link("l", "s/../b/file.txt"), link("dangling", "none/file")}, nil, []string{"s", "l", "dangling"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, sentinel, res, err := extractInto(t, buildTar(t, tc.entries...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSentinel(t, sentinel)
+			for _, n := range tc.gone {
+				if data, err := os.ReadFile(filepath.Join(out, n)); err == nil {
+					t.Errorf("%s leads out of the directory to %q", n, data)
+				}
+				if _, err := os.Lstat(filepath.Join(out, n)); !os.IsNotExist(err) {
+					t.Errorf("%s was kept", n)
+				}
+			}
+			for _, n := range tc.kept {
+				if _, err := os.Lstat(filepath.Join(out, n)); err != nil {
+					t.Errorf("%s was not kept: %v", n, err)
+				}
+			}
+			if res.Skipped != len(tc.gone) || res.Links != len(tc.kept) {
+				t.Errorf("result = %+v", res)
+			}
+		})
+	}
+}
+
+// What an interrupted transfer left behind is kept as well.
+func TestExtractTarChecksSymlinksOfPartialArchives(t *testing.T) {
+	requireSymlinks(t)
+	buf := buildTar(t, tarEntry{name: "s", typ: tar.TypeSymlink, link: "."}, tarEntry{name: "l", typ: tar.TypeSymlink, link: "s/../sentinel.txt"})
+	buf.Truncate(buf.Len() - 1024)
+	out, _, _, err := extractInto(t, buf)
+	if err == nil {
+		t.Fatal("the archive is incomplete")
+	}
+	if _, err := os.Lstat(filepath.Join(out, "l")); !os.IsNotExist(err) {
+		t.Error("the escaping link was kept")
+	}
+}
+
+// On a disk that ignores case, S finds s.
+func TestExtractTarSymlinkChainWithOtherCase(t *testing.T) {
+	requireSymlinks(t)
+	out, _, _, err := extractInto(t, buildTar(t, tarEntry{name: "s", typ: tar.TypeSymlink, link: "."}, tarEntry{name: "l", typ: tar.TypeSymlink, link: "S/S/../../sentinel.txt"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(out, "l")); err == nil {
+		t.Errorf("l leads out of the directory to %q", data)
+	}
+}
+
 func TestExtractTarNeverWritesThroughSymlinks(t *testing.T) {
 	requireSymlinks(t)
 	// A link inside the tree, then a file with the same name: O_EXCL refuses.
