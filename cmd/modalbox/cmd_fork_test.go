@@ -902,6 +902,10 @@ esac`
 // as it was, instead of repeating (and conflicting with) that earlier work.
 func TestRunForkCollectExcludesSourceUncommittedChanges(t *testing.T) {
 	requireGit(t)
+	// The scripts run with this process's environment, so their temporary files
+	// go here and not where other test runs have theirs.
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
 	src := forkSourceBox("dev1")
 	src.RepoURL = "git@github.com:acme/webapp.git"
 	h := newForkHarness(t, src)
@@ -962,7 +966,7 @@ esac`
 	if !strings.Contains(status, "?? wip.txt") || !strings.Contains(status, " M a.txt") {
 		t.Errorf("clone index was modified while recording the starting tree; status:\n%s", status)
 	}
-	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "modalbox-fork-index.*"))
+	leftovers, _ := filepath.Glob(filepath.Join(tmpDir, "modalbox-fork-index.*"))
 	if len(leftovers) != 0 {
 		t.Errorf("temporary index files left behind: %v", leftovers)
 	}
