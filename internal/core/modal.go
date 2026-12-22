@@ -446,7 +446,7 @@ func (c *ModalClient) lockBox(key string) func() {
 
 	var fileUnlock func()
 	if lockDir := c.resolveLockDir(); lockDir != "" {
-		if fn, err := acquireFileLock(lockDir, key); err == nil {
+		if fn, err := waitFileLock(context.Background(), lockDir, key, false); err == nil {
 			fileUnlock = fn
 		}
 	}
@@ -469,11 +469,19 @@ func (c *ModalClient) resolveLockDir() string {
 	if c.lockDir != "" {
 		return c.lockDir
 	}
+	dir, _ := defaultLockDir()
+	return dir
+}
+
+func defaultLockDir() (string, error) {
 	stateDir, err := types.StateDir()
-	if err != nil || strings.TrimSpace(stateDir) == "" {
-		return ""
+	if err != nil {
+		return "", err
 	}
-	return filepath.Join(stateDir, "locks")
+	if strings.TrimSpace(stateDir) == "" {
+		return "", errors.New("state directory is not known")
+	}
+	return filepath.Join(stateDir, "locks"), nil
 }
 
 func boxLockKey(box *types.Box) string {

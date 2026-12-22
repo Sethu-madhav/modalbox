@@ -243,10 +243,25 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	if err != nil {
 		return nil, fmt.Errorf("recipe %s: %w", r.Name, err)
 	}
-	// The name is the same for every prepare of this snapshot, so a second
-	// modalbox process finds the first one's box and does not pay as well.
+	// The name is the same for every prepare of this snapshot. Reserving it keeps
+	// a second modalbox process from paying as well; the box is only on record
+	// once it was created, which can take many minutes.
+	release, err := core.ReserveName(c.Name)
+	switch {
+	case errors.Is(err, core.ErrNameReserved):
+		return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox run on this machine (box %s). Run this again once it is done", types.ErrBoxExists, r.Name, c.Name)
+	case err != nil:
+		console.Progressf("Warning: could not reserve %s, so another modalbox process may prepare the recipe as well: %v", c.Name, err)
+	default:
+		defer release()
+		// Another process may have finished since the lookup above.
+		if now, err := st.GetSnapshot(ctx, p.SnapshotID); err == nil && (saved == nil || now.ImageID != saved.ImageID) {
+			release()
+			return prepareRecipe(ctx, deps, console, opts, runID)
+		}
+	}
 	if other, err := st.GetBox(ctx, c.Name); err == nil {
-		return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox process on this machine, or an earlier one was killed: box %s, created %s ago, %s. Run this again once it is done, or remove the box with `modalbox rm --force %s`",
+		return nil, fmt.Errorf("%w: recipe %s cannot be prepared while the box of an earlier preparation exists, which was killed or could not remove it: %s, created %s ago, %s. It may still be billing; remove it with `modalbox rm --force %s`",
 			types.ErrBoxExists, r.Name, other.Name, fanout.FormatDuration(time.Since(other.CreatedAt).Round(time.Second)), other.Status, other.Name)
 	} else if !errors.Is(err, types.ErrBoxNotFound) {
 		return nil, fmt.Errorf("look up box %s: %w", c.Name, err)
