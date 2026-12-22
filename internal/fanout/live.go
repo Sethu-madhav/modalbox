@@ -107,9 +107,11 @@ func (l *Live) Abandoned() string {
 	return l.lines(func(b liveBox) string {
 		switch {
 		case b.doing == doingCreate:
-			return b.name + ": was being created. If its sandbox exists, there is no local record of it: look in the Modal dashboard, or run `modalbox reap` in a few minutes"
+			return b.name + ": was being created. If its sandbox exists, there is no local record of it: look in the Modal dashboard. In a few minutes `modalbox reap` finds it too, unless it is persistent (profiles dev and lite)"
 		case b.holds != nil:
 			return fmt.Sprintf("%s: has the only copy of %s, in %s. Save it with `modalbox pause %s`; copy it with `%s`", b.name, b.holds.what(), b.holds.Path, b.name, b.holds.CopyCommand)
+		case b.doing == doingPause, b.doing == doingPauseError:
+			return fmt.Sprintf("%s: was to be paused. Keep its disk with `modalbox pause %s`, or remove it with `modalbox rm %s`", b.name, b.name, b.name)
 		default:
 			return fmt.Sprintf("%s: remove it with `modalbox rm %s`", b.name, b.name)
 		}

@@ -52,6 +52,7 @@ func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.S
 	fmt.Fprintf(errOut, "\nSetup of recipe %q failed: %v\n", r.Name, cause)
 	_ = st.LogEvent(cctx, box.Name, types.EventError, fmt.Sprintf("recipe %s setup failed: %v", r.Name, cause))
 
+	fmt.Fprintf(errOut, "Pausing box %q, which keeps its disk and stops the billing. This can take many minutes if a lot was installed...\n", box.Name)
 	paused, perr := lc.Pause(cctx, box)
 	if perr == nil {
 		if paused != nil {

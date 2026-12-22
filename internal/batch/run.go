@@ -290,6 +290,9 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 
 	res := r.res
 	if r.queue != nil {
+		if ctx.Err() != nil {
+			r.queue.Stop() // stopNotice may not have got to it yet
+		}
 		r.queue.Close()
 		res.Items = r.queue.Items()
 	}
