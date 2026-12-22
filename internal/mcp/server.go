@@ -946,16 +946,15 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 	if box == nil {
 		return toolErrorResult(fmt.Sprintf("create box %q returned nil box", name))
 	}
-	if err := s.store.CreateBox(ctx, box); err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		termErr := s.lifecycle.Terminate(cleanupCtx, box)
-		cancel()
-		if termErr != nil {
-			return toolErrorResult(fmt.Sprintf("persist box %q: %v (cleanup terminate failed: %v)", box.Name, err, termErr))
-		}
-		return toolErrorResult(fmt.Sprintf("persist box %q: %v", box.Name, err))
+	// The client may be gone before it reads the answer, so a sandbox that is
+	// left running is also named in the log.
+	log := io.Discard
+	if s.runs != nil {
+		log = s.runs.cfg.Log
 	}
-	_ = s.store.LogEvent(ctx, box.Name, types.EventCreated, fmt.Sprintf("created via mcp (profile=%s)", box.Profile))
+	if err := boxops.PersistCreated(ctx, s.store, s.lifecycle, box, fmt.Sprintf("created via mcp (profile=%s)", box.Profile), log); err != nil {
+		return toolErrorResult(fmt.Sprintf("create box %q: %v", name, err))
+	}
 
 	summary := s.summarizeBox(box)
 	if sourceWarning != "" {

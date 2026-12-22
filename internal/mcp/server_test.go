@@ -988,8 +988,28 @@ func TestMCPCreateSSHKeyProviderAndOrphanCleanup(t *testing.T) {
 		if termCtxErr != nil {
 			t.Fatalf("cleanup context was unexpectedly cancelled: %v", termCtxErr)
 		}
-		if termDeadline <= 0 || termDeadline > 10*time.Second+500*time.Millisecond {
-			t.Fatalf("cleanup Terminate deadline = %v, want bounded ~10s", termDeadline)
+		if termDeadline <= time.Minute || termDeadline > types.SandboxCleanupTimeout {
+			t.Fatalf("cleanup Terminate deadline = %v, want %v", termDeadline, types.SandboxCleanupTimeout)
+		}
+		if strings.Contains(res.Content[0].Text, "may still be running") {
+			t.Errorf("a terminated sandbox is reported as running: %s", res.Content[0].Text)
+		}
+	})
+
+	t.Run("names the sandbox that could not be terminated", func(t *testing.T) {
+		store := &failingCreateStore{memStore: newMemStore(), createErr: types.ErrBoxExists}
+		lc := &mockLifecycle{terminateF: func(context.Context, *types.Box) error { return errors.New("modal is down") }}
+		var log bytes.Buffer
+		srv := NewServerWithOptions(store, lc, nil, WithRuns(RunsConfig{Log: &log}),
+			WithPublicKeyProvider(func(*types.Config) (string, error) { return "ssh-ed25519 AAAA", nil }))
+		res := srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"orphan"}`))
+		for where, text := range map[string]string{"answer": res.Content[0].Text, "log": log.String()} {
+			if !strings.Contains(text, "may still be running and billing: sandbox sx-orphan") || !strings.Contains(text, "modal is down") {
+				t.Errorf("%s: %q", where, text)
+			}
+		}
+		if !res.IsError || !strings.Contains(res.Content[0].Text, types.ErrBoxExists.Error()) {
+			t.Errorf("answer: %+v", res)
 		}
 	})
 }
