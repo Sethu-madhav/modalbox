@@ -363,38 +363,57 @@ func newRmCmd() *cobra.Command {
 				if !force {
 					return lcErr
 				}
-				fmt.Fprintf(errOut, "Warning: could not initialize Modal client (%v); removing local record due to --force\n", lcErr)
 			} else {
 				defer modalClient.Close()
 				lifecycle = modalClient
 			}
 
-			if err := removeLocalBox(ctx, box, st, lifecycle, force, errOut); err != nil {
+			left := false
+			if force {
+				left, err = forceRemoveLocalBox(ctx, box, st, lifecycle, lcErr, errOut)
+			} else {
+				err = boxops.Remove(ctx, box, st, lifecycle)
+			}
+			if err != nil {
 				return err
 			}
-
+			if left {
+				fmt.Fprintf(out, "Removed the local record of box %q; its sandbox may still be running.\n", box.Name)
+				return nil
+			}
 			fmt.Fprintf(out, "Removed box %q.\n", box.Name)
 			return nil
 		},
 	}
 
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation and remove local state even if remote sandbox is already gone")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation, and drop the local record even if the sandbox could not be terminated and may still be running and billing")
 
 	return cmd
 }
 
-// removeLocalBox terminates box's sandbox (when lifecycle is non-nil), deletes
-// its local record and SSH known_hosts entry, and logs EventRemoved. With
-// force, a failed remote terminate is reported as a warning on errOut and the
-// local record is removed anyway (the `rm --force` behaviour).
+// removeLocalBox removes box, with force as `rm --force` does.
 func removeLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient, force bool, errOut io.Writer) error {
-	if lifecycle != nil && !force {
+	if !force {
 		return boxops.Remove(ctx, box, st, lifecycle)
 	}
+	_, err := forceRemoveLocalBox(ctx, box, st, lifecycle, nil, errOut)
+	return err
+}
+
+// forceRemoveLocalBox terminates box's sandbox and deletes its local record even
+// if that failed, in which case it returns true and warns on errOut: the record
+// can be the only way to find the sandbox. lifecycle is nil when there is no
+// Modal client because of lcErr.
+func forceRemoveLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient, lcErr error, errOut io.Writer) (left bool, err error) {
+	termErr := lcErr
 	if lifecycle != nil {
-		if err := lifecycle.Terminate(ctx, box); err != nil && !boxops.IsGone(err) {
-			fmt.Fprintf(errOut, "Warning: remote terminate of %q failed (%v); removing local record due to --force\n", box.Name, err)
-		}
+		termErr = lifecycle.Terminate(ctx, box)
+	} else if termErr == nil {
+		termErr = errors.New("no Modal client")
 	}
-	return boxops.Forget(ctx, box, st)
+	if termErr != nil && !boxops.IsGone(termErr) && box.SandboxID != "" {
+		left = true
+		fmt.Fprintf(errOut, "Warning: dropping the local record of box %q (last known status: %s) due to --force, but %v\n", box.Name, box.Status, types.LeftRunningError(box.SandboxID, termErr))
+	}
+	return left, boxops.Forget(ctx, box, st)
 }

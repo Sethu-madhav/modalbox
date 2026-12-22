@@ -229,7 +229,7 @@ func TestFleetAfterOneThenAllAndLeftovers(t *testing.T) {
 		t.Fatalf("kept leftovers = %v", got)
 	}
 	f.ReportLeftovers(false, AfterKeep)
-	if !strings.Contains(errOut.String(), "modalbox rm --force m0") || !strings.Contains(errOut.String(), "modalbox rm --force m1") {
+	if !strings.Contains(errOut.String(), "modalbox rm m0") || !strings.Contains(errOut.String(), "modalbox rm m1") {
 		t.Fatalf("missing cleanup commands:\n%s", errOut.String())
 	}
 }

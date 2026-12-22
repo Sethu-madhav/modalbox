@@ -261,7 +261,7 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 		}
 	}
 	if other, err := st.GetBox(ctx, c.Name); err == nil {
-		return nil, fmt.Errorf("%w: recipe %s cannot be prepared while the box of an earlier preparation exists, which was killed or could not remove it: %s, created %s ago, %s. It may still be billing; remove it with `modalbox rm --force %s`",
+		return nil, fmt.Errorf("%w: recipe %s cannot be prepared while the box of an earlier preparation exists, which was killed or could not remove it: %s, created %s ago, %s. It may still be billing; remove it with `modalbox rm %s`",
 			types.ErrBoxExists, r.Name, other.Name, fanout.FormatDuration(time.Since(other.CreatedAt).Round(time.Second)), other.Status, other.Name)
 	} else if !errors.Is(err, types.ErrBoxNotFound) {
 		return nil, fmt.Errorf("look up box %s: %w", c.Name, err)
@@ -324,7 +324,7 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	fleet.ReportLeftovers(ctx.Err() != nil, fanout.AfterRm)
 
 	if m.AfterError != "" {
-		p.CleanupError = fmt.Sprintf("box %s, which prepared recipe %s, could not be removed and may still be billing (%s); remove it with `modalbox rm --force %s`", m.Name, r.Name, m.AfterError, m.Name)
+		p.CleanupError = fmt.Sprintf("box %s, which prepared recipe %s, could not be removed and may still be billing (%s); remove it with `modalbox rm %s`", m.Name, r.Name, m.AfterError, m.Name)
 	}
 	if workErr != nil {
 		if m.Created() {

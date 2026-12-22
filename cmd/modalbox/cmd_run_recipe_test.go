@@ -422,7 +422,7 @@ func TestRunRecipePrepareBoxNotRemoved(t *testing.T) {
 	h := newRecipeRunHarness(t)
 	h.rl.termErr = errors.New("modal down")
 	err := h.run(t, nil)
-	if err == nil || !strings.Contains(err.Error(), "may still be billing") || !strings.Contains(err.Error(), "modalbox rm --force prep-demo-") {
+	if err == nil || !strings.Contains(err.Error(), "may still be billing") || !strings.Contains(err.Error(), "modalbox rm prep-demo-") {
 		t.Fatalf("err = %v", err)
 	}
 	// The leftover box also stops a second prepare from paying again.

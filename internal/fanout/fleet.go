@@ -327,9 +327,9 @@ func (f *Fleet) ReportLeftovers(interrupted bool, after string) {
 	}
 	if len(running) > 0 {
 		f.Console.Progressf("%s that may still be running (and billing): %s", f.Noun, strings.Join(running, ", "))
-		f.Console.Progressf("Remove them with:")
+		f.Console.Progressf("Remove them with (their record is kept if that fails, so it can be repeated):")
 		for _, name := range running {
-			f.Console.Progressf("  modalbox rm --force %s", name)
+			f.Console.Progressf("  modalbox rm %s", name)
 		}
 	}
 	for _, m := range f.Members {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -30,8 +31,10 @@ func TestRemoveLocalBox(t *testing.T) {
 		{name: "already gone", lc: terminateFake{err: types.ErrSandboxStopped}},
 		{name: "terminate failed", lc: terminateFake{err: errors.New("unavailable")}, wantErr: true},
 		{name: "terminate failed with force", lc: terminateFake{err: errors.New("unavailable")}, force: true, wantWarn: true},
-		{name: "already gone with force", lc: terminateFake{err: errors.New("sandbox not found")}, force: true},
-		{name: "no Modal client", force: true},
+		{name: "already gone with force", lc: terminateFake{err: fmt.Errorf("terminate: %w", types.ErrSandboxStopped)}, force: true},
+		{name: "no credentials", lc: terminateFake{err: types.ErrAuthRequired}, wantErr: true},
+		{name: "no credentials with force", lc: terminateFake{err: types.ErrAuthRequired}, force: true, wantWarn: true},
+		{name: "no Modal client", force: true, wantWarn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -51,10 +54,11 @@ func TestRemoveLocalBox(t *testing.T) {
 			if (err != nil) != tc.wantErr || errors.Is(getErr, types.ErrBoxNotFound) == tc.wantErr {
 				t.Errorf("err = %v, record lookup = %v", err, getErr)
 			}
-			if tc.wantErr && !strings.Contains(err.Error(), "--force") {
-				t.Errorf("error %q does not mention --force", err)
+			if tc.wantErr && (!strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "stays on record")) {
+				t.Errorf("error %q does not say how to go on", err)
 			}
-			if warned := strings.Contains(errOut.String(), "removing local record due to --force"); warned != tc.wantWarn {
+			said := errOut.String()
+			if warned := strings.Contains(said, "sb-1") && strings.Contains(said, "may still be running and billing") && strings.Contains(said, "Modal dashboard"); warned != tc.wantWarn || !warned && said != "" {
 				t.Errorf("stderr = %q", errOut.String())
 			}
 		})

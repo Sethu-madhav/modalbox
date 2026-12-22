@@ -145,7 +145,7 @@ func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.
 // still be found and removed later.
 func Remove(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) error {
 	if err := lifecycle.Terminate(ctx, box); err != nil && !IsGone(err) {
-		return fmt.Errorf("terminate sandbox %s: %w (pass --force to remove local record anyway)", box.SandboxID, err)
+		return fmt.Errorf("terminate sandbox %s: %w (the box stays on record so that it can be removed later; `modalbox rm --force` drops the record even if the sandbox keeps running)", box.SandboxID, err)
 	}
 	return Forget(ctx, box, st)
 }
@@ -196,14 +196,9 @@ func ParsePorts(specs []string) ([]int, error) {
 	return ports, nil
 }
 
-// IsGone reports whether err means the sandbox no longer exists on Modal.
+// IsGone reports whether err means the sandbox no longer exists on Modal. It
+// does not go by the text: "modal credentials not found" says nothing about the
+// sandbox, and core.ModalClient already turns Modal's own not-found into nil.
 func IsGone(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, types.ErrBoxNotFound) || errors.Is(err, types.ErrSandboxStopped) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not found") || strings.Contains(msg, "notfound") || strings.Contains(msg, "already terminated")
+	return errors.Is(err, types.ErrBoxNotFound) || errors.Is(err, types.ErrSandboxStopped)
 }

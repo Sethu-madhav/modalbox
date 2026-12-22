@@ -70,7 +70,7 @@ func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.S
 		defer cancel()
 		if terr := lc.Terminate(cctx, box); terr != nil {
 			fmt.Fprintf(errOut, "Could not terminate sandbox %s either: %v\n", box.SandboxID, terr)
-			fmt.Fprintf(errOut, "It keeps billing until its idle timeout (%s). Remove it with: modalbox rm %s --force\n", formatDurationShort(box.IdleSecs), box.Name)
+			fmt.Fprintf(errOut, "It keeps billing until its idle timeout (%s). Remove it with: modalbox rm %s\n", formatDurationShort(box.IdleSecs), box.Name)
 		} else {
 			_ = st.UpdateBoxStatus(cctx, box.Name, types.StatusStopped, time.Now().UTC())
 			_ = st.LogEvent(cctx, box.Name, types.EventError, "sandbox terminated after recipe setup failure")

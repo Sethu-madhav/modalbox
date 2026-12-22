@@ -526,7 +526,7 @@ func TestRunAfterKeepAndRmFailurePrintCleanupCommands(t *testing.T) {
 			if b, err := h.st.GetBox(context.Background(), name); err != nil || b.Status != types.StatusRunning {
 				t.Errorf("%s should be kept running: %v %v", name, b, err)
 			}
-			if !strings.Contains(h.errOut.String(), "modalbox rm --force "+name) {
+			if !strings.Contains(h.errOut.String(), "modalbox rm "+name) {
 				t.Errorf("missing cleanup command for %s:\n%s", name, h.errOut.String())
 			}
 		}
@@ -543,7 +543,7 @@ func TestRunAfterKeepAndRmFailurePrintCleanupCommands(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "run-abc123-1: --after rm failed (modal 500)") {
 			t.Fatalf("error = %v", err)
 		}
-		if !strings.Contains(h.errOut.String(), "modalbox rm --force run-abc123-1") || strings.Contains(h.errOut.String(), "rm --force run-abc123-0") {
+		if !strings.Contains(h.errOut.String(), "modalbox rm run-abc123-1") || strings.Contains(h.errOut.String(), "rm run-abc123-0") {
 			t.Errorf("cleanup commands:\n%s", h.errOut.String())
 		}
 		if _, err := h.st.GetBox(context.Background(), "run-abc123-1"); err != nil {
