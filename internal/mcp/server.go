@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
@@ -899,11 +900,10 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 	}
 
 	if from := strings.TrimSpace(args.From); from != "" {
-		resolvedImage, err := s.resolveFromImage(ctx, from)
-		if err != nil {
+		var err error
+		if opts.Image, err = s.resolveFromImage(ctx, from); err != nil {
 			return toolErrorResult(err.Error())
 		}
-		opts.Image = resolvedImage
 	}
 
 	box, err := s.lifecycle.Create(ctx, opts)
@@ -927,54 +927,15 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 	return toolJSONResult(s.summarizeBox(box))
 }
 
+// resolveFromImage resolves from by the same rules as `modalbox up --from`: a
+// stored image is used only if it is the box's last state, otherwise the box is
+// snapshotted. The image is protected from `modalbox snapshot prune` by the lifecycle client's Create.
 func (s *Server) resolveFromImage(ctx context.Context, from string) (string, error) {
-	if strings.HasPrefix(from, "im-") {
-		if len(from) == len("im-") {
-			return "", fmt.Errorf("%w: invalid image ID %q", types.ErrInvalidConfig, from)
-		}
-		return from, nil
+	imageID, src, err := boxops.ResolveSource(ctx, from, s.store)
+	if err != nil || src == nil {
+		return imageID, err
 	}
-
-	snap, err := s.store.GetSnapshot(ctx, from)
-	if err == nil && snap != nil {
-		imgID := strings.TrimSpace(snap.ImageID)
-		if imgID == "" {
-			return "", fmt.Errorf("snapshot %q has empty image_id", from)
-		}
-		return imgID, nil
-	}
-	if err != nil && !errors.Is(err, types.ErrSnapshotNotFound) {
-		return "", fmt.Errorf("lookup snapshot %q: %v", from, err)
-	}
-
-	boxName := types.NormalizeBoxName(from)
-	srcBox, err := s.store.GetBox(ctx, boxName)
-	if err != nil {
-		if errors.Is(err, types.ErrBoxNotFound) {
-			return "", fmt.Errorf("source %q not found as snapshot or box", from)
-		}
-		return "", fmt.Errorf("lookup source box %q: %v", boxName, err)
-	}
-
-	// A paused or stopped snapshot-backed (GPU/V1) box already has an up-to-date
-	// image from its pause. Persistent (sx-*) boxes do not: native pause never
-	// refreshes SnapshotImageID, so a stored image there may be stale and a live
-	// snapshot is required (same rule as `modalbox up --from` and `modalbox fork`).
-	if srcBox.Status != types.StatusRunning && !srcBox.IsPersistent() {
-		if imgID := strings.TrimSpace(srcBox.SnapshotImageID); imgID != "" {
-			return imgID, nil
-		}
-	}
-
-	imgID, err := s.lifecycle.Snapshot(ctx, srcBox)
-	if err != nil {
-		return "", fmt.Errorf("snapshot source box %q: %v", srcBox.Name, err)
-	}
-	imgID = strings.TrimSpace(imgID)
-	if imgID == "" {
-		return "", fmt.Errorf("snapshot source box %q returned empty image ID", srcBox.Name)
-	}
-	return imgID, nil
+	return boxops.SnapshotSource(ctx, s.lifecycle, src)
 }
 
 type nameArgs struct {

@@ -1244,6 +1244,27 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 		t.Fatalf("expected a second lifecycle.Snapshot call for the paused persistent source, got %d total", snapCallsAfterPersistent)
 	}
 
+	// 6c. The image on record of a box whose sandbox stopped by itself is older
+	// than its last state, so the lifecycle client is asked for that.
+	_ = store.CreateBox(context.Background(), &types.Box{
+		Name:            "stopped-itself",
+		SandboxID:       "sb-second",
+		Profile:         types.ProfileGPU,
+		GPU:             "T4",
+		Status:          types.StatusPaused,
+		SnapshotImageID: "im-first-pause",
+		SnapshotInfo:    &types.ImageInfo{ImageID: "im-first-pause", SandboxID: "sb-first"},
+	})
+	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-stopped","from":"stopped-itself"}`))
+	if res.IsError {
+		t.Fatalf("create from a box that stopped by itself failed: %s", res.Content[0].Text)
+	}
+	lc.mu.Lock()
+	if got := lc.createdOpts[len(lc.createdOpts)-1].Image; got != "im-live-clone-stopped-itself" {
+		t.Errorf("from a box that stopped by itself opts.Image = %q, want its last state", got)
+	}
+	lc.mu.Unlock()
+
 	// 7. `from` with unknown source -> returns clear tool error.
 	res = srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"from-missing","from":"does-not-exist"}`))
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "does-not-exist") {
