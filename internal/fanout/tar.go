@@ -274,7 +274,8 @@ func dirPerm(mode int64) fs.FileMode  { return fs.FileMode(mode)&0o777 | 0o700 }
 // WriteTar writes local (a file or a directory) as a tar stream for
 // `tar -x -C <dir>` on the remote side. A directory's contents are written
 // relative to it (the directory itself becomes <dir>); a file is written as a
-// single entry named fileName. Symlinks inside a directory are kept as
+// single entry named fileName. If local itself is a symlink, what it points at
+// is sent. Symlinks inside a directory are kept as
 // symlinks, never followed; other special files are skipped and reported.
 // Ownership is not recorded, and permission bits are kept except setuid,
 // setgid, and sticky (on Windows, 0644 files and 0755 directories).
@@ -294,11 +295,17 @@ func WriteTar(w io.Writer, local, fileName string) (TarResult, error) {
 			return res, err
 		}
 	case fi.IsDir():
-		err := filepath.WalkDir(local, func(p string, d fs.DirEntry, walkErr error) error {
+		// With a separator at the end a symlink to a directory is walked too;
+		// WalkDir would otherwise see only the link.
+		top := local
+		if !os.IsPathSeparator(top[len(top)-1]) {
+			top += string(filepath.Separator)
+		}
+		err := filepath.WalkDir(top, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
-			if p == local {
+			if p == top {
 				return nil
 			}
 			rel, err := filepath.Rel(local, p)

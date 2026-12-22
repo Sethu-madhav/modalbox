@@ -3,6 +3,7 @@ package fanout
 import (
 	"archive/tar"
 	"bytes"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -281,6 +282,46 @@ func TestWriteTarRoundTrip(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(filepath.Join(dst, "renamed.txt")); string(data) != "top" {
 		t.Errorf("single file = %q", data)
+	}
+}
+
+func TestWriteTarFollowsTheInputItself(t *testing.T) {
+	requireSymlinks(t)
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "real", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "real", "sub", "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink("real", link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("link", filepath.Join(dir, "link2")); err != nil {
+		t.Fatal(err)
+	}
+	for _, local := range []string{link, link + string(filepath.Separator), filepath.Join(dir, "link2"), filepath.Join(link, "sub", "..")} {
+		var buf bytes.Buffer
+		res, err := WriteTar(&buf, local, "")
+		if err != nil || res.Files != 1 {
+			t.Errorf("WriteTar(%s) = %+v, %v; want the one file", local, res, err)
+			continue
+		}
+		dst := t.TempDir()
+		if _, err := ExtractTar(&buf, dst); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(filepath.Join(dst, "sub", "a.txt")); string(data) != "a" {
+			t.Errorf("%s: sub/a.txt = %q, %v", local, data, err)
+		}
+	}
+	// A symlink to a file already worked.
+	if err := os.Symlink(filepath.Join("real", "sub", "a.txt"), filepath.Join(dir, "file")); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := WriteTar(io.Discard, filepath.Join(dir, "file"), "f"); err != nil || res.Files != 1 || res.Bytes != 1 {
+		t.Errorf("link to a file = %+v, %v", res, err)
 	}
 }
 
