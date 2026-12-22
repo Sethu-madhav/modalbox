@@ -1,23 +1,78 @@
-# Repository Rules
+# Working on modalbox
 
-## Branch & Thread Cleanup
+modalbox is a Go CLI, shipped as one static binary, that runs work on [Modal](https://modal.com) Sandboxes. Its main use is short GPU jobs: start several sandboxes, run something in each, copy the results back, remove them. It also keeps longer-lived devboxes that you reach over SSH, through a hub, or from an MCP client.
 
-Keep `master` as the only persistent branch locally and on GitHub (`origin`).
+- `README.md` is for users: commands, flags and behaviour.
+- `NOTES.md` is for people changing the code: how the Modal SDK behaves, and why the locking, snapshot and cleanup code is the way it is. **Read the matching section before you change `internal/core`, `internal/batch`, `internal/fanout`, `internal/mcp`, `internal/ssh` or `image/init.sh`.**
 
-Whenever a thread or feature branch (including `t3/*` worktree branches) is merged into `master`:
+## Commands
 
-1. **Delete on GitHub:** Merge PRs with `--delete-branch` (GitHub's "Automatically delete head branches" setting is also enabled), or delete the remote branch directly:
-   ```bash
-   git push origin --delete <branch>
-   ```
-2. **Delete locally:** Remove the branch's worktree (if it has one and is no longer active) and delete the local branch:
-   ```bash
-   git worktree remove <worktree-path>   # if checked out in a worktree
-   git branch -d <branch>                # use -D after a squash merge once verified in master
-   ```
-3. **Prune stale refs:**
-   ```bash
-   git fetch --prune
-   ```
+```bash
+make build      # bin/modalbox
+make check      # gofmt, go vet, go test -race, bash -n on the shell scripts
+make build-all  # all six release targets, into dist/
+GOOS=windows go vet ./...
+go test -race -count=1 -run TestName ./internal/core
+```
 
-Never delete `master`, and never delete branches with unmerged changes unless explicitly requested.
+Before you push, run `make check`, `make build-all` and the Windows vet. CI runs the same, with tests on Linux and macOS.
+
+**These use a real Modal account and cost money. Ask first, every time:** `make smoke`, `make bench`, and any `modalbox` command that creates or wakes a sandbox (`up`, `wake`, `run`, `fork`, `recipe prepare`, `ssh`). `make smoke` also exits 0 when it finds no credentials, so read its output before you call it a pass.
+
+## Where things are
+
+| Path | Contents |
+| :--- | :--- |
+| `cmd/modalbox` | Cobra commands, flags, output, signal handling |
+| `internal/core` | The only package that should call the Modal SDK: create, wake, pause, snapshot, exec, tags, cost |
+| `internal/batch`, `internal/fanout` | `run`, `fork` and recipe preparation; parallel sandboxes and copying results |
+| `internal/boxops` | Operations that combine a Modal call with the saved record |
+| `internal/mcp`, `internal/proxy`, `internal/ssh` | MCP server; hub; SSH transport and `~/.ssh/config` |
+| `internal/setup`, `internal/userfile` | Setting up desktop clients; safe edits of files the user owns |
+| `internal/store` | SQLite state (`state.db`) |
+| `internal/types` | Shared types and interfaces, GPU list, prices |
+| `image/` | What runs inside a box: `init.sh` (PID 1, auth proxy), Dockerfile |
+| `recipes/` | Built-in workloads as TOML, embedded in the binary |
+
+## Rules that are easy to break
+
+**Never lose the user's output, and never leave a sandbox billing unnoticed.**
+
+- A copy that failed or was cut short is not a success. Pause the sandbox instead of removing it.
+- Clean up with a context that ignores cancellation. If a sandbox may still be running, return an error that names it.
+- A new command that creates sandboxes goes into `sandboxOwners` in `cmd/modalbox/hangup.go`.
+- In messages, suggest `modalbox rm`, not `rm --force`, which can drop the only record of a sandbox.
+
+**Several modalbox processes run at the same time.** Take the lock that `NOTES.md` section 5 names. Check `Box.SameBox` before acting on a record you found by name, because names are reused.
+
+**Files the user owns**, such as `~/.ssh/config` and `~/.codex/config.toml`, go through `internal/userfile`. It follows symlinks and writes them as 0600. Change only modalbox's own part.
+
+**The binary stays portable.** No cgo. Platform code goes in its own file with a `//go:build` line; Go ignores a `_unix` suffix without one.
+
+**Things that must change together:**
+
+- `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh`.
+- A new column in `boxes`: both the `CREATE TABLE` and the `boxColumns` list in `internal/store/sqlite.go`, so that existing databases get it.
+- Prices in `internal/types/pricing.go` and `PriceTableDate`.
+- Behaviour or flags, the command's `--help`, and `README.md`. If the reason isn't obvious from the code, `NOTES.md` too.
+
+`image/init.sh` is saved inside snapshots, so an older version can meet a newer binary. Keep changes to it compatible.
+
+## Tests
+
+- Unit tests never contact Modal. `fakeBackend` in `internal/core/modal_test.go` stands in for the SDK; other packages have fakes of their own.
+- Set `MODALBOX_DIR` to a temporary directory in any test that touches state. The default is the user's real `~/.modalbox`.
+- For a bug fix, add a test that fails without the fix.
+- CI machines are slow. Wait for a condition instead of a fixed time, and don't assert on speed.
+
+## What we claim
+
+Say only what has been seen. Passing tests don't show that something works on Modal. `NOTES.md` marks platform statements as observed, SDK, docs or unknown; keep doing that. A recipe stays `status = "untested"` until it has really run there.
+
+## Git
+
+- `master` is the only long-lived branch, locally and on GitHub. After a merge, delete the branch in both places, remove its worktree and run `git fetch --prune`.
+- Don't delete `master` or a branch with unmerged work unless the user asks for exactly that.
+- Other sessions may be using this checkout. Run `git status` before you switch branches, and leave changes you didn't make alone. For larger work, use a worktree under `.claude/worktrees/`.
+- Commit subjects name the area and then the change: `ssh: do not wait for a snapshot of a running box`. Use the body for the reason.
+- The repository is public. Pushing a `v*` tag publishes a release, so do that only when asked.
