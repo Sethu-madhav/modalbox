@@ -356,8 +356,9 @@ func (r *managedRun) finish(res *batch.Result, err error, cancelled bool) {
 type boxTracker struct {
 	remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
 
-	mu    sync.Mutex
-	boxes []*trackedBox
+	mu       sync.Mutex
+	boxes    []*trackedBox
+	warnings []string // about the box the run starts from
 }
 
 type trackedBox struct {
@@ -374,14 +375,29 @@ func trackBoxes(deps *batch.Deps) *boxTracker {
 	if t.remove == nil {
 		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error { return boxops.Remove(ctx, b, st, lc) }
 	}
-	deps.Lifecycle = trackedLifecycle{LifecycleClient: lc, boxes: t}
+	deps.Lifecycle = trackedLifecycle{LifecycleClient: lc, store: st, boxes: t}
 	deps.Remove = t.removeOnce
 	return t
 }
 
 type trackedLifecycle struct {
 	types.LifecycleClient
+	store types.Store
 	boxes *boxTracker
+}
+
+// Snapshot keeps the warning about an outdated source box, which batch.Run only
+// prints among the run's other output.
+func (l trackedLifecycle) Snapshot(ctx context.Context, box *types.Box) (string, error) {
+	imageID, err := l.LifecycleClient.Snapshot(ctx, box)
+	if err == nil && box != nil {
+		if w := boxops.SourceWarning(ctx, l.store, box.Name, strings.TrimSpace(imageID)); w != "" {
+			l.boxes.mu.Lock()
+			l.boxes.warnings = append(l.boxes.warnings, w)
+			l.boxes.mu.Unlock()
+		}
+	}
+	return imageID, err
 }
 
 func (l trackedLifecycle) Create(ctx context.Context, opts types.CreateOpts) (*types.Box, error) {
@@ -398,6 +414,12 @@ func (l trackedLifecycle) Terminate(ctx context.Context, box *types.Box) error {
 		l.boxes.ended(box.Name)
 	}
 	return err
+}
+
+func (t *boxTracker) sourceWarnings() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.warnings...)
 }
 
 func (t *boxTracker) add(box *types.Box) {

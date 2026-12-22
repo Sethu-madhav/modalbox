@@ -1693,3 +1693,41 @@ func TestMCPGPUDescriptionsListEveryType(t *testing.T) {
 		t.Errorf("%d tools take a gpu, want 2", seen)
 	}
 }
+
+func TestMCPExecReportsWarningsOfTheWake(t *testing.T) {
+	store := newMemStore()
+	lc := &mockLifecycle{execExitCode: 3}
+	lc.ensureRunningF = func(_ context.Context, box *types.Box) (*types.Box, error) {
+		cp := cloneBox(box)
+		cp.Status, cp.Warning = types.StatusRunning, "work was lost at wake"
+		return cp, nil
+	}
+	srv := NewServerWithOptions(store, lc, nil)
+	exec := func(status types.BoxStatus) toolCallResult {
+		t.Helper()
+		_ = store.DeleteBox(context.Background(), "ml")
+		if err := store.CreateBox(context.Background(), &types.Box{Name: "ml", SandboxID: "sb-1", Status: status}); err != nil {
+			t.Fatal(err)
+		}
+		return srv.callTool(context.Background(), "modalbox_exec", json.RawMessage(`{"name":"ml","command":"x"}`))
+	}
+	for status, want := range map[types.BoxStatus]int{types.StatusPaused: 1, types.StatusRunning: 0} {
+		var out execOutput
+		if res := exec(status); json.Unmarshal([]byte(res.Content[0].Text), &out) != nil || out.ExitCode != 3 || len(out.Warnings) != want {
+			t.Errorf("%s: %+v, want %d warnings", status, res, want)
+		}
+	}
+
+	pipes := func(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error) {
+		return &types.ExecPipes{WaitContextFunc: func(context.Context) (int, error) { return -1, errors.New("lost connection") }}, nil
+	}
+	fails := func(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error) {
+		return nil, errors.New("no such container")
+	}
+	for name, f := range map[string]func(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error){"start": fails, "wait": pipes} {
+		lc.execStreamF = f
+		if res := exec(types.StatusPaused); !res.IsError || !strings.Contains(res.Content[0].Text, "Warning: work was lost at wake") {
+			t.Errorf("%s fails: %+v", name, res)
+		}
+	}
+}
