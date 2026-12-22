@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -708,6 +709,12 @@ func (c *ModalClient) createPersistentSandbox(
 	modalRuntime modal.SandboxRuntime,
 	bootstrapEnv map[string]string,
 ) (sb sandboxHandle, limitsRejected bool, err error) {
+	// The sandbox starts before the bootstrap, with the configuration in its image.
+	// If that is of another box, the id in the command keeps modalbox-init from
+	// starting services with it, which the other box's token would open.
+	boxID := rand.Text()
+	bootstrapEnv = cloneStringMap(bootstrapEnv)
+	bootstrapEnv["MODALBOX_BOX_ID"] = boxID
 	req := sandboxCreateRequest{
 		AppName: opts.AppName,
 		Image:   imgSpec,
@@ -718,7 +725,7 @@ func (c *ModalClient) createPersistentSandbox(
 			MemoryMiB:              profile.MemoryFloorMB,
 			Runtime:                modalRuntime,
 			EncryptedPorts:         opts.AllPorts(),
-			Command:                []string{modalboxInitPath},
+			Command:                []string{modalboxInitPath, "--box-id=" + boxID},
 			ExperimentalPersistent: true,
 			// Required to be zero/nil by Modal Go SDK v0.12.0 createSandboxPersistent:
 			Timeout:     0,

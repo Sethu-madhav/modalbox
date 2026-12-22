@@ -9,6 +9,8 @@
 #      Loads persisted /etc/modalbox/config.env (for Persistent Sandbox resumes
 #      where env vars are not re-injected), ensures SSH runtime dirs/keys and
 #      optional HTTP services are up, then waits cleanly for SIGTERM/SIGINT.
+#      With --box-id=ID, a configuration saved for another box starts no services:
+#      it came with the snapshot, and this box's own is about to be bootstrapped.
 #
 # Neither dockerd nor an idle sshd daemon is started eagerly; both are strictly
 # on-demand (docker via /usr/local/bin/docker, ssh via `sshd -i -e`).
@@ -25,11 +27,15 @@ SERVICE_LOG_DIR="/var/log"
 DEV_USER="dev"
 DEV_HOME="/home/dev"
 BOOTSTRAP_MODE=0
+BOX_ID=""
 
 for arg in "$@"; do
     case "$arg" in
         --bootstrap)
             BOOTSTRAP_MODE=1
+            ;;
+        --box-id=*)
+            BOX_ID="${arg#--box-id=}"
             ;;
     esac
 done
@@ -46,6 +52,7 @@ ENV_SERVICES="${MODALBOX_SERVICES:-}"
 ENV_SERVICES_SET="${MODALBOX_SERVICES+1}"
 ENV_PORT="${MODALBOX_PORT:-}"
 ENV_RUNTIME="${MODALBOX_RUNTIME:-}"
+ENV_BOX_ID="${MODALBOX_BOX_ID:-}"
 ENV_SSH_PUBKEY="${MODALBOX_SSH_PUBKEY:-}"
 ENV_USER_ENV_B64="${MODALBOX_USER_ENV_B64:-}"
 
@@ -59,6 +66,7 @@ load_config() {
     MODALBOX_SERVICES="${MODALBOX_SERVICES:-}"
     MODALBOX_PORT="${MODALBOX_PORT:-3773}"
     MODALBOX_RUNTIME="${MODALBOX_RUNTIME:-}"
+    MODALBOX_BOX_ID="${MODALBOX_BOX_ID:-}"
 }
 
 load_config
@@ -67,6 +75,7 @@ load_config
 [ -n "$ENV_SERVICES_SET" ] && MODALBOX_SERVICES="$ENV_SERVICES"
 [ -n "$ENV_PORT" ] && MODALBOX_PORT="$ENV_PORT"
 [ -n "$ENV_RUNTIME" ] && MODALBOX_RUNTIME="$ENV_RUNTIME"
+[ -n "$ENV_BOX_ID" ] && MODALBOX_BOX_ID="$ENV_BOX_ID"
 
 persist_config() {
     mkdir -p "$CONFIG_DIR"
@@ -78,6 +87,7 @@ persist_config() {
         echo "MODALBOX_SERVICES=$(shell_quote "$MODALBOX_SERVICES")"
         echo "MODALBOX_PORT=$(shell_quote "$MODALBOX_PORT")"
         echo "MODALBOX_RUNTIME=$(shell_quote "$MODALBOX_RUNTIME")"
+        echo "MODALBOX_BOX_ID=$(shell_quote "$MODALBOX_BOX_ID")"
     } >"$tmp"
     chmod 0600 "$tmp"
     mv -f "$tmp" "$CONFIG_ENV"
@@ -777,6 +787,9 @@ start_recipe_service() {
 }
 
 start_enabled_services() {
+    if [ -n "${BOX_ID:-}" ] && [ "$BOX_ID" != "$MODALBOX_BOX_ID" ]; then
+        return 0
+    fi
     if service_enabled "t3"; then
         start_t3_service
     fi
@@ -889,6 +902,7 @@ handle_reload() {
         MODALBOX_SERVICES=""
         MODALBOX_PORT=""
         MODALBOX_RUNTIME=""
+        MODALBOX_BOX_ID=""
         load_config
         stop_disabled_services || true
         start_enabled_services || true

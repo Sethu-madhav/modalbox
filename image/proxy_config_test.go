@@ -146,3 +146,24 @@ func TestInitScriptReloadKeepsOpenSessions(t *testing.T) {
 		echo()
 	}
 }
+
+// Until a cloned box gets its own configuration, it must not start what its
+// source has on record: the source's token would open it.
+func TestInitScriptCloneWaitsForItsOwnConfig(t *testing.T) {
+	port := pickFreePort(t)
+	b := newT3Box(t, recordT3("source", port)+"MODALBOX_BOX_ID='source-id'\n")
+	stop := b.bootAs(t, "clone-id")
+	time.Sleep(time.Second)
+	if got := proxyStatus(port, "source"); got != 0 {
+		t.Errorf("before the bootstrap the proxy answers the source's token with %d", got)
+	}
+	b.bootstrap(t, "MODALBOX_BOX_ID=clone-id", "MODALBOX_AUTH_TOKEN=clone", fmt.Sprintf("MODALBOX_PORT=%d", port), "MODALBOX_SERVICES=t3")
+	waitForProxyReady(t, port, "clone")
+	// A bootstrap by hand must not lose the id, or the box would wait for ever.
+	b.bootstrap(t, "MODALBOX_SERVICES=t3")
+	stop()
+
+	// A resumed box gets no environment, but the same command.
+	b.bootAs(t, "clone-id")
+	waitForProxyReady(t, port, "clone")
+}

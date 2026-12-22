@@ -77,9 +77,19 @@ func (b *initBox) command(env []string, args ...string) *exec.Cmd {
 // boot runs init.sh as PID 1 would be, until stop is called.
 func (b *initBox) boot(t *testing.T, env ...string) (stop func()) {
 	t.Helper()
+	return b.start(t, b.command(env))
+}
+
+// bootAs is boot for a persistent sandbox, whose command has an id.
+func (b *initBox) bootAs(t *testing.T, id string) (stop func()) {
+	t.Helper()
+	return b.start(t, b.command(nil, "--box-id="+id))
+}
+
+func (b *initBox) start(t *testing.T, cmd *exec.Cmd) (stop func()) {
+	t.Helper()
 	_ = os.Remove(filepath.Join(b.dir, "service.pid"))
 	_ = os.Remove(filepath.Join(b.dir, "run/modalbox/init.pid"))
-	cmd := b.command(env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
