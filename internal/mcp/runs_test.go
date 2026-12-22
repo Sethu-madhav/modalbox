@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,8 +422,8 @@ func TestBoxTrackerLeavesPausedSandboxAlone(t *testing.T) {
 	if left := boxes.running(); len(left) != 1 || left[0] != "gone" {
 		t.Errorf("running = %v", left)
 	}
-	if err := deps.Remove(ctx, kept, io.Discard); err != nil || removed != 0 {
-		t.Errorf("the paused sandbox was removed (%v)", err)
+	if err := deps.Remove(ctx, kept, io.Discard); err == nil || removed != 0 {
+		t.Errorf("removed %d, %v; the paused sandbox must stay, and must not be reported as removed", removed, err)
 	}
 	if err := deps.Remove(ctx, gone, io.Discard); err != nil || removed != 1 {
 		t.Errorf("removed %d, %v", removed, err)
@@ -437,6 +439,125 @@ type stdioClient struct {
 	raw   io.ReadCloser
 	ended chan error
 	stop  context.CancelFunc
+}
+
+// A sandbox that is to be paused because it has the only copy of an output is
+// never removed, also if the pause fails while a removal waits for it.
+func TestBoxTrackerNeverRemovesTheOnlyCopy(t *testing.T) {
+	var removed atomic.Int32
+	pausing, fail := make(chan struct{}), make(chan struct{})
+	deps := batch.Deps{
+		Lifecycle: &mockLifecycle{},
+		Remove:    func(context.Context, *types.Box, io.Writer) error { removed.Add(1); return nil },
+		Pause: func(context.Context, *types.Box) (*types.Box, error) {
+			close(pausing)
+			<-fail
+			return nil, errors.New("snapshot failed")
+		},
+	}
+	boxes := trackBoxes(&deps)
+	box := &types.Box{Name: "kept"}
+	boxes.add(box)
+	ctx := context.Background()
+	paused, done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := deps.Pause(ctx, box)
+		paused <- err
+	}()
+	<-pausing
+	go func() { done <- deps.Remove(ctx, box, io.Discard) }()
+	time.Sleep(50 * time.Millisecond) // the removal waits for the pause
+	close(fail)
+	if err := <-paused; err == nil {
+		t.Error("the failed pause was reported as done")
+	}
+	if err := <-done; err == nil || removed.Load() != 0 {
+		t.Errorf("removed %d, %v; want an error and no removal", removed.Load(), err)
+	}
+	var wg sync.WaitGroup
+	boxes.removeAll(&wg)
+	wg.Wait()
+	if removed.Load() != 0 || strings.Join(boxes.running(), ",") != "kept" {
+		t.Errorf("removed %d, running = %v", removed.Load(), boxes.running())
+	}
+}
+
+// A removal can end the sandbox and still fail, for example at the local
+// record. Its output must then not be reported as being in the sandbox.
+func TestBoxTrackerKnowsTerminatedSandbox(t *testing.T) {
+	for name, terminate := range map[string]error{"terminated": nil, "was gone": types.ErrSandboxStopped} {
+		t.Run(name, func(t *testing.T) {
+			deps := batch.Deps{
+				Lifecycle: &mockLifecycle{terminateF: func(context.Context, *types.Box) error { return terminate }},
+				Pause: func(context.Context, *types.Box) (*types.Box, error) {
+					return nil, errors.New("no such sandbox")
+				},
+			}
+			deps.Remove = func(ctx context.Context, b *types.Box, _ io.Writer) error {
+				_ = deps.Lifecycle.Terminate(ctx, b)
+				return errors.New("local record is locked")
+			}
+			boxes := trackBoxes(&deps)
+			box := &types.Box{Name: "gone"}
+			boxes.add(box)
+			if err := deps.Remove(context.Background(), box, io.Discard); err == nil {
+				t.Fatal("the failed removal was reported as done")
+			}
+			if _, err := deps.Pause(context.Background(), box); !errors.Is(err, fanout.ErrAlreadyRemoved) {
+				t.Errorf("pause = %v, want ErrAlreadyRemoved", err)
+			}
+		})
+	}
+}
+
+// The pause of one sandbox fails while another still works; then the server stops.
+func TestStoppingServerKeepsSandboxWhosePauseFailed(t *testing.T) {
+	h := newRunHarness(t)
+	inner := h.lc.execStreamF
+	h.lc.execStreamF = func(ctx context.Context, box *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
+		joined := strings.Join(cmd, " ")
+		if strings.HasSuffix(box.Name, "-0") && (strings.Contains(joined, "modalbox-run-collect") || strings.Contains(joined, "user-command")) {
+			return exitPipes("", func(context.Context) (int, error) { return 0, nil }), nil // the copy is cut off
+		}
+		return inner(ctx, box, cmd, opts)
+	}
+	h.srv.runs.cfg.Deps.Pause = func(context.Context, *types.Box) (*types.Box, error) {
+		return nil, errors.New("snapshot failed")
+	}
+	var log bytes.Buffer
+	h.srv.runs.cfg.Log = &log
+	id := h.start(t, map[string]any{"count": 2, "collect_dir": filepath.Join(h.dir, "out")})
+	h.waitStarted(t, 1)
+	name := "run-" + id + "-0"
+	deadline := time.Now().Add(testWait)
+	for out := ""; !strings.Contains(out, "pause failed"); time.Sleep(5 * time.Millisecond) {
+		out, _ = h.mustCall(t, toolNameRunStatus, map[string]any{"run_id": id})["output"].(string)
+		if time.Now().After(deadline) {
+			t.Fatalf("the pause did not fail:\n%s", out)
+		}
+	}
+	h.srv.StopRuns()
+
+	h.lc.mu.Lock()
+	for _, b := range h.lc.terminated {
+		if b.Name == name {
+			t.Error("the sandbox with the only copy was removed")
+		}
+	}
+	h.lc.mu.Unlock()
+	st := h.waitDone(t, id)
+	kept := st["sandboxes"].([]any)[0].(map[string]any)
+	if kept["status"] != fanout.StatePauseFailed || kept["unsaved_output"] == nil || fmt.Sprint(st["may_still_be_billed"]) != "["+name+"]" {
+		t.Errorf("status = %v", st)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(log.String()), "\n") {
+		if !strings.Contains(line, name+" is still running and billed") || !strings.Contains(line, "modalbox ssh "+name+" tar") || !strings.Contains(line, "modalbox pause "+name) {
+			t.Errorf("log line = %s", line)
+		}
+	}
+	if n := strings.Count(log.String(), "\n"); n != 2 {
+		t.Errorf("want one line when stopping and one at the end:\n%s", log.String())
+	}
 }
 
 func (h *runHarness) serve(t *testing.T) *stdioClient {

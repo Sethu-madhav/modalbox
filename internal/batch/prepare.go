@@ -339,7 +339,7 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 			return fmt.Sprintf("prepare recipe %s run=%s profile=%s sandbox=%s gpu=%s", r.Name, runID, box.Profile, box.SandboxID, box.GPU)
 		},
 		InterruptGrace: deps.InterruptGrace,
-		OrphanHint:     fmt.Sprintf(" Modal ends such a sandbox by itself after %s.", shortDuration(time.Duration(c.SessionSecs)*time.Second)),
+		OrphanHint:     orphanHint(c.Profile, shortDuration(time.Duration(c.SessionSecs)*time.Second)),
 	}
 	stopNotice := context.AfterFunc(ctx, func() {
 		console.Progressf("Interrupted: stopping the preparation of recipe %q and removing its sandbox...", r.Name)

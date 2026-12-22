@@ -243,10 +243,6 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		}
 	}
 
-	orphanHint := fmt.Sprintf(" Modal ends such a sandbox by itself after --max-runtime (%s).", opts.MaxRuntime)
-	if first.Profile != types.ProfileGPU {
-		orphanHint = fmt.Sprintf(" modalbox asked Modal to end such a sandbox after --max-runtime (%s), but cannot confirm that it does so for persistent ones.", opts.MaxRuntime)
-	}
 	r.fleet = &fanout.Fleet{
 		Deps:         deps.fleetDeps(),
 		Console:      console,
@@ -265,7 +261,7 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 			return detail
 		},
 		InterruptGrace: deps.InterruptGrace,
-		OrphanHint:     orphanHint,
+		OrphanHint:     orphanHint(first.Profile, fmt.Sprintf("--max-runtime (%s)", opts.MaxRuntime)),
 		ReportKept:     true,
 	}
 
@@ -320,6 +316,14 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		return res, fmt.Errorf("run %s finished with %d problem(s): %s", runID, len(res.Problems), strings.Join(res.Problems, "; "))
 	}
 	return res, nil
+}
+
+// orphanHint says what ends a sandbox of the profile that has no local record.
+func orphanHint(profile types.ProfileName, after string) string {
+	if profile == types.ProfileGPU {
+		return fmt.Sprintf(" Modal ends such a sandbox by itself after %s.", after)
+	}
+	return fmt.Sprintf(" modalbox asked Modal to end such a sandbox after %s, but cannot confirm that it does so for persistent ones.", after)
 }
 
 func noneCreated(members []*fanout.Member) bool {

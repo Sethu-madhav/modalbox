@@ -74,7 +74,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 			Name: toolNameRun,
 			Description: "Start a batch run on Modal: create `count` short-lived sandboxes, run a command in each (or once per item from a shared queue), collect the outputs, remove the sandboxes. " +
 				"THIS COSTS MONEY: every sandbox, with its GPU, is billed by Modal from creation to removal. Call with dry_run: true first; it checks the arguments and returns the machine, the count, the list-price estimate and whether the recipe must first be prepared (one more billed sandbox, once), and creates nothing.\n" +
-				"Returns at once with a run_id; follow it with modalbox_run_status and stop it with modalbox_run_cancel. The run does not depend on this request, but it does depend on this server: when the client disconnects or the server stops, the run is cancelled as with modalbox_run_cancel. If the server is killed outright, Modal ends each sandbox after max_runtime_secs. " +
+				"Returns at once with a run_id; follow it with modalbox_run_status and stop it with modalbox_run_cancel. The run does not depend on this request, but it does depend on this server: when the client disconnects or the server stops, the run is cancelled as with modalbox_run_cancel. If the server is killed outright, Modal ends each gpu sandbox after max_runtime_secs; for dev and lite sandboxes that is requested but not confirmed, so remove those with `modalbox rm`. " +
 				fmt.Sprintf("At most %d runs and %d sandboxes at a time.\n", maxActiveRuns, maxActiveSandboxes) +
 				"The command gets MODALBOX_OUTPUT (write results there), MODALBOX_RUN_INDEX and MODALBOX_RUN_COUNT (to split the work), and with items MODALBOX_ITEM and MODALBOX_ITEM_INDEX.\n" +
 				"Local paths (recipe file, inputs, env_file, collect_dir) must be absolute and, after resolving symlinks, inside a directory this server allows. " + dirs +
@@ -106,7 +106,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 				"volumes":          list("Modal Volumes to mount, as \"<name>:</abs/mount/path>\"."),
 				"tags":             map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Extra tags for the sandboxes, for cost reports."},
 				"timeout_secs":     integer(1, maxRunSecs, "Time limit of each command run. Default none except max_runtime_secs."),
-				"max_runtime_secs": integer(60, maxRunSecs, "Hard lifetime of each sandbox, enforced by Modal even if this server dies. Default 3600. Set it just above what the work needs: it is the limit on what a lost run can cost."),
+				"max_runtime_secs": integer(60, maxRunSecs, "Hard lifetime of each sandbox. For gpu sandboxes Modal enforces it even if this server dies; for dev and lite ones that is requested but not confirmed. Default 3600. Set it just above what the work needs: it is the limit on what a lost run can cost."),
 				"rebuild":          flag("Prepare the recipe again even if there is a saved snapshot."),
 				"skip_setup":       flag("Do not run the recipe's setup; start from its image, or from `image` or `from`."),
 			}),

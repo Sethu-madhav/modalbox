@@ -237,10 +237,15 @@ func (m *runManager) beginStop() {
 			}
 		}
 		for _, r := range runs {
-			if !r.finished() {
-				for _, name := range r.boxes.live.Holding() {
-					fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: %s has the only copy of finished output and is being paused. If this server is killed first, it stays running and billed until its maximum runtime; `modalbox pause %s` saves it\n", r.id, name, name)
+			if r.finished() {
+				continue
+			}
+			for _, k := range r.boxes.keeping() {
+				if k.pauseFailed {
+					m.logKept(r, k)
+					continue
 				}
+				fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: %s has the only copy of finished output and is being paused. If this server is killed first, it stays running and billed. Then save it with `modalbox pause %s`, or copy the output with: %s. %s\n", r.id, k.box.Name, k.box.Name, k.unsaved.CopyCommand, runtimeLimitNote(k.box))
 			}
 		}
 	})
@@ -269,7 +274,7 @@ func (m *runManager) waitStopped() {
 			return false
 		}
 	}
-	if !wait(m.stopWait) && !(m.holding() && wait(m.keepWait)) {
+	if !wait(m.stopWait) && !(m.pausing() && wait(m.keepWait)) {
 		fmt.Fprintf(m.cfg.Log, "[modalbox mcp] gave up waiting for runs to stop after %s\n", time.Since(start).Round(time.Second))
 	}
 	for _, r := range m.list() {
@@ -280,24 +285,48 @@ func (m *runManager) waitStopped() {
 				}
 			}
 		}
+		kept := map[string]bool{}
+		for _, k := range r.boxes.keeping() {
+			kept[k.box.Name] = true
+			m.logKept(r, k)
+		}
 		var left []string
-		for _, name := range r.boxes.running() {
-			if r.boxes.live.Holds(name) {
-				fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: %s is still running and billed, and has the only copy of finished output. Save it with `modalbox pause %s`; Modal ends it at its maximum runtime\n", r.id, name, name)
-			} else {
-				left = append(left, name)
+		var boxes []*types.Box
+		for _, b := range r.boxes.snapshot() {
+			if b.EndedAt.IsZero() && !kept[b.Name] {
+				left, boxes = append(left, b.Name), append(boxes, b.Box)
 			}
 		}
 		if len(left) > 0 {
-			fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: may still be running and billed: %s (remove each with `modalbox rm NAME`, which can be repeated if it fails; Modal ends them at their maximum runtime)\n", r.id, strings.Join(left, ", "))
+			fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: may still be running and billed: %s. Remove each with `modalbox rm NAME`, which can be repeated if it fails. %s\n", r.id, strings.Join(left, ", "), runtimeLimitNote(boxes...))
 		}
 	}
 }
 
-func (m *runManager) holding() bool {
+func (m *runManager) logKept(r *managedRun, k keptBox) {
+	fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: %s is still running and billed, and has the only copy of finished output. Save it with `modalbox pause %s`, or copy the output with: %s. %s\n", r.id, k.box.Name, k.box.Name, k.unsaved.CopyCommand, runtimeLimitNote(k.box))
+}
+
+// runtimeLimitNote says what ends boxes that nobody removes.
+func runtimeLimitNote(boxes ...*types.Box) string {
+	for _, b := range boxes {
+		if b.IsPersistent() {
+			return "Do not rely on the maximum runtime to end it: modalbox asked Modal for that, but cannot confirm it for persistent (sx-) sandboxes"
+		}
+	}
+	return "Modal ends it at its maximum runtime"
+}
+
+// pausing reports whether a sandbox is yet to be paused to keep its output.
+func (m *runManager) pausing() bool {
 	for _, r := range m.list() {
-		if !r.finished() && len(r.boxes.live.Holding()) > 0 {
-			return true
+		if r.finished() {
+			continue
+		}
+		for _, k := range r.boxes.keeping() {
+			if !k.pauseFailed {
+				return true
+			}
 		}
 	}
 	return false
@@ -414,9 +443,13 @@ type boxTracker struct {
 type trackedBox struct {
 	member fanout.Member // guarded by boxTracker.mu
 
-	removeMu sync.Mutex // held while removing or pausing
-	removed  bool       // guarded by removeMu
-	paused   bool       // guarded by removeMu
+	// keep is set once the sandbox is to be paused because it has the only copy
+	// of an output, and stays set. removing is set while a removal is going on.
+	keep, pauseFailed, removing bool // guarded by boxTracker.mu
+
+	removeMu  sync.Mutex // held while removing or pausing
+	removed   bool       // guarded by removeMu
+	removeErr error      // of the last removal; guarded by removeMu
 }
 
 // trackBoxes makes deps report to a new tracker.
@@ -465,7 +498,7 @@ func (l trackedLifecycle) Create(ctx context.Context, opts types.CreateOpts) (*t
 
 func (l trackedLifecycle) Terminate(ctx context.Context, box *types.Box) error {
 	err := l.LifecycleClient.Terminate(ctx, box)
-	if err == nil && box != nil {
+	if box != nil && (err == nil || boxops.IsGone(err)) {
 		l.boxes.ended(box.Name, fanout.StateRemoved)
 	}
 	return err
@@ -511,9 +544,21 @@ func (t *boxTracker) ended(name, state string) {
 	}
 }
 
+// errOnlyCopy is why a sandbox is not removed.
+var errOnlyCopy = errors.New("not removed: the sandbox has the only copy of finished output")
+
+// startRemove marks b as being removed, unless it has the only copy of an output.
+func (t *boxTracker) startRemove(b *trackedBox) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	b.removing = !b.keep && t.live.Unsaved(b.member.Name) == nil
+	return b.removing
+}
+
 // removeOnce removes a sandbox unless that was already done, so that batch.Run
 // and a stopping server can both ask for it. A failed attempt can be repeated.
-// One that was paused holds output that exists nowhere else, so it is left alone.
+// It refuses to remove one with the only copy of an output, whether that one was
+// paused, is about to be, or could not be paused.
 func (t *boxTracker) removeOnce(ctx context.Context, box *types.Box, errOut io.Writer) error {
 	b := t.find(box.Name)
 	if b == nil {
@@ -521,15 +566,21 @@ func (t *boxTracker) removeOnce(ctx context.Context, box *types.Box, errOut io.W
 	}
 	b.removeMu.Lock()
 	defer b.removeMu.Unlock()
-	if b.removed || b.paused {
+	if b.removed {
 		return nil
 	}
-	if err := t.remove(ctx, box, errOut); err != nil {
-		return err
+	if !t.startRemove(b) {
+		return errOnlyCopy
 	}
-	b.removed = true
-	t.ended(box.Name, fanout.StateRemoved)
-	return nil
+	b.removeErr = t.remove(ctx, box, errOut)
+	b.removed = b.removeErr == nil
+	if b.removed {
+		t.ended(box.Name, fanout.StateRemoved)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	b.removing = false
+	return b.removeErr
 }
 
 // pauseToKeep pauses a sandbox. Runs of this server always remove their
@@ -539,24 +590,36 @@ func (t *boxTracker) pauseToKeep(ctx context.Context, box *types.Box) (*types.Bo
 	if b == nil {
 		return t.pause(ctx, box)
 	}
+	t.mu.Lock()
+	b.keep = true
+	t.mu.Unlock()
 	b.removeMu.Lock()
 	defer b.removeMu.Unlock()
-	if b.removed {
+	t.mu.Lock()
+	gone := b.member.Status == fanout.StateRemoved // also if the removal failed after that
+	t.mu.Unlock()
+	if gone {
 		return nil, fmt.Errorf("%w, because the server is stopping", fanout.ErrAlreadyRemoved)
 	}
 	updated, err := t.pause(ctx, box)
 	if err == nil {
-		b.paused = true
 		t.ended(box.Name, fanout.StatePaused)
+		return updated, nil
 	}
-	return updated, err
+	t.mu.Lock()
+	b.pauseFailed = true
+	t.mu.Unlock()
+	if b.removeErr != nil {
+		err = fmt.Errorf("%w (the sandbox may be gone: the stopping server had tried to remove it: %w)", err, b.removeErr)
+	}
+	return nil, err
 }
 
 // removeAll starts removing every sandbox that is still running, except those
 // with finished output that is not copied.
 func (t *boxTracker) removeAll(wg *sync.WaitGroup) {
 	for _, m := range t.snapshot() {
-		if !m.EndedAt.IsZero() || t.live.Holds(m.Name) {
+		if !m.EndedAt.IsZero() {
 			continue
 		}
 		wg.Go(func() {
@@ -565,6 +628,26 @@ func (t *boxTracker) removeAll(wg *sync.WaitGroup) {
 			_ = t.removeOnce(ctx, m.Box, io.Discard) // batch.Run tries again and reports it
 		})
 	}
+}
+
+// keptBox is a running sandbox with the only copy of an output.
+type keptBox struct {
+	box         *types.Box
+	unsaved     *fanout.Unsaved
+	pauseFailed bool
+}
+
+// keeping returns the running sandboxes that must not be removed.
+func (t *boxTracker) keeping() []keptBox {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []keptBox
+	for _, b := range t.boxes {
+		if u := t.live.Unsaved(b.member.Name); u != nil && b.member.EndedAt.IsZero() && !b.removing {
+			out = append(out, keptBox{box: b.member.Box, unsaved: u, pauseFailed: b.pauseFailed})
+		}
+	}
+	return out
 }
 
 // snapshot returns copies of the tracked sandboxes.

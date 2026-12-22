@@ -16,7 +16,7 @@ func TestFleetPausesToKeepOutputWithoutDelayingOthers(t *testing.T) {
 	removed := make(chan string, 3)
 	f.Remove = func(_ context.Context, b *types.Box, _ io.Writer) error { removed <- b.Name; return nil }
 	f.Pause = func(_ context.Context, b *types.Box) (*types.Box, error) {
-		if !f.Live.Holds("m0") {
+		if f.Live.Unsaved("m0") == nil {
 			t.Error("m0 is not known to hold output")
 		}
 		for range 2 {

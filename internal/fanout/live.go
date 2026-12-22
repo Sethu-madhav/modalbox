@@ -84,26 +84,11 @@ func (l *Live) Release(name string) {
 	l.update(name, false, func(b *liveBox) { b.holds = nil })
 }
 
-// Holds reports whether the sandbox runs and has the only copy of an output.
-func (l *Live) Holds(name string) (held bool) {
-	l.update(name, false, func(b *liveBox) { held = b.holds != nil })
-	return held
-}
-
-// Holding returns the sandboxes for which Holds is true.
-func (l *Live) Holding() []string {
-	if l == nil {
-		return nil
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var names []string
-	for _, b := range l.boxes {
-		if b.holds != nil {
-			names = append(names, b.name)
-		}
-	}
-	return names
+// Unsaved describes the output that exists only in the sandbox, which must then
+// not be removed. It is nil if there is none.
+func (l *Live) Unsaved(name string) (u *Unsaved) {
+	l.update(name, false, func(b *liveBox) { u = b.holds })
+	return u
 }
 
 // Status lists, one per line, what is going on with every sandbox.
