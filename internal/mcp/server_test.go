@@ -988,8 +988,28 @@ func TestMCPCreateSSHKeyProviderAndOrphanCleanup(t *testing.T) {
 		if termCtxErr != nil {
 			t.Fatalf("cleanup context was unexpectedly cancelled: %v", termCtxErr)
 		}
-		if termDeadline <= 0 || termDeadline > 10*time.Second+500*time.Millisecond {
-			t.Fatalf("cleanup Terminate deadline = %v, want bounded ~10s", termDeadline)
+		if termDeadline <= time.Minute || termDeadline > types.SandboxCleanupTimeout {
+			t.Fatalf("cleanup Terminate deadline = %v, want %v", termDeadline, types.SandboxCleanupTimeout)
+		}
+		if strings.Contains(res.Content[0].Text, "may still be running") {
+			t.Errorf("a terminated sandbox is reported as running: %s", res.Content[0].Text)
+		}
+	})
+
+	t.Run("names the sandbox that could not be terminated", func(t *testing.T) {
+		store := &failingCreateStore{memStore: newMemStore(), createErr: types.ErrBoxExists}
+		lc := &mockLifecycle{terminateF: func(context.Context, *types.Box) error { return errors.New("modal is down") }}
+		var log bytes.Buffer
+		srv := NewServerWithOptions(store, lc, nil, WithRuns(RunsConfig{Log: &log}),
+			WithPublicKeyProvider(func(*types.Config) (string, error) { return "ssh-ed25519 AAAA", nil }))
+		res := srv.callTool(context.Background(), "modalbox_create", json.RawMessage(`{"name":"orphan"}`))
+		for where, text := range map[string]string{"answer": res.Content[0].Text, "log": log.String()} {
+			if !strings.Contains(text, "may still be running and billing: sandbox sx-orphan") || !strings.Contains(text, "modal is down") {
+				t.Errorf("%s: %q", where, text)
+			}
+		}
+		if !res.IsError || !strings.Contains(res.Content[0].Text, types.ErrBoxExists.Error()) {
+			t.Errorf("answer: %+v", res)
 		}
 	})
 }
@@ -1495,6 +1515,54 @@ func TestMCPRmTool(t *testing.T) {
 	}
 	if !strings.Contains(string(khBytes), "modalbox-keep") {
 		t.Fatalf("expected modalbox-keep still preserved in known_hosts, got:\n%s", string(khBytes))
+	}
+}
+
+func TestMCPRmSaysWhatMayStillRun(t *testing.T) {
+	t.Setenv("MODALBOX_DIR", t.TempDir())
+	const running = "may still be running and billing"
+	for name, tc := range map[string]struct {
+		termErr error
+		force   bool
+		isErr   bool
+		running bool
+		kept    bool
+	}{
+		"terminated":           {},
+		"already gone":         {termErr: fmt.Errorf("x: %w", types.ErrSandboxStopped)},
+		"already gone, forced": {termErr: fmt.Errorf("x: %w", types.ErrSandboxStopped), force: true},
+		"failed":               {termErr: errors.New("credentials not found"), isErr: true, running: true, kept: true},
+		"failed, forced":       {termErr: errors.New("credentials not found"), force: true, running: true},
+	} {
+		store := newMemStore()
+		_ = store.CreateBox(context.Background(), &types.Box{Name: "b", SandboxID: "sb-b", AuthToken: "one"})
+		srv := NewServer(store, &mockLifecycle{terminateF: func(context.Context, *types.Box) error { return tc.termErr }}, nil)
+		res := srv.callTool(context.Background(), "modalbox_rm", json.RawMessage(fmt.Sprintf(`{"name":"b","confirm":true,"force":%v}`, tc.force)))
+		text := res.Content[0].Text
+		if res.IsError != tc.isErr || strings.Contains(text, running) != tc.running || !strings.Contains(text, "sb-b") {
+			t.Errorf("%s: error %v: %s", name, res.IsError, text)
+		}
+		if _, err := store.GetBox(context.Background(), "b"); (err == nil) != tc.kept {
+			t.Errorf("%s: record kept: %v", name, err == nil)
+		}
+	}
+}
+
+// The name can be taken by another box while the first one is terminated.
+func TestMCPRmKeepsAnotherBoxOfThatName(t *testing.T) {
+	t.Setenv("MODALBOX_DIR", t.TempDir())
+	ctx := context.Background()
+	for _, force := range []bool{false, true} {
+		store := newMemStore()
+		_ = store.CreateBox(ctx, &types.Box{Name: "b", SandboxID: "sb-old", AuthToken: "one"})
+		srv := NewServer(store, &mockLifecycle{terminateF: func(context.Context, *types.Box) error {
+			_ = store.DeleteBox(ctx, "b")
+			return store.CreateBox(ctx, &types.Box{Name: "b", SandboxID: "sb-new", AuthToken: "two"})
+		}}, nil)
+		res := srv.callTool(ctx, "modalbox_rm", json.RawMessage(fmt.Sprintf(`{"name":"b","confirm":true,"force":%v}`, force)))
+		if cur, err := store.GetBox(ctx, "b"); res.IsError || err != nil || cur.SandboxID != "sb-new" {
+			t.Errorf("force %v: %+v; the record of the new box is %+v, %v", force, res, cur, err)
+		}
 	}
 }
 

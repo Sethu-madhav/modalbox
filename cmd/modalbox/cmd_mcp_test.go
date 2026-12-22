@@ -50,23 +50,38 @@ func TestMCPHelperProcess(t *testing.T) {
 
 func TestMCPProcessRemovesSandboxesWhenEnded(t *testing.T) {
 	const status = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"modalbox_run_status"}}` + "\n"
-	for name, end := range map[string]func(p *os.Process, stdin io.WriteCloser, stdout io.Closer) error{
-		"stdin closed": func(_ *os.Process, stdin io.WriteCloser, _ io.Closer) error { return stdin.Close() },
-		"SIGINT":       func(p *os.Process, _ io.WriteCloser, _ io.Closer) error { return p.Signal(os.Interrupt) },
-		"SIGTERM":      func(p *os.Process, _ io.WriteCloser, _ io.Closer) error { return p.Signal(syscall.SIGTERM) },
-		"SIGHUP":       func(p *os.Process, _ io.WriteCloser, _ io.Closer) error { return p.Signal(syscall.SIGHUP) },
-		"stdout broken": func(_ *os.Process, stdin io.WriteCloser, stdout io.Closer) error {
+	type endFunc = func(p *os.Process, stdin io.WriteCloser, stdout io.Closer) error
+	hangup := func(p *os.Process, _ io.WriteCloser, _ io.Closer) error { return p.Signal(syscall.SIGHUP) }
+	for name, tc := range map[string]struct {
+		end   endFunc
+		nohup bool
+		want  int // sandboxes removed
+	}{
+		"stdin closed": {want: 2, end: func(_ *os.Process, stdin io.WriteCloser, _ io.Closer) error { return stdin.Close() }},
+		"SIGINT":       {want: 2, end: func(p *os.Process, _ io.WriteCloser, _ io.Closer) error { return p.Signal(os.Interrupt) }},
+		"SIGTERM":      {want: 2, end: func(p *os.Process, _ io.WriteCloser, _ io.Closer) error { return p.Signal(syscall.SIGTERM) }},
+		"SIGHUP":       {want: 2, end: hangup},
+		"SIGHUP under nohup": {nohup: true, want: 0, end: func(p *os.Process, _ io.WriteCloser, _ io.Closer) error {
+			_ = p.Signal(syscall.SIGHUP)
+			time.Sleep(500 * time.Millisecond)
+			return p.Kill() // fails if the server has ended
+		}},
+		"stdout broken": {want: 2, end: func(_ *os.Process, stdin io.WriteCloser, stdout io.Closer) error {
 			_ = stdout.Close()
 			_, err := io.WriteString(stdin, status)
 			return err
-		},
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			removed := filepath.Join(t.TempDir(), "removed")
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMCPHelperProcess$")
+			args := []string{os.Args[0], "-test.run=^TestMCPHelperProcess$"}
+			if tc.nohup {
+				args = append([]string{"/bin/sh", "-c", `trap "" HUP; exec "$@"`, "sh"}, args...)
+			}
+			cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 			cmd.Env = append(os.Environ(), mcpHelperEnv+"="+removed)
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
@@ -96,7 +111,7 @@ func TestMCPProcessRemovesSandboxesWhenEnded(t *testing.T) {
 					t.Fatal("sandboxes did not start")
 				}
 			}
-			if err := end(cmd.Process, stdin, stdout); err != nil {
+			if err := tc.end(cmd.Process, stdin, stdout); err != nil {
 				t.Fatal(err)
 			}
 			_ = cmd.Wait() // the test binary's own exit status does not matter
@@ -104,8 +119,8 @@ func TestMCPProcessRemovesSandboxesWhenEnded(t *testing.T) {
 				t.Fatal("the server did not exit")
 			}
 			data, _ := os.ReadFile(removed)
-			if n := strings.Count(string(data), "run-abc123-"); n != 2 {
-				t.Errorf("%d of 2 sandboxes removed before exit: %q", n, data)
+			if n := strings.Count(string(data), "run-abc123-"); n != tc.want {
+				t.Errorf("%d of 2 sandboxes removed before exit, want %d: %q", n, tc.want, data)
 			}
 		})
 	}

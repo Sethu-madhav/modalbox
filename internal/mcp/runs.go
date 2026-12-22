@@ -251,7 +251,7 @@ func (m *runManager) waitStopped() {
 	}
 	for _, r := range m.list() {
 		if left := r.boxes.running(); len(left) > 0 {
-			fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: may still be running and billed: %s (remove with `modalbox rm --force NAME`; Modal ends them at their maximum runtime)\n", r.id, strings.Join(left, ", "))
+			fmt.Fprintf(m.cfg.Log, "[modalbox mcp] run %s: may still be running and billed: %s (remove each with `modalbox rm NAME`, which can be repeated if it fails; Modal ends them at their maximum runtime)\n", r.id, strings.Join(left, ", "))
 		}
 	}
 }
