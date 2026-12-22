@@ -213,7 +213,9 @@ CREATE TABLE IF NOT EXISTS boxes (
 	last_active_at TEXT NOT NULL,
 	gpu_granted TEXT NOT NULL DEFAULT '',
 	tags_json TEXT NOT NULL DEFAULT '{}',
-	source_image_id TEXT NOT NULL DEFAULT ''
+	source_image_id TEXT NOT NULL DEFAULT '',
+	tags_rejected INTEGER NOT NULL DEFAULT 0,
+	exit_snapshot_rejected INTEGER NOT NULL DEFAULT 0
 );`
 
 	if _, err := s.db.Exec(createBoxesSQL); err != nil {
@@ -233,6 +235,8 @@ CREATE TABLE IF NOT EXISTS boxes (
 		{"gpu_granted", `ALTER TABLE boxes ADD COLUMN gpu_granted TEXT NOT NULL DEFAULT '';`},
 		{"tags_json", `ALTER TABLE boxes ADD COLUMN tags_json TEXT NOT NULL DEFAULT '{}';`},
 		{"source_image_id", `ALTER TABLE boxes ADD COLUMN source_image_id TEXT NOT NULL DEFAULT '';`},
+		{"tags_rejected", `ALTER TABLE boxes ADD COLUMN tags_rejected INTEGER NOT NULL DEFAULT 0;`},
+		{"exit_snapshot_rejected", `ALTER TABLE boxes ADD COLUMN exit_snapshot_rejected INTEGER NOT NULL DEFAULT 0;`},
 	}
 	for _, col := range boxColumns {
 		hasCol, err := s.tableHasColumn("boxes", col.name)
@@ -375,8 +379,9 @@ INSERT INTO boxes (
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
-	gpu_granted, tags_json, source_image_id
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+	gpu_granted, tags_json, source_image_id,
+	tags_rejected, exit_snapshot_rejected
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
 
 	_, err = s.db.ExecContext(
 		ctx,
@@ -404,6 +409,8 @@ INSERT INTO boxes (
 		box.GPUGranted,
 		tagsJSON,
 		box.SourceImageID,
+		box.TagsRejected,
+		box.ExitSnapshotRejected,
 	)
 	if err != nil {
 		if isUniqueConstraintError(err) {
@@ -423,7 +430,8 @@ SELECT
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
-	gpu_granted, tags_json, source_image_id
+	gpu_granted, tags_json, source_image_id,
+	tags_rejected, exit_snapshot_rejected
 FROM boxes
 WHERE name = ?;`
 
@@ -450,7 +458,8 @@ SELECT
 	tunnel_url, tunnel_urls_json, auth_token,
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
-	gpu_granted, tags_json, source_image_id
+	gpu_granted, tags_json, source_image_id,
+	tags_rejected, exit_snapshot_rejected
 FROM boxes
 ORDER BY name ASC;`
 
@@ -540,7 +549,9 @@ UPDATE boxes SET
 	last_active_at = ?,
 	gpu_granted = ?,
 	tags_json = ?,
-	source_image_id = ?
+	source_image_id = ?,
+	tags_rejected = ?,
+	exit_snapshot_rejected = ?
 WHERE name = ?;`
 
 	res, err := s.db.ExecContext(
@@ -568,6 +579,8 @@ WHERE name = ?;`
 		box.GPUGranted,
 		tagsJSON,
 		box.SourceImageID,
+		box.TagsRejected,
+		box.ExitSnapshotRejected,
 		box.Name,
 	)
 	if err != nil {
@@ -888,6 +901,8 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		&box.GPUGranted,
 		&tagsJSON,
 		&box.SourceImageID,
+		&box.TagsRejected,
+		&box.ExitSnapshotRejected,
 	)
 	if err != nil {
 		return nil, err

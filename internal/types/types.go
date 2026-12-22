@@ -184,6 +184,13 @@ type Box struct {
 	// from, when it was started from one: `--from`, `fork`, or a wake from a
 	// pause snapshot. Empty when unknown, including for older boxes.
 	SourceImageID string `json:"source_image_id,omitempty"`
+	// TagsRejected is set when Modal refused the tags of the current sandbox,
+	// so that it runs without any, including modalbox's own. Persistent (sx-)
+	// sandboxes never carry tags and do not set it.
+	TagsRejected bool `json:"tags_rejected,omitempty"`
+	// ExitSnapshotRejected is set when Modal refused enable_exit_snapshot for
+	// the current sandbox: nothing saves its files if it stops by itself.
+	ExitSnapshotRejected bool `json:"exit_snapshot_rejected,omitempty"`
 }
 
 // GPUPreferences returns the box's GPU request as an ordered preference list

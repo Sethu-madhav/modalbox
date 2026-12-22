@@ -82,6 +82,7 @@ func newStatusCmd() *cobra.Command {
 				return err
 			}
 			printSnapshotWarnings(cmd.ErrOrStderr(), []*types.Box{box}, snaps, now)
+			printSandboxWarnings(cmd.ErrOrStderr(), box)
 			return nil
 		},
 	}
@@ -148,7 +149,7 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 		fmt.Fprintf(w, "Repo:         %s\n", box.RepoURL)
 	}
 	if len(box.Tags) > 0 {
-		fmt.Fprintf(w, "Tags:         %s\n", core.FormatTags(box.Tags))
+		fmt.Fprintf(w, "Tags:         %s\n", formatTagsDetail(box))
 	}
 	fmt.Fprintf(w, "SSH Host:     %s\n", box.SSHHost())
 	fmt.Fprintf(w, "Proxy URL:    %s\n", proxyURL)

@@ -83,6 +83,7 @@ func newWakeCmd() *cobra.Command {
 			fmt.Fprintf(out, "  Sandbox ID: %s\n", updated.SandboxID)
 			fmt.Fprintf(out, "  SSH host:   %s\n", updated.SSHHost())
 			fmt.Fprintf(out, "  Proxy URL:  %s\n", proxy.BoxProxyURL(updated.Name, cfg))
+			printSandboxWarnings(cmd.ErrOrStderr(), updated)
 			return nil
 		},
 	}

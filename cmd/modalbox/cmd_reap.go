@@ -143,6 +143,10 @@ func runReap(ctx context.Context, inv core.SandboxInventory, st types.Store, app
 		},
 	}
 
+	if n := rejectedTagsNote(boxes, "it is not listed here."); n != "" {
+		result.Notes = append(result.Notes, n)
+	}
+
 	var errs []error
 	if opts.Yes {
 		for _, c := range plan.Orphans {

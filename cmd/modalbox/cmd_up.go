@@ -244,6 +244,7 @@ func newUpCmd() *cobra.Command {
 			}
 
 			renderUpSummary(out, box, cfg)
+			printSandboxWarnings(cmd.ErrOrStderr(), box)
 			if rec != nil {
 				renderRecipeSummary(out, box, rec, cfg, skipSetup)
 			}
@@ -290,7 +291,7 @@ func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
 	}
 	fmt.Fprintf(out, "  Idle auto:   %s ($0/hr when paused)\n", formatDurationShort(box.IdleSecs))
 	if len(box.Tags) > 0 {
-		fmt.Fprintf(out, "  Tags:        %s\n", core.FormatTags(box.Tags))
+		fmt.Fprintf(out, "  Tags:        %s\n", formatTagsDetail(box))
 	}
 	if len(box.Services) > 0 {
 		fmt.Fprintf(out, "  Services:    %s\n", strings.Join(box.Services, ", "))

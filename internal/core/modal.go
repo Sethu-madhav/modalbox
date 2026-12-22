@@ -536,11 +536,12 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 	bootstrapEnv := buildBootstrapEnv(resolved.SSHPubKey, resolved.AuthToken, resolved.Services, resolved.EncryptedPort, resolved.Runtime, resolved.EnvVars)
 
 	var sb sandboxHandle
+	var refused refusedOptions
 	if profile.Persistent {
 		var limitsRejected bool
 		sb, limitsRejected, err = c.createPersistentSandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		if err != nil && shouldFallbackToV1(err, len(resolved.Volumes) > 0) {
-			sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
+			sb, refused, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		}
 		if err != nil {
 			return nil, sourceImageError(err, imgSpec.ImageID)
@@ -551,7 +552,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 			resolved.SessionSecs = sdkPersistentSessionSecs
 		}
 	} else {
-		sb, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
+		sb, refused, err = c.createV1Sandbox(ctx, backend, resolved, profile, imgSpec, modalRuntime, bootstrapEnv)
 		if err != nil {
 			return nil, sourceImageError(err, imgSpec.ImageID)
 		}
@@ -611,6 +612,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (*types
 		Tags:          cloneStringMap(resolved.Tags),
 		SourceImageID: imgSpec.ImageID,
 	}
+	c.recordRefused(ctx, box, refused)
 	return box, nil
 }
 
@@ -633,10 +635,7 @@ const (
 // noteSessionLimitsRejected records in the box's event log that it runs with
 // the SDK's fixed session limits instead of the ones that were asked for.
 func (c *ModalClient) noteSessionLimitsRejected(ctx context.Context, opts types.CreateOpts) {
-	if c.store == nil {
-		return
-	}
-	_ = c.store.LogEvent(ctx, opts.Name, types.EventWarning, fmt.Sprintf(
+	c.logWarning(ctx, opts.Name, fmt.Sprintf(
 		"Modal rejected the session limit options; the box pauses after %ds idle and %ds per session instead of the requested %ds and %ds",
 		sdkPersistentIdleSecs, sdkPersistentSessionSecs, opts.IdleSecs, opts.SessionSecs))
 }
@@ -724,7 +723,7 @@ func (c *ModalClient) createV1Sandbox(
 	imgSpec imageSpec,
 	modalRuntime modal.SandboxRuntime,
 	bootstrapEnv map[string]string,
-) (sandboxHandle, error) {
+) (sandboxHandle, refusedOptions, error) {
 	gpu, gpus := gpuParams(opts.GPU)
 	req := sandboxCreateRequest{
 		AppName: opts.AppName,
@@ -751,19 +750,45 @@ func (c *ModalClient) createV1Sandbox(
 	}
 
 	stop := timing.Start(ctx, "create.sandbox")
-	sb, err := createV1SandboxWithFallback(ctx, backend, req)
+	sb, refused, err := createV1SandboxWithFallback(ctx, backend, req)
 	stop()
 	if err != nil {
-		return nil, fmt.Errorf("create %s sandbox for %q: %w", opts.Profile, opts.Name, err)
+		return nil, refused, fmt.Errorf("create %s sandbox for %q: %w", opts.Profile, opts.Name, err)
 	}
-	return sb, nil
+	return sb, refused, nil
+}
+
+// refusedOptions says what Modal rejected at create time and the sandbox
+// therefore runs without.
+type refusedOptions struct {
+	tags         bool
+	exitSnapshot bool
+}
+
+// recordRefused notes on box, and in its event log, what its new sandbox runs
+// without. The caller persists the box.
+func (c *ModalClient) recordRefused(ctx context.Context, box *types.Box, refused refusedOptions) {
+	box.TagsRejected = refused.tags
+	box.ExitSnapshotRejected = refused.exitSnapshot
+	for _, w := range types.SandboxWarnings(box) {
+		c.logWarning(ctx, box.Name, w)
+	}
+}
+
+func (c *ModalClient) logWarning(ctx context.Context, boxName, detail string) {
+	if c.store != nil && boxName != "" {
+		_ = c.store.LogEvent(ctx, boxName, types.EventWarning, detail)
+	}
 }
 
 // createV1SandboxWithFallback creates a V1/V2 sandbox, retrying without tags
 // if Modal rejects them and without experimental options if Modal rejects
-// those. Losing tags only hides the sandbox from `modalbox reap` and per-box
-// cost; it must never block creating a box.
-func createV1SandboxWithFallback(ctx context.Context, backend sandboxBackend, req sandboxCreateRequest) (sandboxHandle, error) {
+// those. Neither may block creating a box, but the caller has to pass on what
+// was refused: without tags `modalbox reap` and `modalbox cost` miss the
+// sandbox, and without enable_exit_snapshot its files are lost if it stops by
+// itself.
+func createV1SandboxWithFallback(ctx context.Context, backend sandboxBackend, req sandboxCreateRequest) (sandboxHandle, refusedOptions, error) {
+	var refused refusedOptions
 	params := *req.Params
 	for {
 		attemptReq := req
@@ -772,16 +797,18 @@ func createV1SandboxWithFallback(ctx context.Context, backend sandboxBackend, re
 		attemptStart := time.Now()
 		sb, err := backend.CreateSandbox(ctx, attemptReq)
 		if err == nil {
-			return sb, nil
+			return sb, refused, nil
 		}
 		switch {
 		case len(params.Tags) > 0 && isTagsRejectedError(err):
 			timing.Since(ctx, "create.tags_rejected", attemptStart)
 			params.Tags = nil
+			refused.tags = true
 		case params.ExperimentalOptions != nil && isExperimentalOptionsInvalidError(err):
 			params.ExperimentalOptions = nil
+			refused.exitSnapshot = true
 		default:
-			return nil, err
+			return nil, refused, err
 		}
 	}
 }
@@ -1156,15 +1183,15 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	stop := timing.Start(ctx, "ensure.recreate")
-	newSB, err := createV1SandboxWithFallback(ctx, backend, req)
+	newSB, refused, err := createV1SandboxWithFallback(ctx, backend, req)
 	if isImageGoneError(err, cur.SnapshotImageID) && exited != nil && cur.SnapshotIsFinal() {
 		// The pause snapshot is gone, but Modal also took an exit snapshot
 		// when pause terminated the sandbox, and may still have it.
 		if id, snapErr := exited.ExperimentalGetExitSnapshot(ctx, exitSnapshotTimeout); snapErr == nil && id != "" && id != cur.SnapshotImageID {
 			req.Image.ImageID = id
-			sb, retryErr := createV1SandboxWithFallback(ctx, backend, req)
+			sb, retryRefused, retryErr := createV1SandboxWithFallback(ctx, backend, req)
 			if !isImageGoneError(retryErr, id) {
-				newSB, err = sb, retryErr
+				newSB, refused, err = sb, retryRefused, retryErr
 			}
 			if retryErr == nil {
 				c.setSnapshot(ctx, cur, exitImageInfo(id, cur))
@@ -1206,6 +1233,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	cur.TunnelURLs = tunnelURLs
 	cur.Status = types.StatusRunning
 	cur.LastActiveAt = time.Now().UTC()
+	c.recordRefused(ctx, cur, refused)
 	if err := c.persistBox(ctx, cur); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, _ = newSB.Terminate(cleanupCtx, false)

@@ -80,6 +80,7 @@ func newLsCmd() *cobra.Command {
 				return err
 			}
 			printSnapshotWarnings(cmd.ErrOrStderr(), boxes, snaps, now)
+			printSandboxWarnings(cmd.ErrOrStderr(), boxes...)
 			return nil
 		},
 	}
@@ -172,7 +173,7 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 			formatRelativeTime(b.LastActiveAt, now),
 		)
 		if showTags {
-			fmt.Fprintf(tw, "\t%s", formatTagsCell(b.Tags))
+			fmt.Fprintf(tw, "\t%s", formatTagsCell(b))
 		}
 		fmt.Fprintln(tw)
 	}

@@ -193,6 +193,12 @@ func runCost(ctx context.Context, reporter core.CostReporter, boxes []*types.Box
 
 	estimates := buildCostEstimates(boxes)
 	notes := costNotes(report, opts)
+	if len(opts.Filter) > 0 {
+		notes = append(notes, "--filter matches tags on Modal, so it leaves out persistent (sx-) boxes, which cannot carry any.")
+	}
+	if n := rejectedTagsNote(boxes, "its cost is in \"(untagged)\", and no --filter includes it."); n != "" {
+		notes = append(notes, n)
+	}
 
 	if asJSON {
 		enc := json.NewEncoder(out)
