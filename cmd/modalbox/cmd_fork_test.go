@@ -48,6 +48,18 @@ type forkFakeLifecycle struct {
 
 	execs  []forkFakeExec
 	onExec func(box *types.Box, argv []string)
+	// wrapPipes, when set, may replace the streams of an exec.
+	wrapPipes func(box *types.Box, argv []string, p *types.ExecPipes)
+}
+
+func (f *forkFakeLifecycle) wrapped(box *types.Box, argv []string, p *types.ExecPipes, err error) (*types.ExecPipes, error) {
+	f.mu.Lock()
+	wrap := f.wrapPipes
+	f.mu.Unlock()
+	if err == nil && wrap != nil {
+		wrap(box, argv, p)
+	}
+	return p, err
 }
 
 type forkFakeExec struct {
@@ -171,7 +183,8 @@ func (f *forkFakeLifecycle) ExecStream(ctx context.Context, box *types.Box, argv
 	for i, a := range argv {
 		local[i] = strings.ReplaceAll(a, "/home/dev/workspace", ws)
 	}
-	return localExecPipes(ctx, local, env)
+	p, err := localExecPipes(ctx, local, env)
+	return f.wrapped(box, argv, p, err)
 }
 
 func (f *forkFakeLifecycle) commandExecs(marker string) []forkFakeExec {

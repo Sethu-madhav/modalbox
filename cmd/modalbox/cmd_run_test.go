@@ -91,7 +91,7 @@ func (f *runFakeLifecycle) ExecStream(ctx context.Context, box *types.Box, argv 
 		return nil, err
 	}
 	pipes.Stdin = stdin
-	return pipes, nil
+	return f.wrapped(box, argv, pipes, nil)
 }
 
 // startLocal starts cmd with stdout/stderr pipes adapted to types.ExecPipes.

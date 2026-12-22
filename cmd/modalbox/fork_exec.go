@@ -31,7 +31,8 @@ const (
 // files included, as a tree object, so a later collect can diff against the
 // state the command started from rather than against HEAD. That step stages
 // into a throwaway index and is best effort: without a tree line the caller
-// falls back to the base commit.
+// falls back to the base commit. The last line, done=1, shows that no line got
+// lost on the way.
 const forkPrepareScript = `d="$2"
 if [ -n "$1" ] && [ -d "$1" ]; then d="$1"; fi
 printf 'workdir=%s\n' "$d"
@@ -50,12 +51,15 @@ if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       fi
     fi
   fi
-fi`
+fi
+echo done=1`
 
 // forkCollectScript prints everything that changed relative to base $1 (a
 // commit or tree: committed, staged, unstaged, and untracked-but-not-ignored
 // files) as a binary-safe patch, or a --shortstat line when $2 is "stat". It
 // stages into a throwaway index so the clone's real index is left untouched.
+// After the patch comes forkPatchEnd, also if there are no changes: without it
+// something is missing.
 const forkCollectScript = `set -eu
 base="$1"
 mode="$2"
@@ -69,7 +73,12 @@ if [ "$mode" = "stat" ]; then
   git diff --cached --no-color --no-ext-diff --no-textconv --no-relative --shortstat "$base" --
 else
   git diff --cached --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --binary "$base" --
+  printf '\nmodalbox-patch-complete\n'
 fi`
+
+// forkPatchEnd is what forkCollectScript sends last. A patch cannot contain it:
+// after an empty line, which only ends a binary hunk, comes the next "diff".
+const forkPatchEnd = "\nmodalbox-patch-complete\n"
 
 // runForkCommands runs opts.Command in every created clone concurrently.
 func runForkCommands(ctx context.Context, deps forkDeps, src *types.Box, clones []*forkClone, opts forkOptions, console *fanout.Console) {
@@ -182,6 +191,7 @@ func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 	if code != 0 {
 		return "", "", "", fanout.ExitErrorWithStderr(code, stderr)
 	}
+	complete := false
 	sc := bufio.NewScanner(strings.NewReader(out.String()))
 	for sc.Scan() {
 		line := sc.Text()
@@ -192,7 +202,12 @@ func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 			base = strings.TrimSpace(strings.TrimPrefix(line, "base="))
 		case strings.HasPrefix(line, "tree="):
 			tree = strings.TrimSpace(strings.TrimPrefix(line, "tree="))
+		case line == "done=1":
+			complete = true
 		}
+	}
+	if !complete {
+		return "", "", "", errors.New("the clone's answer is incomplete")
 	}
 	if workdir == "" {
 		return "", "", "", errors.New("could not determine working directory")
@@ -201,7 +216,8 @@ func forkPrepare(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 }
 
 // forkCollect streams the clone's changes since base into dir/<name>.patch.
-// It returns patch == "" (and writes nothing) when there are no changes.
+// It returns patch == "" (and writes nothing) when there are no changes. A patch
+// that did not arrive completely is an error, never saved.
 func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, workdir, base, dir, name string) (patch, stat string, err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", fmt.Errorf("create collect directory: %w", err)
@@ -221,6 +237,7 @@ func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 	counter := &fanout.CountingWriter{W: tmp}
 	argv := core.DevArgv(workdir, []string{"/bin/bash", "-c", forkCollectScript, "modalbox-fork-collect", base, "patch"})
 	code, stderr, execErr := fanout.ExecCapture(ctx, lc, box, argv, nil, forkCollectTimeout, counter)
+	size, complete, tailErr := cutPatchEnd(tmp)
 	closeErr := tmp.Close()
 	switch {
 	case execErr != nil:
@@ -231,7 +248,11 @@ func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 		return "", "", fmt.Errorf("write patch: %w", counter.Err())
 	case closeErr != nil:
 		return "", "", fmt.Errorf("write patch: %w", closeErr)
-	case counter.N() == 0:
+	case tailErr != nil:
+		return "", "", fmt.Errorf("check patch: %w", tailErr)
+	case !complete:
+		return "", "", errors.New("the patch is incomplete: it stops before its end marker")
+	case size == 0:
 		return "", "", nil
 	}
 
@@ -250,7 +271,28 @@ func forkCollect(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 		stat = strings.TrimSpace(statOut.String())
 	}
 	if stat == "" {
-		stat = fmt.Sprintf("%d bytes", counter.N())
+		stat = fmt.Sprintf("%d bytes", size)
 	}
 	return patch, stat, nil
+}
+
+// cutPatchEnd removes forkPatchEnd from the end of f and returns the size of
+// what is left, or complete == false if f does not end with it.
+func cutPatchEnd(f *os.File) (size int64, complete bool, err error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, false, err
+	}
+	size = fi.Size() - int64(len(forkPatchEnd))
+	if size < 0 {
+		return 0, false, nil
+	}
+	tail := make([]byte, len(forkPatchEnd))
+	if _, err := f.ReadAt(tail, size); err != nil {
+		return 0, false, err
+	}
+	if string(tail) != forkPatchEnd {
+		return 0, false, nil
+	}
+	return size, true, f.Truncate(size)
 }

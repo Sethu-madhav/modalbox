@@ -36,6 +36,37 @@ func (r *TarResult) skip(name, reason string) {
 	}
 }
 
+// ErrTruncated is returned by ExtractTar for an archive that stops without the
+// end marker every tar writes last.
+var ErrTruncated = errors.New("the archive is incomplete: it stops before its end marker")
+
+// archiveReader remembers whether its source has ended. tar.Reader reports a
+// source that ends between two entries with the same io.EOF as the end marker,
+// but reads up to the end of the source only in the first case.
+type archiveReader struct {
+	r     io.Reader
+	ended error // what the source ended with, usually io.EOF
+}
+
+func (a *archiveReader) Read(p []byte) (int, error) {
+	if a.ended != nil {
+		return 0, a.ended
+	}
+	n, err := a.r.Read(p)
+	if n > 0 && err != nil {
+		// Not seen as the end until the next Read, which comes only if the
+		// tar reader wants more.
+		a.r = eofReader{err}
+		err = nil
+	}
+	a.ended = err
+	return n, err
+}
+
+type eofReader struct{ err error }
+
+func (e eofReader) Read([]byte) (int, error) { return 0, e.err }
+
 // ExtractTar unpacks a tar stream into the existing directory dest without
 // ever writing outside it:
 //
@@ -54,6 +85,9 @@ func (r *TarResult) skip(name, reason string) {
 //     read and write what was extracted.
 //
 // All writes go through an os.Root on dest as a second line of defence.
+//
+// The extraction succeeds only if the archive is complete, which its end marker
+// shows: a stream that breaks between two entries is ErrTruncated.
 func ExtractTar(r io.Reader, dest string) (TarResult, error) {
 	var res TarResult
 	root, err := os.OpenRoot(dest)
@@ -62,10 +96,14 @@ func ExtractTar(r io.Reader, dest string) (TarResult, error) {
 	}
 	defer root.Close()
 
-	tr := tar.NewReader(r)
+	src := &archiveReader{r: r}
+	tr := tar.NewReader(src)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if src.ended != nil {
+				return res, ErrTruncated
+			}
 			return res, nil
 		}
 		if err != nil {
