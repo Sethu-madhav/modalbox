@@ -219,7 +219,7 @@ func TestCodexSetupRefusesWhatItCannotEdit(t *testing.T) {
 	}
 }
 
-func TestSetupKeepsModeAndSymlink(t *testing.T) {
+func TestSetupWritesThroughSymlinksPrivately(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("needs symlinks and Unix modes")
 	}
@@ -232,6 +232,7 @@ func TestSetupKeepsModeAndSymlink(t *testing.T) {
 			_, err := Run(context.Background(), client, Options{BinaryPath: "/new/modalbox", ConfigPath: link, HomeDir: home, Uninstall: uninstall})
 			return err
 		}
+		// The file it points to becomes private, since it can hold secrets.
 		if err := os.Symlink(filepath.Join("dotfiles", "real"), link); err != nil {
 			t.Fatal(err)
 		}
@@ -244,24 +245,24 @@ func TestSetupKeepsModeAndSymlink(t *testing.T) {
 		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(file, 0o640); err != nil {
-			t.Fatal(err)
-		}
 		for _, uninstall := range []bool{false, true} {
+			if err := os.Chmod(file, 0o644); err != nil {
+				t.Fatal(err)
+			}
 			if err := run(uninstall); err != nil {
 				t.Fatal(err)
 			}
 			if got := strings.Contains(readFile(t, file), "/new/modalbox"); got == uninstall {
 				t.Errorf("%s (uninstall %v): %s", client, uninstall, readFile(t, file))
 			}
-			if fi, err := os.Stat(file); err != nil || fi.Mode().Perm() != 0o640 {
+			if fi, err := os.Stat(file); err != nil || fi.Mode().Perm() != 0o600 {
 				t.Errorf("%s: mode %v, %v", client, fi.Mode(), err)
 			}
 			if to, err := os.Readlink(link); err != nil || to != filepath.Join("dotfiles", "real") {
 				t.Errorf("%s: link %q, %v", client, to, err)
 			}
 		}
-		// A new file is private, since it can hold secrets.
+		// So is a new file.
 		if err := os.Remove(link); err != nil {
 			t.Fatal(err)
 		}

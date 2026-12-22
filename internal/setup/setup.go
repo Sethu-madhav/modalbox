@@ -1057,23 +1057,16 @@ func readConfigFile(target string) ([]byte, error) {
 	return data, nil
 }
 
-// writeConfigFileAtomic replaces the content of target. An existing file keeps
-// its mode, and a symlink stays one: the file it points to is replaced. A file
-// that has this content already is not written.
+// writeConfigFileAtomic replaces the content of target and makes it private,
+// since such files often hold API keys. A symlink stays one: this is done to the
+// file it points to. A file that has this content already is left as it is.
 func writeConfigFileAtomic(target string, data []byte) error {
-	mode := os.FileMode(0o600)
-	if fi, err := os.Lstat(target); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			if target, err = filepath.EvalSymlinks(target); err != nil {
-				return fmt.Errorf("resolve symlink: %w", err)
-			}
-			if fi, err = os.Stat(target); err != nil {
-				return fmt.Errorf("resolve symlink: %w", err)
-			}
-		}
-		mode = fi.Mode().Perm()
-		if old, err := os.ReadFile(target); err == nil && bytes.Equal(old, data) {
-			return nil
+	if old, err := os.ReadFile(target); err == nil && bytes.Equal(old, data) {
+		return nil
+	}
+	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if target, err = filepath.EvalSymlinks(target); err != nil {
+			return fmt.Errorf("resolve symlink: %w", err)
 		}
 	}
 
@@ -1094,7 +1087,7 @@ func writeConfigFileAtomic(target string, data []byte) error {
 		}
 	}()
 
-	if err := tmpFile.Chmod(mode); err != nil {
+	if err := tmpFile.Chmod(0o600); err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("chmod temp file %s: %w", tmpPath, err)
 	}
