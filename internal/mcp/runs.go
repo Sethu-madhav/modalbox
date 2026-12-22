@@ -457,19 +457,45 @@ func trackBoxes(deps *batch.Deps) *boxTracker {
 	t := &boxTracker{remove: deps.Remove, pause: deps.Pause, live: &fanout.Live{}}
 	deps.Live = t.live
 	st, lc := deps.Store, deps.Lifecycle
+	tracked := trackedLifecycle{terminateObserver: terminateObserver{lc, t.terminated}, store: st, boxes: t}
 	if t.remove == nil {
-		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error { return boxops.Remove(ctx, b, st, lc) }
+		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error { return boxops.Remove(ctx, b, st, tracked) }
 	}
 	if t.pause == nil {
 		t.pause = func(ctx context.Context, b *types.Box) (*types.Box, error) { return boxops.Pause(ctx, b, st, lc) }
 	}
-	deps.Lifecycle = trackedLifecycle{LifecycleClient: lc, store: st, boxes: t}
+	deps.Lifecycle = tracked
 	deps.Remove, deps.Pause = t.removeOnce, t.pauseToKeep
 	return t
 }
 
-type trackedLifecycle struct {
+// terminateObserver reports to seen how each attempt to terminate a box ended.
+// It is a types.BoxRemover: a wrapper that only embeds the client would hide that
+// the client is one, and a box could be woken while it is being removed.
+type terminateObserver struct {
 	types.LifecycleClient
+	seen func(latest *types.Box, err error)
+}
+
+func (o terminateObserver) Terminate(ctx context.Context, box *types.Box) error {
+	err := o.LifecycleClient.Terminate(ctx, box)
+	o.seen(box, err)
+	return err
+}
+
+func (o terminateObserver) TerminateThen(ctx context.Context, box *types.Box, then func(latest *types.Box, err error) error) error {
+	r, ok := o.LifecycleClient.(types.BoxRemover)
+	if !ok {
+		return then(box, o.Terminate(ctx, box))
+	}
+	return r.TerminateThen(ctx, box, func(latest *types.Box, err error) error {
+		o.seen(latest, err)
+		return then(latest, err)
+	})
+}
+
+type trackedLifecycle struct {
+	terminateObserver
 	store types.Store
 	boxes *boxTracker
 }
@@ -496,12 +522,11 @@ func (l trackedLifecycle) Create(ctx context.Context, opts types.CreateOpts) (*t
 	return box, err
 }
 
-func (l trackedLifecycle) Terminate(ctx context.Context, box *types.Box) error {
-	err := l.LifecycleClient.Terminate(ctx, box)
+// terminated notes that a sandbox has ended, also if its record then stays.
+func (t *boxTracker) terminated(box *types.Box, err error) {
 	if box != nil && (err == nil || boxops.IsGone(err)) {
-		l.boxes.ended(box.Name, fanout.StateRemoved)
+		t.ended(box.Name, fanout.StateRemoved)
 	}
-	return err
 }
 
 func (t *boxTracker) sourceWarnings() []string {

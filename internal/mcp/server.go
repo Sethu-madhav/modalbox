@@ -1005,6 +1005,7 @@ func (s *Server) toolWake(ctx context.Context, rawArgs json.RawMessage) toolCall
 		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
 	}
 
+	before := *box
 	updated, err := s.lifecycle.EnsureRunning(ctx, box)
 	if err != nil {
 		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp wake failed: %v", err))
@@ -1017,7 +1018,7 @@ func (s *Server) toolWake(ctx context.Context, rawArgs json.RawMessage) toolCall
 		updated.Status = types.StatusRunning
 	}
 	updated.LastActiveAt = time.Now().UTC()
-	if err := s.store.UpdateBox(ctx, updated); err != nil {
+	if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
 		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err)), boxWarnings(updated))
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, "woken via mcp")
@@ -1156,6 +1157,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 
 	var warnings []string
 	wakeForExec := func(detail string) (*types.Box, *toolCallResult) {
+		before := *box
 		updated, wakeErr := s.lifecycle.EnsureRunning(ctx, box)
 		if wakeErr != nil {
 			_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp exec auto-wake failed: %v", wakeErr))
@@ -1170,7 +1172,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		}
 		updated.LastActiveAt = time.Now().UTC()
 		warnings = boxWarnings(updated)
-		if err := s.store.UpdateBox(ctx, updated); err != nil {
+		if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
 			res := withWarnings(toolErrorResult(fmt.Sprintf("update woken box %q: %v", updated.Name, err)), warnings)
 			return nil, &res
 		}
@@ -1477,25 +1479,33 @@ func (s *Server) toolRm(ctx context.Context, rawArgs json.RawMessage) toolCallRe
 		return toolErrorResult(fmt.Sprintf("get box %q: %v", name, err))
 	}
 
-	termErr := s.lifecycle.Terminate(ctx, box)
-	if boxops.IsGone(termErr) {
-		termErr = nil
+	var termErr error
+	lifecycle := terminateObserver{LifecycleClient: s.lifecycle, seen: func(latest *types.Box, err error) {
+		box = latest // possibly woken since it was read
+		if !boxops.IsGone(err) {
+			termErr = err
+		}
+	}}
+	var left error
+	if args.Force {
+		left, err = boxops.ForceRemove(ctx, box, s.store, lifecycle)
+	} else {
+		err = boxops.Remove(ctx, box, s.store, lifecycle)
 	}
-	if termErr != nil && !args.Force {
+	switch {
+	case termErr != nil && !args.Force:
 		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp rm terminate failed: %v", termErr))
 		return toolErrorResult(fmt.Sprintf("box %q was not removed: its sandbox %s could not be terminated (%v) and may still be running and billing. The box stays on record, so call modalbox_rm again to retry. "+
 			"force: true would only drop the record; it does not stop the sandbox", name, box.SandboxID, termErr))
+	case err != nil && termErr != nil:
+		return toolErrorResult(fmt.Sprintf("delete the record of box %q: %v. Its sandbox %s could not be terminated (%v) and may still be running and billing", name, err, box.SandboxID, termErr))
+	case err != nil:
+		return toolErrorResult(fmt.Sprintf("delete the record of box %q: %v (its sandbox %s was terminated)", name, err, box.SandboxID))
 	}
 
 	out := rmOutput{Removed: box.Name, SandboxID: box.SandboxID}
-	if termErr != nil && box.SandboxID != "" {
-		out.Warnings = []string{types.LeftRunningError(box.SandboxID, termErr).Error()}
-	}
-	if err := boxops.Forget(ctx, box, s.store); err != nil {
-		if termErr != nil {
-			return toolErrorResult(fmt.Sprintf("delete the record of box %q: %v. Its sandbox %s could not be terminated (%v) and may still be running and billing", name, err, box.SandboxID, termErr))
-		}
-		return toolErrorResult(fmt.Sprintf("delete the record of box %q: %v (its sandbox %s was terminated)", name, err, box.SandboxID))
+	if left != nil {
+		out.Warnings = []string{left.Error()}
 	}
 	return toolJSONResult(out)
 }
