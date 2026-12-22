@@ -405,15 +405,24 @@ func removeLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecyc
 // can be the only way to find the sandbox. lifecycle is nil when there is no
 // Modal client because of lcErr.
 func forceRemoveLocalBox(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient, lcErr error, errOut io.Writer) (left bool, err error) {
-	termErr := lcErr
+	var leftErr error
 	if lifecycle != nil {
-		termErr = lifecycle.Terminate(ctx, box)
-	} else if termErr == nil {
-		termErr = errors.New("no Modal client")
+		leftErr, err = boxops.ForceRemove(ctx, box, st, lifecycle)
+	} else {
+		if lcErr == nil {
+			lcErr = errors.New("no Modal client")
+		}
+		if box.SandboxID != "" {
+			leftErr = types.LeftRunningError(box.SandboxID, lcErr)
+		}
+		err = boxops.Forget(ctx, box, st)
 	}
-	if termErr != nil && !boxops.IsGone(termErr) && box.SandboxID != "" {
-		left = true
-		fmt.Fprintf(errOut, "Warning: dropping the local record of box %q (last known status: %s) due to --force, but %v\n", box.Name, box.Status, types.LeftRunningError(box.SandboxID, termErr))
+	if leftErr == nil || err != nil {
+		if leftErr != nil {
+			err = fmt.Errorf("%w; its sandbox %s may still be running", err, box.SandboxID)
+		}
+		return false, err
 	}
-	return left, boxops.Forget(ctx, box, st)
+	fmt.Fprintf(errOut, "Warning: dropped the local record of box %q (last known status: %s) due to --force, but %v\n", box.Name, box.Status, leftErr)
+	return true, nil
 }

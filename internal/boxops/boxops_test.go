@@ -121,3 +121,33 @@ func TestPersistCreatedWhenTheNameIsTaken(t *testing.T) {
 		t.Errorf("record still there: %v", err)
 	}
 }
+
+// A caller that terminates and forgets in two steps must not delete the record of
+// a sandbox that was started in between.
+func TestForgetKeepsTheRecordOfANewerSandbox(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("MODALBOX_DIR", t.TempDir())
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	box := &types.Box{Name: "b", SandboxID: "sb-1", AuthToken: "1", Status: types.StatusRunning}
+	if err := st.CreateBox(ctx, box); err != nil {
+		t.Fatal(err)
+	}
+	woken := *box
+	woken.SandboxID = "sb-2"
+	if err := st.UpdateBox(ctx, &woken); err != nil {
+		t.Fatal(err)
+	}
+	if err := Forget(ctx, box, st); err == nil || !strings.Contains(err.Error(), "sb-2") {
+		t.Errorf("error = %v", err)
+	}
+	if _, err := st.GetBox(ctx, "b"); err != nil {
+		t.Errorf("record: %v", err)
+	}
+	if err := Forget(ctx, &woken, st); err != nil {
+		t.Error(err)
+	}
+}
