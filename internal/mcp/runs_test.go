@@ -430,6 +430,10 @@ func TestStopRunsIsBounded(t *testing.T) {
 	if !strings.Contains(log.String(), "gave up") || !strings.Contains(log.String(), "run-"+id+"-0") {
 		t.Errorf("log = %q", log.String())
 	}
+	// rm --force would drop the record of a sandbox that keeps running.
+	if !strings.Contains(log.String(), "`modalbox rm NAME`") || strings.Contains(log.String(), "--force") {
+		t.Errorf("advice in the log = %q", log.String())
+	}
 	close(h.release)
 	h.waitDone(t, id)
 }
