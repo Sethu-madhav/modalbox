@@ -348,7 +348,7 @@ terminate                     3   984ms   1.09s  647ms  1.12s
 
 Indented rows break a phase down. `proxy.*` are the steps inside `modalbox ssh-proxy` (`proxy.wake` is the wake itself, with its `ensure.*` Modal calls; `proxy.exec_start` starts `sshd` in the box), and `ssh.session` is the rest of the connection: key exchange, auth, the command, and teardown. `create.persistent_rejected` is time spent on a native persistent sandbox that Modal refused before modalbox fell back to a snapshot-backed one.
 
-- **Cost:** the boxes are real, billed sandboxes. They are terminated and removed when the benchmark ends, fails, or is interrupted with Ctrl-C, and they carry a 5-minute idle timeout (`--idle`) as a backstop. While a run is in progress its box is listed by `modalbox ls`, so `modalbox rm <name> --force` works if anything is ever left behind.
+- **Cost:** the boxes are real, billed sandboxes. They are terminated and removed when the benchmark ends, fails, or is interrupted with Ctrl-C, and they carry a 5-minute idle timeout (`--idle`) as a backstop. An interrupt that lands while a box is waking waits for that wake to finish (up to 30 seconds), so the sandbox the wake starts is on record and can be removed. While a run is in progress its box is listed by `modalbox ls`, so `modalbox rm <name> --force` works if anything is ever left behind.
 - **Isolation:** the benchmark uses its own SSH config, key, and `known_hosts` in a temporary directory. `~/.ssh` is not read or written.
 - **Variance:** results depend on Modal's region and load at that moment, so compare medians from several runs rather than single samples.
 - **Where it runs:** on the machine that holds the Modal credentials and `state.db`, not on a secondary hub client.

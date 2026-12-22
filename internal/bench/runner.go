@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/timing"
@@ -98,6 +99,7 @@ type runner struct {
 	lc       types.LifecycleClient
 	store    types.Store
 	driver   SSHDriver
+	logMu    sync.Mutex // wakeContext logs from its own goroutine
 	progress io.Writer
 	tempDir  string
 	opts     Options
@@ -119,6 +121,8 @@ type boxGuard struct {
 }
 
 func (r *runner) logf(format string, args ...any) {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
 	fmt.Fprintf(r.progress, format+"\n", args...)
 }
 
@@ -316,8 +320,17 @@ func (r *runner) runOnce(ctx context.Context, label string, warmup bool) (err er
 	r.col.addWithSubs("pause", pauseDur, rec.Phases())
 	r.logf("%s pause %s", label, FormatDuration(pauseDur))
 
-	// 8. wake-on-connect: the headline number
-	if err := r.connectPhase(ctx, label, "wake.ssh", host, 1); err != nil {
+	// 8. wake-on-connect: the headline number. An interrupt stops the run
+	// before the wake starts, but not once it is in flight (see wakeContext).
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err = func() error {
+		wakeCtx, release := r.wakeContext(ctx, label)
+		defer release()
+		return r.connectPhase(wakeCtx, label, "wake.ssh", host, 1)
+	}()
+	if err != nil {
 		return err
 	}
 
@@ -364,6 +377,48 @@ func (r *runner) transfers(ctx context.Context, label, host string) error {
 	r.col.addTransfer("sftp.download", down, size)
 	r.logf("%s sftp.download %s (%s MiB/s)", label, FormatDuration(down), FormatRate(mibPerSec(size, down)))
 	return nil
+}
+
+// wakeContext returns the context for the wake-on-connect of one run. It
+// outlives an interrupt of ctx by Options.WakeGrace.
+//
+// On a snapshot-backed box the wake creates a new sandbox inside the ssh-proxy
+// child, and this process only learns its ID, through state.db, when the wake
+// has finished. Stopping the wake part-way can therefore leave a sandbox that
+// cleanup does not know about, with nothing but its idle timeout to stop it.
+// Letting a wake that is already in flight finish costs a few seconds and
+// leaves cleanup a recorded sandbox to terminate.
+//
+// release must be called once the wake is over.
+func (r *runner) wakeContext(ctx context.Context, label string) (context.Context, func()) {
+	wakeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-wakeCtx.Done():
+			return
+		case <-ctx.Done():
+		}
+		if wakeCtx.Err() != nil {
+			return
+		}
+		grace := r.opts.WakeGrace
+		r.logf("%s interrupted: letting the wake that is in flight finish (up to %s) so the sandbox it starts can be removed", label, grace)
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-wakeCtx.Done():
+		case <-timer.C:
+			idle := time.Duration(r.report.Options.IdleSecs) * time.Second
+			r.logf("%s the wake did not finish within %s and was stopped; a sandbox it started but did not record keeps running until its %s idle timeout (check the Modal dashboard)", label, grace, idle)
+			cancel()
+		}
+	}()
+	return wakeCtx, func() {
+		cancel()
+		<-done
+	}
 }
 
 // connectPhase takes n fresh-connect samples and attributes the ssh-proxy

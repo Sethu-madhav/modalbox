@@ -329,6 +329,7 @@ func (d *OpenSSHDriver) OpenMaster(ctx context.Context, host string) error {
 	cmd.Env = d.env
 	cmd.Dir = d.dir
 	cmd.Stderr = errFile
+	isolate(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		_ = errFile.Close()
@@ -411,7 +412,7 @@ func (d *OpenSSHDriver) CloseMaster(ctx context.Context, host string) error {
 	select {
 	case <-m.done:
 	case <-time.After(5 * time.Second):
-		_ = m.cmd.Process.Kill()
+		_ = killGroup(m.cmd)
 		select {
 		case <-m.done:
 		case <-time.After(5 * time.Second):
@@ -438,11 +439,8 @@ func (d *OpenSSHDriver) RoundTrips(ctx context.Context, host string, n int) (_ [
 	defer errFile.Close()
 
 	args := d.rttArgs(host)
-	cmd := exec.CommandContext(cctx, d.sshPath, args...)
-	cmd.Env = d.env
-	cmd.Dir = d.dir
+	cmd := d.command(cctx, d.sshPath, args...)
 	cmd.Stderr = errFile
-	cmd.WaitDelay = 5 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -539,6 +537,20 @@ func (d *OpenSSHDriver) transfer(ctx context.Context, host, op, localPath, remot
 	return wall, d.verifyMaster(ctx, host)
 }
 
+// command builds a child that runs in its own process group (see isolate).
+// When ctx ends the whole group is asked to stop, so the ProxyCommand goes with
+// the ssh that started it; the child itself is killed if it has not exited
+// after WaitDelay.
+func (d *OpenSSHDriver) command(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = d.env
+	cmd.Dir = d.dir
+	cmd.WaitDelay = 5 * time.Second
+	isolate(cmd)
+	cmd.Cancel = func() error { return stopGroup(cmd) }
+	return cmd
+}
+
 // runTimed runs a command to completion with stderr captured to a file (not a
 // pipe: the ProxyCommand child inherits ssh's stderr and could otherwise keep
 // Wait blocked) and returns the process wall time.
@@ -553,14 +565,11 @@ func (d *OpenSSHDriver) runTimed(ctx context.Context, deadline time.Duration, na
 	defer os.Remove(errFile.Name())
 	defer errFile.Close()
 
-	cmd := exec.CommandContext(cctx, name, args...)
-	cmd.Env = d.env
-	cmd.Dir = d.dir
+	cmd := d.command(cctx, name, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Stderr = errFile
-	cmd.WaitDelay = 5 * time.Second
 
 	start := time.Now()
 	err = cmd.Run()

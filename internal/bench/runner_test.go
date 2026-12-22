@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +21,8 @@ type harness struct {
 	lc       *fakeLifecycle
 	drv      *fakeDriver
 	progress *bytes.Buffer
+	// progressOut, when set, receives the progress lines instead of progress.
+	progressOut io.Writer
 }
 
 func newHarness() *harness {
@@ -35,13 +39,33 @@ func newHarness() *harness {
 
 func (h *harness) run(t *testing.T, ctx context.Context, opts Options) (*Report, error) {
 	t.Helper()
+	var progress io.Writer = h.progress
+	if h.progressOut != nil {
+		progress = h.progressOut
+	}
 	return Run(ctx, Deps{
 		Lifecycle: h.lc,
 		Store:     h.store,
 		Driver:    h.drv,
-		Progress:  h.progress,
+		Progress:  progress,
 		TempDir:   t.TempDir(),
 	}, opts)
+}
+
+// signalWriter passes writes on to w and closes seen the first time one of
+// them contains needle.
+type signalWriter struct {
+	w      io.Writer
+	needle string
+	seen   chan struct{}
+	once   sync.Once
+}
+
+func (s *signalWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), s.needle) {
+		s.once.Do(func() { close(s.seen) })
+	}
+	return s.w.Write(p)
 }
 
 func smallOpts() Options {
@@ -350,6 +374,110 @@ func TestRunContextCancelledMidRunStillCleansUp(t *testing.T) {
 	}
 	if h.store.len() != 0 || h.log.count("lc.Create") != 1 {
 		t.Errorf("store=%d creates=%d", h.store.len(), h.log.count("lc.Create"))
+	}
+}
+
+// An interrupt that lands while the wake is in flight must not stop it: the
+// wake replaces the sandbox, and cleanup can only terminate the new one once
+// the wake has recorded it.
+func TestRunInterruptDuringWakeLetsItFinish(t *testing.T) {
+	h := newHarness()
+	h.lc.sandboxPfx = "sb-" // snapshot-backed: wake recreates the sandbox
+	const notice = "letting the wake that is in flight finish"
+	noticed := make(chan struct{})
+	h.progressOut = &signalWriter{w: h.progress, needle: notice, seen: noticed}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.drv.hook = func(op string, _ int) {
+		if op == "Connect.wake" {
+			cancel()
+			// Keep the wake in flight until the interrupt has been noticed.
+			select {
+			case <-noticed:
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}
+	rep, err := h.run(t, ctx, smallOpts())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if rep == nil {
+		t.Fatal("no report")
+	}
+	if rep.RunsCompleted != 1 || rep.RunsRequested != 2 {
+		t.Fatalf("runs = %d/%d (error %q), want the interrupted run completed and the next not started",
+			rep.RunsCompleted, rep.RunsRequested, rep.Error)
+	}
+	if p := rep.Find("", "wake.ssh"); p == nil || p.N != 1 {
+		t.Errorf("wake.ssh = %+v, want the finished wake measured", p)
+	}
+	calls := h.lc.terminateCalls()
+	if len(calls) != 1 || calls[0].box.SandboxID != "sb-recreated" {
+		t.Fatalf("terminate calls = %+v, want the sandbox the wake created", calls)
+	}
+	if calls[0].ctxErr != nil {
+		t.Errorf("terminate used a cancelled context: %v", calls[0].ctxErr)
+	}
+	if h.store.len() != 0 || h.log.count("lc.Create") != 1 {
+		t.Errorf("store=%d creates=%d", h.store.len(), h.log.count("lc.Create"))
+	}
+	if !strings.Contains(h.progress.String(), notice) {
+		t.Errorf("progress does not explain the wait:\n%s", h.progress)
+	}
+}
+
+// A wake that outlives the grace period is stopped and the box still removed.
+func TestRunWakeGraceExpires(t *testing.T) {
+	h := newHarness()
+	h.lc.sandboxPfx = "sb-"
+	h.drv.hangWake = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.drv.hook = func(op string, _ int) {
+		if op == "Connect.wake" {
+			cancel()
+		}
+	}
+	opts := smallOpts()
+	opts.WakeGrace = 20 * time.Millisecond
+	rep, err := h.run(t, ctx, opts)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "wake.ssh") {
+		t.Fatalf("err = %v, want the wake stopped", err)
+	}
+	if rep == nil || rep.RunsCompleted != 0 || rep.Find("", "wake.ssh") != nil {
+		t.Errorf("report = %+v, want no completed run and no wake sample", rep)
+	}
+	calls := h.lc.terminateCalls()
+	if len(calls) != 1 || calls[0].box.SandboxID != "sb-1" || calls[0].ctxErr != nil {
+		t.Fatalf("terminate calls = %+v, want one cleanup of sb-1 on a live context", calls)
+	}
+	if h.store.len() != 0 {
+		t.Errorf("store still has %d boxes", h.store.len())
+	}
+	out := h.progress.String()
+	for _, want := range []string{"did not finish within 20ms", "5m0s idle timeout"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("progress lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// The grace is for a wake that is in flight, not a licence to start one.
+func TestRunInterruptBeforeWakeDoesNotStartIt(t *testing.T) {
+	h := newHarness()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.lc.onPause = cancel
+	_, err := h.run(t, ctx, smallOpts())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if n := h.log.count("drv.Connect.wake"); n != 0 {
+		t.Errorf("wake connect started %d time(s) after the interrupt", n)
+	}
+	if len(h.lc.terminateCalls()) != 1 || h.store.len() != 0 {
+		t.Errorf("terminates=%d store=%d", len(h.lc.terminateCalls()), h.store.len())
 	}
 }
 
