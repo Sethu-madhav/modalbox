@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/image"
+	"github.com/Sethu-madhav/modalbox/internal/batch"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/store"
@@ -20,9 +22,23 @@ import (
 
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "modalbox",
-		Short:         "Zero-idle-cost cloud devboxes on Modal",
-		Long:          "modalbox manages persistent cloud devboxes on Modal with on-demand SSH/SFTP, HTTPS/WSS reverse proxy, Tailscale support, and MCP integration.",
+		Use:   "modalbox",
+		Short: "Run short GPU jobs on Modal Sandboxes, and keep devboxes there",
+		Long: `modalbox runs short GPU jobs on Modal Sandboxes. Set a GPU box up once, over SSH
+or from a recipe file. modalbox snapshots its disk, starts the same environment in
+up to ` + strconv.Itoa(batch.MaxCount) + ` sandboxes, runs your command in each, copies the results back, and
+removes the sandboxes:
+
+  modalbox up ml --gpu L4        # one GPU box
+  modalbox ssh ml                # install what the job needs, try it, exit
+  modalbox pause ml              # save its disk as a snapshot and stop the box
+  modalbox run --from ml --gpu L4 -n 4 --collect ./out -- <command>
+
+It also manages devboxes that cost nothing while paused and wake when you connect,
+with SSH and SFTP, HTTPS preview URLs, a local proxy and hub, and an MCP server for
+coding agents.
+
+Start with 'modalbox init' and 'modalbox doctor'.`,
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
