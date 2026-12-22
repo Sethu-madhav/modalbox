@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -273,7 +274,7 @@ func resolveAndWakeBox(
 
 	prevStatus := box.Status
 	prevSandboxID := box.SandboxID
-	prevTunnelURL := box.TunnelURL
+	prevTunnelURL, prevTunnelURLs := box.TunnelURL, maps.Clone(box.TunnelURLs)
 	prevLastActive := box.LastActiveAt
 
 	if prevStatus != types.StatusRunning {
@@ -303,7 +304,8 @@ func resolveAndWakeBox(
 	}
 
 	statusChanged := prevStatus != updated.Status
-	metadataChanged := updated.SandboxID != prevSandboxID || updated.TunnelURL != prevTunnelURL
+	metadataChanged := updated.SandboxID != prevSandboxID || updated.TunnelURL != prevTunnelURL ||
+		!maps.Equal(updated.TunnelURLs, prevTunnelURLs)
 
 	if statusChanged || metadataChanged {
 		if err := store.UpdateBox(ctx, updated); err != nil {

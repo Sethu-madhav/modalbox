@@ -713,7 +713,7 @@ start_t3_service() {
     local proxy_conf="${MODALBOX_PORT} ${MODALBOX_AUTH_TOKEN}"
 
     # Restarting the proxy ends the sessions that go through it, so it is only
-    # done if its token or port has changed. In a box cloned from a snapshot, PID 1
+    # done if its token or port has changed. In a clone that has no --box-id, PID 1
     # starts it with the token of the source box, which must not open the clone.
     if runs_with service-proxy "$proxy_conf"; then
         return 0
@@ -844,8 +844,8 @@ stop_services() {
 }
 
 # Stops services that run but are not enabled any more. A persistent sandbox gets
-# its configuration only after PID 1 has started, so by then PID 1 has already
-# started the services on record in the snapshot the sandbox was created from.
+# its configuration only after PID 1 has started. Without a --box-id, PID 1 has by
+# then started the services on record in the snapshot it was created from.
 stop_disabled_services() {
     local pid_file name
     local unwanted=()
