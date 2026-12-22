@@ -1,19 +1,29 @@
 package core
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
-// acquireFileLock acquires an exclusive cross-process advisory file lock on
-// <lockDir>/<safe-key>.lock and returns an idempotent release function that
-// unlocks and closes the file descriptor.
-func acquireFileLock(lockDir, key string) (func(), error) {
+// errLockHeld means that another holder, in this process or another one, has a
+// file lock. The system drops a lock when its process ends, however it ends, so
+// a killed process never leaves one behind.
+var errLockHeld = errors.New("lock is held")
+
+const lockPollInterval = 50 * time.Millisecond
+
+// tryFileLock takes the advisory lock <lockDir>/<safe-key>.lock and returns an
+// idempotent release function, or errLockHeld. Any number of shared locks can be
+// held together, but not together with an exclusive one.
+func tryFileLock(lockDir, key string, shared bool) (func(), error) {
 	dir := strings.TrimSpace(lockDir)
 	if dir == "" {
 		return nil, fmt.Errorf("lock directory is empty")
@@ -28,7 +38,7 @@ func acquireFileLock(lockDir, key string) (func(), error) {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
 
-	if err := lockFile(f); err != nil {
+	if err := tryLockFile(f, shared); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("lock %s: %w", lockPath, err)
 	}
@@ -40,6 +50,21 @@ func acquireFileLock(lockDir, key string) (func(), error) {
 			_ = f.Close()
 		})
 	}, nil
+}
+
+// waitFileLock is tryFileLock, waiting for a held lock until ctx is done.
+func waitFileLock(ctx context.Context, lockDir, key string, shared bool) (func(), error) {
+	for {
+		release, err := tryFileLock(lockDir, key, shared)
+		if !errors.Is(err, errLockHeld) {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(lockPollInterval):
+		}
+	}
 }
 
 func safeLockFilename(key string) string {

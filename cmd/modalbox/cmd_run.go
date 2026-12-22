@@ -43,7 +43,7 @@ func newRunCmd() *cobra.Command {
 			"With --items FILE or --item X, the sandboxes are workers pulling from one shared queue: the command runs once per " +
 			"item with the item in MODALBOX_ITEM (index in MODALBOX_ITEM_INDEX) and every `{}` in the arguments replaced by it.\n\n" +
 			"Every sandbox is created with a hard lifetime (--max-runtime) so Modal ends it even if this process dies, and is " +
-			"recorded in local state while it exists, so `modalbox ls` shows it and `modalbox rm --force` removes it.\n\n" +
+			"recorded in local state while it exists, so `modalbox ls` shows it and `modalbox rm` removes it.\n\n" +
 			"With --recipe NAME|PATH the machine, image, Volumes, Secrets and env come from the recipe, and so does the command when " +
 			"none is given after `--`: the recipe's [batch] section. The recipe's setup runs once: the first run creates one extra sandbox, " +
 			"runs setup in it, saves a snapshot and removes it, and says what that costs before it starts. Later runs start from the " +

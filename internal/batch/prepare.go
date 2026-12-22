@@ -24,7 +24,7 @@ const (
 
 	// prepareSlack is added to the setup timeout to give the hard lifetime of
 	// the sandbox that prepares a recipe: time to write files and snapshot.
-	prepareSlack = 15 * time.Minute
+	prepareSlack = finalizeTimeout + types.SnapshotTimeout + 5*time.Minute
 
 	// snapshotFormat is part of the cache key. Raise it when modalbox changes
 	// in a way that makes snapshots taken by older versions unusable.
@@ -195,10 +195,10 @@ func planPrepare(ctx context.Context, deps Deps, opts *Options) (*PreparePlan, e
 	if plan.create, _, err = core.ResolveCreateOpts(c); err != nil {
 		return nil, fmt.Errorf("recipe %s: %w", r.Name, err)
 	}
-	// The name is the same for every prepare of this snapshot, so a second
-	// modalbox process finds the first one's box and does not pay as well.
+	// The name is the same for every prepare of this snapshot. While a create is
+	// under way the box is not on record yet; prepareRecipe reserves the name.
 	if other, err := st.GetBox(ctx, c.Name); err == nil {
-		return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox process on this machine, or an earlier one was killed: box %s, created %s ago, %s. Run this again once it is done, or remove the box with `modalbox rm --force %s`",
+		return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox process on this machine, or an earlier one was killed: box %s, created %s ago, %s. Run this again once it is done, or remove the box with `modalbox rm %s`",
 			types.ErrBoxExists, r.Name, other.Name, fanout.FormatDuration(time.Since(other.CreatedAt).Round(time.Second)), other.Status, other.Name)
 	} else if !errors.Is(err, types.ErrBoxNotFound) {
 		return nil, fmt.Errorf("look up box %s: %w", c.Name, err)
@@ -297,6 +297,24 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	if err != nil {
 		return nil, err
 	}
+	if plan.Saved == nil {
+		// Creating the box can take many minutes, and only then is it on record.
+		// Reserving its name keeps a second process from paying as well.
+		name := plan.create.Name
+		release, err := core.ReserveName(name)
+		switch {
+		case errors.Is(err, core.ErrNameReserved):
+			return nil, fmt.Errorf("%w: recipe %s is being prepared by another modalbox run on this machine (box %s). Run this again once it is done", types.ErrBoxExists, r.Name, name)
+		case err != nil:
+			console.Progressf("Warning: could not reserve %s, so another modalbox process may prepare the recipe as well: %v", name, err)
+		default:
+			defer release()
+			// Another process may have finished since the plan was made.
+			if plan, err = planPrepare(ctx, deps, opts); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if p := plan.Saved; p != nil {
 		console.Progressf("Using the saved snapshot %s of recipe %q (%s, prepared %s); setup is not run again.", p.SnapshotID, r.Name, p.ImageID, p.CreatedAt.Format("2006-01-02 15:04 MST"))
 		return p, nil
@@ -353,7 +371,7 @@ func prepareRecipe(ctx context.Context, deps Deps, console *fanout.Console, opts
 	fleet.ReportLeftovers(ctx.Err() != nil, fanout.AfterRm)
 
 	if m.AfterError != "" {
-		p.CleanupError = fmt.Sprintf("box %s, which prepared recipe %s, could not be removed and may still be billing (%s); remove it with `modalbox rm --force %s`", m.Name, r.Name, m.AfterError, m.Name)
+		p.CleanupError = fmt.Sprintf("box %s, which prepared recipe %s, could not be removed and may still be billing (%s); remove it with `modalbox rm %s`", m.Name, r.Name, m.AfterError, m.Name)
 	}
 	if workErr != nil {
 		if m.Created() {

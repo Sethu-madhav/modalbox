@@ -21,6 +21,8 @@ type reapOptions struct {
 	Yes       bool
 	AllHosts  bool
 	LocalHost string
+	// InProgress is core.ReapOptions.InProgress.
+	InProgress func(boxName string) bool
 }
 
 type reapResult struct {
@@ -61,9 +63,12 @@ looks orphaned. Nothing is terminated unless you pass --yes.
 A sandbox created by modalbox on another machine (with its own state) looks
 orphaned from here too. Each sandbox is tagged with the host that created it,
 so --yes only terminates sandboxes created on this host unless you also pass
---all-hosts. Sandboxes younger than --older-than (default 5m) are hidden,
-because a box being created or woken right now has a sandbox before it has a
-local record.
+--all-hosts. A box being created or woken right now has a sandbox before it has
+a local record: sandboxes younger than --older-than (default 5m) are hidden, and
+older ones are kept while a modalbox process on this machine is still at work on
+the box. With --all-hosts, creates in progress on other machines cannot be seen;
+an image build or a wait for a GPU can take longer than 5 minutes, so choose a
+larger --older-than there.
 
 Persistent (sx-) sandboxes cannot carry tags in Modal's Go SDK v0.12.0, so
 they are never listed here.`,
@@ -102,7 +107,7 @@ they are never listed here.`,
 			if app == "" {
 				app = types.DefaultAppName
 			}
-			opts := reapOptions{OlderThan: d, Yes: yes, AllHosts: allHosts, LocalHost: core.LocalHostTag()}
+			opts := reapOptions{OlderThan: d, Yes: yes, AllHosts: allHosts, LocalHost: core.LocalHostTag(), InProgress: lc.BoxInProgress}
 			return runReap(ctx, lc, st, app, opts, time.Now().UTC(), asJSON, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
@@ -125,7 +130,7 @@ func runReap(ctx context.Context, inv core.SandboxInventory, st types.Store, app
 	if err != nil {
 		return err
 	}
-	planOpts := core.ReapOptions{Now: now, OlderThan: opts.OlderThan, LocalHost: opts.LocalHost, AllHosts: opts.AllHosts}
+	planOpts := core.ReapOptions{Now: now, OlderThan: opts.OlderThan, LocalHost: opts.LocalHost, AllHosts: opts.AllHosts, InProgress: opts.InProgress}
 	plan := core.PlanReap(listing.Sandboxes, boxes, planOpts)
 
 	result := reapOutput{
@@ -153,8 +158,13 @@ func runReap(ctx context.Context, inv core.SandboxInventory, st types.Store, app
 			if !c.Terminable {
 				continue
 			}
-			// Re-read local state right before terminating, in case a box
-			// started referring to this sandbox since the listing.
+			// Look again right before terminating, in case a box started
+			// referring to this sandbox since the listing. A create or wake
+			// records its box before it ends, so local state comes second.
+			if opts.InProgress != nil && opts.InProgress(c.BoxName) {
+				result.Skipped = append(result.Skipped, reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName, Skipped: core.ReapInProgressReason})
+				continue
+			}
 			if owner, err := sandboxOwner(ctx, st, c.SandboxID); err != nil {
 				errs = append(errs, err)
 				result.Failed = append(result.Failed, reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName, Error: err.Error()})

@@ -229,7 +229,65 @@ func TestFleetAfterOneThenAllAndLeftovers(t *testing.T) {
 		t.Fatalf("kept leftovers = %v", got)
 	}
 	f.ReportLeftovers(false, AfterKeep)
-	if !strings.Contains(errOut.String(), "modalbox rm --force m0") || !strings.Contains(errOut.String(), "modalbox rm --force m1") {
+	if !strings.Contains(errOut.String(), "modalbox rm m0") || !strings.Contains(errOut.String(), "modalbox rm m1") {
 		t.Fatalf("missing cleanup commands:\n%s", errOut.String())
 	}
+}
+
+func TestFleetReportsASandboxItCouldNotTerminate(t *testing.T) {
+	f, errOut := newTestFleet(&fakeLC{}, 2, 1)
+	f.Persist = func(_ context.Context, box *types.Box, _ string, _ io.Writer) error {
+		if box.Name == "m0" {
+			return types.LeftRunningError(box.SandboxID, errors.New("unavailable"))
+		}
+		return errors.New("disk full")
+	}
+	f.Create(context.Background(), nil)
+	if m := f.Members[0]; !m.LeftRunning || !m.EndedAt.IsZero() {
+		t.Errorf("m0 = %+v, want it counted as still running", m)
+	}
+	if m := f.Members[1]; m.LeftRunning || m.EndedAt.IsZero() {
+		t.Errorf("m1 = %+v, want it counted as ended", m)
+	}
+	errOut.Reset()
+	f.ReportLeftovers(false, AfterRm)
+	if got := errOut.String(); !strings.Contains(got, "sb-m0") || strings.Contains(got, "m1") {
+		t.Errorf("leftover report:\n%s", got)
+	}
+}
+
+func TestFleetGivesEachPauseTimeForItsSnapshot(t *testing.T) {
+	f, _ := newTestFleet(&fakeLC{}, 3, 1)
+	var left []time.Duration
+	remaining := func(ctx context.Context) time.Duration {
+		d, _ := ctx.Deadline()
+		return time.Until(d)
+	}
+	f.Pause = func(ctx context.Context, b *types.Box) (*types.Box, error) {
+		left = append(left, remaining(ctx))
+		time.Sleep(200 * time.Millisecond)
+		return b, nil
+	}
+	f.AfterTimeout = DefaultAfterTimeout // what fork passes
+	f.Create(context.Background(), nil)
+	f.ApplyAfter(context.Background(), AfterPause)
+	for i, d := range left {
+		// Waiting for the others must not use up a sandbox's time.
+		if d <= types.SnapshotTimeout || d < types.PauseTimeout-150*time.Millisecond {
+			t.Errorf("pause %d has %s", i, d)
+		}
+	}
+	if len(left) != 3 {
+		t.Errorf("%d pauses", len(left))
+	}
+
+	f, _ = newTestFleet(&fakeLC{}, 1, 1)
+	f.Remove = func(ctx context.Context, _ *types.Box, _ io.Writer) error {
+		if d := remaining(ctx); d > DefaultAfterTimeout {
+			t.Errorf("rm has %s", d)
+		}
+		return nil
+	}
+	f.Create(context.Background(), nil)
+	f.ApplyAfterOne(context.Background(), f.Members[0], AfterRm)
 }

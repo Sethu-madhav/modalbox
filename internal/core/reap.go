@@ -37,7 +37,14 @@ type ReapOptions struct {
 	LocalHost string
 	// AllHosts makes sandboxes created on other hosts eligible for termination.
 	AllHosts bool
+	// InProgress reports whether a process on this machine is creating or waking
+	// the named box (ModalClient.BoxInProgress). A sandbox's creation tag is set
+	// before its image is built and a GPU found, so age does not tell. Optional.
+	InProgress func(boxName string) bool
 }
+
+// ReapInProgressReason is why a sandbox of a box that is in progress is kept.
+const ReapInProgressReason = "a modalbox process on this machine is creating or waking this box"
 
 // ReapCandidate is a live modalbox sandbox that no local box refers to (or, for
 // ReapStateMismatch, one whose local state is out of date).
@@ -162,6 +169,8 @@ func PlanReap(sandboxes []ManagedSandbox, boxes []*types.Box, opts ReapOptions) 
 			c.NotTerminableReason = "created on another host (pass --all-hosts to include)"
 		case !ageKnown && opts.OlderThan > 0:
 			c.NotTerminableReason = "age unknown (no creation tag); pass --older-than 0 to include"
+		case opts.InProgress != nil && opts.InProgress(c.BoxName):
+			c.NotTerminableReason = ReapInProgressReason
 		default:
 			c.Terminable = true
 		}
