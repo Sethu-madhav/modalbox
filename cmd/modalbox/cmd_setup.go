@@ -38,7 +38,9 @@ func newSetupCmd() *cobra.Command {
 		Long: "Automatically installs or removes modalbox MCP server and OpenSSH configuration for Claude Desktop, Claude Code, Codex, Cursor, or all supported clients.\n\n" +
 			"Batch runs a client starts through MCP can use local files (inputs, env files, recipe files, collected outputs) only in directories the server allows: those given with " +
 			"--allow-dir, otherwise the directory the client starts the server in, and none if that is or contains your home directory, as with some desktop clients. " +
-			"Running setup again without --allow-dir keeps the directories registered before; with it, they are replaced; --uninstall removes them.",
+			"Running setup again without --allow-dir keeps the directories registered before; with it, they are replaced; --uninstall removes the whole registration. " +
+			"An env block, other settings and arguments you added to the registration are kept. The exception is Claude Code when its `claude` command is installed: that cannot carry over an env block and " +
+			"other settings, so setup warns before it replaces a registration that has them (--dry-run shows it without changing anything).",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -106,6 +108,9 @@ func newSetupCmd() *cobra.Command {
 				AllowDirs:      dirs,
 				Uninstall:      uninstall,
 				DryRun:         dryRun,
+				Warn: func(client setup.ClientName, text string) {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s: %s.\n", client, text)
+				},
 			}
 
 			results, runErr := setup.Run(ctx, client, opts)
@@ -150,7 +155,7 @@ func renderSetupResults(w io.Writer, results []setup.Result) error {
 		if r.Note != "" {
 			fmt.Fprintf(w, "Note: %s: %s.\n", r.Client, r.Note)
 		}
-		hint = hint || len(r.MCPArgs) == 1 // no --allow-dir
+		hint = hint || r.Registered && len(r.AllowDirs) == 0
 	}
 	if hint {
 		fmt.Fprintln(w, "Hint: MCP runs can use local files only in the directory the client starts modalbox in, and none if that is / or your home directory; add --allow-dir DIR to allow one.")
