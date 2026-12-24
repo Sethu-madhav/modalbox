@@ -315,9 +315,6 @@ func (r *Recipe) validate() error {
 	if err := types.ValidateBoxName(r.Name); err != nil {
 		return invalid("name: recipe name %q must match ^[a-z0-9][a-z0-9-]{0,62}$ and not end with '-'", r.Name)
 	}
-	if r.Name == "t3" {
-		return invalid("name: %q is reserved for the built-in t3 service", r.Name)
-	}
 	if strings.TrimSpace(r.Description) == "" {
 		return invalid("description is required")
 	}
@@ -376,9 +373,6 @@ func (r *Recipe) validateBox() error {
 	for _, p := range b.Ports {
 		if p < 1 || p > 65535 {
 			return invalid("box.ports: %d must be an integer between 1 and 65535", p)
-		}
-		if p == types.DefaultEncryptedPort {
-			return invalid("box.ports: %d is modalbox's own encrypted port", p)
 		}
 		if seenPort[p] {
 			return invalid("box.ports: %d is listed twice", p)

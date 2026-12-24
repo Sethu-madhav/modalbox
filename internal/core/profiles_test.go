@@ -97,8 +97,11 @@ func TestResolveCreateOptsDefaultsAndGuardrails(t *testing.T) {
 		t.Fatalf("runtime = %q, want vm", resolved.Runtime)
 	}
 	if resolved.IdleSecs != types.DefaultDevIdleSecs || resolved.SessionSecs != types.DefaultSessionSecs ||
-		resolved.EncryptedPort != types.DefaultEncryptedPort || resolved.AppName != types.DefaultAppName {
+		resolved.EncryptedPort != 0 || resolved.AppName != types.DefaultAppName {
 		t.Fatalf("unexpected defaults: %+v", resolved)
+	}
+	if resolved.AllPorts() != nil {
+		t.Fatalf("default AllPorts() = %v, want nil", resolved.AllPorts())
 	}
 	if len(resolved.AuthToken) != 64 {
 		t.Fatalf("len(AuthToken) = %d, want 64 hex chars", len(resolved.AuthToken))
@@ -311,16 +314,29 @@ func TestResolveCreateOptsVolumesPortsRepoAndEnv(t *testing.T) {
 		}
 	}
 
-	// ExtraPorts containing only primary port resolves to nil.
+	// ExtraPorts containing only primary port resolves to nil when primary is set.
 	onlyPrimary, _, err := ResolveCreateOpts(types.CreateOpts{
-		Name:       "primary-only",
-		ExtraPorts: []int{types.DefaultEncryptedPort},
+		Name:          "primary-only",
+		EncryptedPort: 3773,
+		ExtraPorts:    []int{3773},
 	})
 	if err != nil {
 		t.Fatalf("ResolveCreateOpts(only primary extra port) error = %v", err)
 	}
 	if len(onlyPrimary.ExtraPorts) != 0 {
 		t.Fatalf("ExtraPorts = %v, want empty", onlyPrimary.ExtraPorts)
+	}
+
+	// ExtraPorts without a primary EncryptedPort keeps all ports sorted and deduplicated.
+	extrasOnly, _, err := ResolveCreateOpts(types.CreateOpts{
+		Name:       "extras-only",
+		ExtraPorts: []int{8000, 3000, 3000},
+	})
+	if err != nil {
+		t.Fatalf("ResolveCreateOpts(extras only) error = %v", err)
+	}
+	if extrasOnly.EncryptedPort != 0 || !reflect.DeepEqual(extrasOnly.AllPorts(), []int{3000, 8000}) {
+		t.Fatalf("extrasOnly EncryptedPort=%d AllPorts=%v, want 0 and [3000 8000]", extrasOnly.EncryptedPort, extrasOnly.AllPorts())
 	}
 
 	// Validation rejection cases.
@@ -357,6 +373,20 @@ func TestResolveCreateOptsVolumesPortsRepoAndEnv(t *testing.T) {
 			opts: types.CreateOpts{
 				Name:    "bad-vol",
 				Volumes: []types.VolumeMount{{Name: "bad name!", MountPath: "/data"}},
+			},
+		},
+		{
+			name: "encrypted port negative",
+			opts: types.CreateOpts{
+				Name:          "enc-neg",
+				EncryptedPort: -1,
+			},
+		},
+		{
+			name: "encrypted port above 65535",
+			opts: types.CreateOpts{
+				Name:          "enc-high",
+				EncryptedPort: 65536,
 			},
 		},
 		{

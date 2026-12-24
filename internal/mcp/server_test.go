@@ -258,11 +258,17 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 		rt = types.RuntimeGVisor
 	}
 	now := time.Now().UTC()
-	tunnelURLs := map[int]string{
-		types.DefaultEncryptedPort: "https://" + opts.Name + ".modal.host",
-	}
-	for _, p := range opts.ExtraPorts {
-		tunnelURLs[p] = fmt.Sprintf("https://%s-%d.modal.host", opts.Name, p)
+	var tunnelURL string
+	var tunnelURLs map[int]string
+	if opts.EncryptedPort > 0 || len(opts.ExtraPorts) > 0 {
+		tunnelURLs = make(map[int]string, len(opts.ExtraPorts)+1)
+		if opts.EncryptedPort > 0 {
+			tunnelURL = "https://" + opts.Name + ".modal.host"
+			tunnelURLs[opts.EncryptedPort] = tunnelURL
+		}
+		for _, p := range opts.ExtraPorts {
+			tunnelURLs[p] = fmt.Sprintf("https://%s-%d.modal.host", opts.Name, p)
+		}
 	}
 	box := &types.Box{
 		Name:          opts.Name,
@@ -271,9 +277,9 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 		Runtime:       rt,
 		GPU:           opts.GPU,
 		IdleSecs:      opts.IdleSecs,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: opts.EncryptedPort,
 		ExtraPorts:    append([]int(nil), opts.ExtraPorts...),
-		TunnelURL:     "https://" + opts.Name + ".modal.host",
+		TunnelURL:     tunnelURL,
 		TunnelURLs:    tunnelURLs,
 		AuthToken:     "tok-" + opts.Name,
 		Services:      append([]string(nil), opts.Services...),
@@ -1130,11 +1136,12 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &summary); err != nil {
 		t.Fatalf("unmarshal boxSummary: %v", err)
 	}
-	if !reflect.DeepEqual(summary.ExtraPorts, []int{3000, 8888}) {
-		t.Fatalf("ExtraPorts = %v, want [3000 8888]", summary.ExtraPorts)
+	if !reflect.DeepEqual(summary.ExtraPorts, []int{3000, 8888, 3773}) {
+		t.Fatalf("ExtraPorts = %v, want [3000 8888 3773]", summary.ExtraPorts)
 	}
 	wantPreview := map[int]string{
 		3000: "https://mlbox-3000.tail99.ts.net",
+		3773: "https://mlbox-3773.tail99.ts.net",
 		8888: "https://mlbox-8888.tail99.ts.net",
 	}
 	if !reflect.DeepEqual(summary.PreviewURLs, wantPreview) {
@@ -1157,7 +1164,7 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	lc.mu.Lock()
 	gotOpts := lc.createdOpts[0]
 	lc.mu.Unlock()
-	if !reflect.DeepEqual(gotOpts.ExtraPorts, []int{3000, 8888}) || !reflect.DeepEqual(gotOpts.Volumes, wantVolumes) || gotOpts.RepoURL != "https://github.com/acme/ml-repo.git" {
+	if !reflect.DeepEqual(gotOpts.ExtraPorts, []int{3000, 8888, 3773}) || !reflect.DeepEqual(gotOpts.Volumes, wantVolumes) || gotOpts.RepoURL != "https://github.com/acme/ml-repo.git" {
 		t.Fatalf("CreateOpts mismatch: %+v", gotOpts)
 	}
 

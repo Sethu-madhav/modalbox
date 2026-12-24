@@ -53,17 +53,16 @@ const (
 
 // Defaults and guardrails.
 const (
-	DefaultEncryptedPort = 3773
-	DefaultSessionSecs   = 86400 // 24 hours
-	DefaultDevIdleSecs   = 1800  // 30 minutes
-	DefaultLiteIdleSecs  = 1800  // 30 minutes
-	DefaultGPUIdleSecs   = 600   // 10 minutes
-	MinGPUIdleSecs       = 300   // 5 minutes
-	MaxGPUIdleSecs       = 600   // 10 minutes
-	DefaultProxyAddr     = "127.0.0.1:4321"
-	DefaultAppName       = "modalbox"
-	DefaultSSHUser       = "dev"
-	SSHHostPrefix        = "modalbox-"
+	DefaultSessionSecs  = 86400 // 24 hours
+	DefaultDevIdleSecs  = 1800  // 30 minutes
+	DefaultLiteIdleSecs = 1800  // 30 minutes
+	DefaultGPUIdleSecs  = 600   // 10 minutes
+	MinGPUIdleSecs      = 300   // 5 minutes
+	MaxGPUIdleSecs      = 600   // 10 minutes
+	DefaultProxyAddr    = "127.0.0.1:4321"
+	DefaultAppName      = "modalbox"
+	DefaultSSHUser      = "dev"
+	SSHHostPrefix       = "modalbox-"
 )
 
 // CPU and memory each profile reserves. Boxes may burst above these floors.
@@ -217,8 +216,8 @@ func SplitGPUList(spec string) []string {
 	return out
 }
 
-// AllPorts returns the box's primary encrypted port followed by any deduplicated,
-// ascending extra encrypted ports.
+// AllPorts returns the box's primary encrypted port (when configured) followed
+// by any deduplicated, ascending extra encrypted ports.
 func (b *Box) AllPorts() []int {
 	if b == nil {
 		return nil
@@ -239,28 +238,31 @@ func (b *Box) HasPort(port int) bool {
 	return false
 }
 
-// TunnelURLForPort returns the Modal tunnel URL for the given port. When port is
-// 0 or matches the primary encrypted port, it falls back to Box.TunnelURL.
+// TunnelURLForPort returns the Modal tunnel URL for the given port. When port
+// is > 0, it checks TunnelURLs[port] and falls back to TunnelURL only if port
+// matches a configured EncryptedPort. When port <= 0, it checks the configured
+// EncryptedPort entry (if any) and falls back to TunnelURL.
 func (b *Box) TunnelURLForPort(port int) string {
 	if b == nil {
 		return ""
 	}
-	primary := b.EncryptedPort
-	if primary <= 0 {
-		primary = DefaultEncryptedPort
-	}
-	if port <= 0 || port == primary {
+	if port > 0 {
 		if b.TunnelURLs != nil {
-			if u := strings.TrimSpace(b.TunnelURLs[primary]); u != "" {
+			if u := strings.TrimSpace(b.TunnelURLs[port]); u != "" {
 				return u
 			}
 		}
-		return strings.TrimSpace(b.TunnelURL)
+		if b.EncryptedPort > 0 && port == b.EncryptedPort {
+			return strings.TrimSpace(b.TunnelURL)
+		}
+		return ""
 	}
-	if b.TunnelURLs != nil {
-		return strings.TrimSpace(b.TunnelURLs[port])
+	if b.EncryptedPort > 0 && b.TunnelURLs != nil {
+		if u := strings.TrimSpace(b.TunnelURLs[b.EncryptedPort]); u != "" {
+			return u
+		}
 	}
-	return ""
+	return strings.TrimSpace(b.TunnelURL)
 }
 
 // SSHHost returns the OpenSSH host alias for this box (e.g. "modalbox-api").
@@ -292,7 +294,7 @@ func (b *Box) SameBox(other *Box) bool {
 	return !b.CreatedAt.IsZero() && b.CreatedAt.Equal(other.CreatedAt)
 }
 
-// HasService reports whether the named optional service (e.g. "t3") is enabled.
+// HasService reports whether the named optional service (e.g. "comfyui") is enabled.
 func (b *Box) HasService(svc string) bool {
 	for _, s := range b.Services {
 		if strings.EqualFold(s, svc) {
@@ -350,7 +352,7 @@ type CreateOpts struct {
 	SkipRepoClone bool `json:"-"`
 }
 
-// AllPorts returns the primary encrypted port followed by deduplicated, sorted ExtraPorts.
+// AllPorts returns the primary encrypted port (when configured) followed by deduplicated, sorted ExtraPorts.
 func (o CreateOpts) AllPorts() []int {
 	return collectPorts(o.EncryptedPort, o.ExtraPorts)
 }
@@ -549,10 +551,10 @@ func ValidateVolumeMount(vm VolumeMount) error {
 }
 
 func collectPorts(primary int, extras []int) []int {
-	if primary <= 0 {
-		primary = DefaultEncryptedPort
+	seen := make(map[int]struct{}, len(extras)+1)
+	if primary > 0 {
+		seen[primary] = struct{}{}
 	}
-	seen := map[int]struct{}{primary: {}}
 	uniqExtras := make([]int, 0, len(extras))
 	for _, p := range extras {
 		if p < 1 || p > 65535 {
@@ -565,8 +567,14 @@ func collectPorts(primary int, extras []int) []int {
 		uniqExtras = append(uniqExtras, p)
 	}
 	sort.Ints(uniqExtras)
-	out := make([]int, 0, 1+len(uniqExtras))
-	out = append(out, primary)
-	out = append(out, uniqExtras...)
-	return out
+	if primary > 0 {
+		out := make([]int, 0, 1+len(uniqExtras))
+		out = append(out, primary)
+		out = append(out, uniqExtras...)
+		return out
+	}
+	if len(uniqExtras) == 0 {
+		return nil
+	}
+	return uniqExtras
 }

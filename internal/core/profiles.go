@@ -197,11 +197,8 @@ func ResolveCreateOpts(opts types.CreateOpts) (types.CreateOpts, types.Profile, 
 		resolved.SessionSecs = types.DefaultSessionSecs
 	}
 
-	if resolved.EncryptedPort == 0 {
-		resolved.EncryptedPort = types.DefaultEncryptedPort
-	}
-	if resolved.EncryptedPort < 1 || resolved.EncryptedPort > 65535 {
-		return types.CreateOpts{}, types.Profile{}, fmt.Errorf("%w: encrypted port %d must be between 1 and 65535", types.ErrInvalidConfig, resolved.EncryptedPort)
+	if resolved.EncryptedPort < 0 || resolved.EncryptedPort > 65535 {
+		return types.CreateOpts{}, types.Profile{}, fmt.Errorf("%w: encrypted port %d must be between 0 and 65535", types.ErrInvalidConfig, resolved.EncryptedPort)
 	}
 
 	extraPorts, err := normalizeExtraPorts(resolved.EncryptedPort, resolved.ExtraPorts)

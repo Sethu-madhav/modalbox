@@ -142,7 +142,6 @@ func TestParseValidatesValuesLikeFlags(t *testing.T) {
 		name, src, want string
 	}{
 		{"bad name", strings.Replace(minimalRecipe, `"demo"`, `"Demo_1"`, 1), "name"},
-		{"reserved name", strings.Replace(minimalRecipe, `"demo"`, `"t3"`, 1), "reserved"},
 		{"no description", strings.Replace(minimalRecipe, `"a demo"`, `""`, 1), "description"},
 		{"bad status", strings.Replace(minimalRecipe, `"untested"`, `"works"`, 1), "status"},
 		{"no note", strings.Replace(minimalRecipe, `"never run"`, `" "`, 1), "status_note"},
@@ -154,7 +153,6 @@ func TestParseValidatesValuesLikeFlags(t *testing.T) {
 		{"bad idle", minimalRecipe + "[box]\nidle = \"soon\"\n", "box.idle"},
 		{"bad runtime", minimalRecipe + "[box]\nruntime = \"kvm\"\n", "runtime"},
 		{"port range", minimalRecipe + "[box]\nports = [70000]\n", "box.ports"},
-		{"own port", minimalRecipe + "[box]\nports = [3773]\n", "3773"},
 		{"bad volume", minimalRecipe + "[box]\nvolumes = [\"models\"]\n", "box.volumes"},
 		{"reserved mount", minimalRecipe + "[box]\nvolumes = [\"m:/usr\"]\n", "reserved"},
 		{"reserved env", minimalRecipe + "[env]\nMODALBOX_PORT = \"1\"\n", "MODALBOX_"},
