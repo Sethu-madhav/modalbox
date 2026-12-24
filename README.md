@@ -138,6 +138,7 @@ modalbox snapshot prune                      # lists images nothing here uses; -
 - Pausing a GPU box, `fork`, `run --from <box>` and `up --from <box>` each leave an image that **does not expire**. These accumulate, and Modal's SDK has no call to list them, so run `prune` now and then.
 - When a GPU box stops by itself, its last state is in an exit snapshot, which Modal keeps for 30 days. `ls`, `status` and `doctor` warn in the last 7 days.
 - If Modal can't say whether that exit snapshot exists, `wake` fails rather than continue from an older snapshot, and you can try again. `modalbox wake ml --accept-older-snapshot` continues from the older one and loses what changed after it.
+- A GPU box wakes on the GPU type it was created with, and can't start while Modal has none free. `modalbox wake ml --gpu L4,A10G,A100` accepts other types, in order of preference, and the box keeps that list for later wakes. Its files stay the same, but the hourly price is that of the GPU it gets.
 
 ## Upload speed
 

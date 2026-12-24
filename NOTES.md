@@ -196,6 +196,7 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 
 - One type is sent as `SandboxCreateParams.GPU` and a preference list as `GPUs`. The SDK doesn't allow both.
 - The SDK drops the control plane's `TaskInfo.gpu_type`, so the granted GPU is not exposed. For preference lists, modalbox runs `nvidia-smi` in the sandbox with a 20-second limit. If that fails, the type stays unknown and the cost estimate is an upper bound.
+- When no GPU of the requested types is free, the create fails with `ResourceExhaustedError: Insufficient capacity to create sandbox.` (observed 2026-12-24 for L4, on a wake). It can take long: that wake was logged as failed about 20 minutes after a script first tried it. `WakeOpts.GPU` lets a wake ask for other types. The box takes them over only once its new sandbox exists, so a failed wake doesn't change what the next one asks for.
 - Prices in `internal/types` were copied from modal.com/pricing on 2026-12-13.
 - A sandbox is active while a command started with `exec` runs, while its stdin is written to, or while a TCP connection to one of its tunnels is open (docs, "Idle Timeouts" in the sandbox lifecycle guide). `run`, `fork` and SSH all go through `exec`; a process that outlives its exec doesn't count. Seen for V1 (`sb-`): with 5 minutes, a T4 sandbox running one silent `sleep 450` finished it, and one without an exec or connection was stopped within 5m48s of its last connection closing (observed once each, 2026-12-24). Not tested for `sx-` sandboxes.
 

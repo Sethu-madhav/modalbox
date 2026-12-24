@@ -79,7 +79,7 @@ func olderSnapshotWarning(box *types.Box, sandboxID string, err error) string {
 
 // WakeFromOlderSnapshot implements types.OlderSnapshotWaker.
 func (c *ModalClient) WakeFromOlderSnapshot(ctx context.Context, box *types.Box) (*types.Box, error) {
-	return c.ensureRunning(ctx, box, true)
+	return c.WakeWith(ctx, box, WakeOpts{AcceptOlder: true})
 }
 
 // savePaused records that box's sandbox no longer runs, even if ctx was
