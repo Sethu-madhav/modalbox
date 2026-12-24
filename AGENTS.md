@@ -17,6 +17,10 @@ go test -race -count=1 -run TestName ./internal/core
 
 Before you push, run `make check`, `make build-all` and the Windows vet. CI runs the same, with tests on Linux and macOS.
 
+While you work, test the packages you changed (`go test -race ./internal/batch`), and keep the full run for the end.
+
+**A red `check (macos-latest)` without any steps is not a test failure.** GitHub had no macOS runner within 15 minutes; `gh run view <run>` then says "The job was not acquired by Runner". Start it again with `gh run rerun <run> --failed`. The wait for a runner is often 5 to 10 minutes, so don't sit in a loop for it: go on with something else and look again later. Don't merge on a red check without having read why it is red.
+
 **These use a real Modal account and cost money. Ask first, every time:** `make smoke`, `make bench`, `modalbox-bench`, and any `modalbox` command that creates or wakes a sandbox (`up`, `wake`, `run`, `fork`, `recipe prepare`, `ssh`). `make smoke` also exits 0 when it finds no credentials, so read its output before you call it a pass.
 
 ## Where things are
