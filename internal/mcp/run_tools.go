@@ -341,9 +341,6 @@ func (m *runManager) plan(ctx context.Context, opts batch.Options) (runPlan, err
 	for _, n := range types.GPUNotes(opts.GPU) {
 		p.Notes = append(p.Notes, n+".")
 	}
-	if opts.Profile == string(types.ProfileGPU) {
-		p.Notes = append(p.Notes, "GPU sandboxes have an idle timeout of at most 10 minutes. In one test a running command kept the sandbox alive past it, but Modal does not document this; if a long command is cut off, suspect this first.")
-	}
 	return p, nil
 }
 

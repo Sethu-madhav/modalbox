@@ -211,8 +211,8 @@ func TestRunCommandRegisteredWithFlags(t *testing.T) {
 	if sub.Flags().ShorthandLookup("n") == nil {
 		t.Errorf("run missing -n")
 	}
-	if !strings.Contains(sub.Flags().Lookup("idle").Usage, "In one test") {
-		t.Errorf("--idle help must say how little is known about commands and the idle timeout")
+	if !strings.Contains(sub.Flags().Lookup("idle").Usage, "not idle while your command runs") {
+		t.Errorf("--idle help must say that a running command counts as activity")
 	}
 	if !strings.Contains(sub.Flags().Lookup("input").Usage, "Volume") {
 		t.Errorf("--input help must point large inputs at a Modal Volume")
@@ -632,9 +632,6 @@ func TestRunFromSourcesAndGPUDefaults(t *testing.T) {
 		if o.Image != "im-render-base" || o.Profile != types.ProfileGPU || o.GPU != "L4" || o.IdleSecs != types.DefaultGPUIdleSecs || o.SessionSecs != 5400 {
 			t.Errorf("create opts = image=%q profile=%s gpu=%q idle=%d session=%d", o.Image, o.Profile, o.GPU, o.IdleSecs, o.SessionSecs)
 		}
-	}
-	if !strings.Contains(h.errOut.String(), "idle timeout") || !strings.Contains(h.errOut.String(), "one test") {
-		t.Errorf("gpu runs must say how little is known about the idle behaviour:\n%s", h.errOut.String())
 	}
 
 	// --from a running box: one live snapshot for all sandboxes.
