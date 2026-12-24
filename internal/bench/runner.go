@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/timing"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -307,16 +308,10 @@ func (r *runner) runOnce(ctx context.Context, label string, warmup bool) (err er
 	if err != nil {
 		return fmt.Errorf("pause: %w", err)
 	}
-	if updated == nil {
-		updated = current
-	}
-	if updated.Status == "" {
-		updated.Status = types.StatusPaused
-	}
-	g.box = updated
-	if err := r.store.UpdateBox(ctx, updated); err != nil {
+	if updated, err = boxops.SavePaused(ctx, r.store, r.lc, current, updated); err != nil {
 		return fmt.Errorf("pause: update box state: %w", err)
 	}
+	g.box = updated
 	r.col.addWithSubs("pause", pauseDur, rec.Phases())
 	r.logf("%s pause %s", label, FormatDuration(pauseDur))
 

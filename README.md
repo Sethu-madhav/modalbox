@@ -263,7 +263,7 @@ modalbox init --hub https://<hub>.<tailnet>.ts.net --hub-token "<token>"
 modalbox ssh web
 ```
 
-A hub client can list, wake, pause and connect to boxes. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap`, `cost` and `bench` must run on the hub machine.
+A hub client can list, wake, pause and connect to boxes. The hub finishes a pause even if the client disconnects. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap`, `cost` and `bench` must run on the hub machine.
 
 ### Authentication
 

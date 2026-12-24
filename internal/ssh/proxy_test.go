@@ -98,12 +98,12 @@ func (s *fakeStore) UpdateBox(ctx context.Context, box *types.Box) error {
 	return nil
 }
 
-func (s *fakeStore) UpdateBoxStatus(ctx context.Context, name string, status types.BoxStatus, lastActive time.Time) error {
+func (s *fakeStore) UpdateBoxStatus(ctx context.Context, box *types.Box, status types.BoxStatus, lastActive time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.checkAllowed("UpdateBoxStatus")
 	s.updateStatusCalls++
-	if b, ok := s.boxes[name]; ok {
+	if b, ok := s.boxes[box.Name]; ok {
 		b.Status = status
 		b.LastActiveAt = lastActive
 	}

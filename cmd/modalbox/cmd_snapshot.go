@@ -136,6 +136,11 @@ func (t ttlSnapshots) Snapshot(ctx context.Context, box *types.Box) (string, err
 	return t.taker.SnapshotWithTTL(ctx, box, t.ttl)
 }
 
+// PersistsTo implements types.BoxStatePersister.
+func (t ttlSnapshots) PersistsTo(st types.Store) bool {
+	return types.PersistsTo(t.LifecycleClient, st)
+}
+
 // parseSnapshotTTL parses --ttl: a Go duration or a number of days ("14d").
 // "" is 0, which means no expiry.
 func parseSnapshotTTL(raw string) (time.Duration, error) {

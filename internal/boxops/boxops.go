@@ -116,39 +116,59 @@ func PersistCreated(ctx context.Context, st types.Store, lifecycle types.Lifecyc
 	return nil
 }
 
-// SaveWoken records updated, which EnsureRunning returned for before. If only its
-// activity is new, nothing else is written: while the box runs, another process
-// can be saving a snapshot of it, which writing all of updated could undo.
-func SaveWoken(ctx context.Context, st types.Store, before types.Box, updated *types.Box) error {
-	if before.SandboxID == updated.SandboxID && before.Status == updated.Status &&
-		before.TunnelURL == updated.TunnelURL && maps.Equal(before.TunnelURLs, updated.TunnelURLs) {
-		return st.UpdateBoxStatus(ctx, updated.Name, updated.Status, updated.LastActiveAt)
+// SaveWoken records updated, which EnsureRunning returned for before, unless
+// lifecycle did. If only its activity is new, nothing else is written: while the
+// box runs, another process can be saving a snapshot of it, which writing all of
+// updated could undo.
+func SaveWoken(ctx context.Context, st types.Store, lifecycle types.LifecycleClient, before types.Box, updated *types.Box) error {
+	if !types.PersistsTo(lifecycle, st) && (before.SandboxID != updated.SandboxID || before.Status != updated.Status ||
+		before.TunnelURL != updated.TunnelURL || !maps.Equal(before.TunnelURLs, updated.TunnelURLs)) {
+		return st.UpdateBox(ctx, updated)
 	}
-	return st.UpdateBox(ctx, updated)
+	err := st.UpdateBoxStatus(ctx, updated, updated.Status, updated.LastActiveAt)
+	if errors.Is(err, types.ErrBoxConflict) {
+		return nil // paused or woken again since, which matters more than the activity
+	}
+	return err
 }
 
-// Pause parks the box at $0 and records it as paused. A caller whose user may
-// have an SSH session open closes it first (ssh.CloseControlMaster).
-func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) (*types.Box, error) {
-	updated, err := lifecycle.Pause(ctx, box)
-	if err != nil {
-		_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
-		return nil, err
-	}
+// SavePaused records updated, which Pause returned for box, unless lifecycle did.
+// It returns the paused box. Like lifecycle.Pause, it must not be cancelled
+// halfway, so it ignores that ctx is.
+func SavePaused(ctx context.Context, st types.Store, lifecycle types.LifecycleClient, box, updated *types.Box) (*types.Box, error) {
 	if updated == nil {
 		updated = box
 	}
 	if updated.Status == "" {
 		updated.Status = types.StatusPaused
 	}
+	if types.PersistsTo(lifecycle, st) {
+		return updated, nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+	defer cancel()
 	if err := st.UpdateBox(ctx, updated); err != nil {
-		return nil, fmt.Errorf("update box state: %w", err)
+		return nil, types.PausedNotSavedError(updated, err)
+	}
+	return updated, nil
+}
+
+// Pause parks the box at $0 and records it as paused. A caller whose user may
+// have an SSH session open closes it first (ssh.CloseControlMaster).
+func Pause(ctx context.Context, box *types.Box, st types.Store, lifecycle types.LifecycleClient) (*types.Box, error) {
+	updated, err := lifecycle.Pause(ctx, box)
+	if err == nil {
+		updated, err = SavePaused(ctx, st, lifecycle, box, updated)
+	}
+	if err != nil {
+		_ = st.LogEvent(context.WithoutCancel(ctx), box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
+		return nil, err
 	}
 	detail := fmt.Sprintf("sandbox=%s", updated.SandboxID)
 	if updated.SnapshotImageID != "" {
 		detail += " snapshot=" + updated.SnapshotImageID
 	}
-	_ = st.LogEvent(ctx, updated.Name, types.EventPaused, detail)
+	_ = st.LogEvent(context.WithoutCancel(ctx), updated.Name, types.EventPaused, detail)
 	return updated, nil
 }
 

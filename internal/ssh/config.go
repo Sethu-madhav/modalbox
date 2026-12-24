@@ -505,6 +505,7 @@ var controlMasterRunner commandRunnerFunc = defaultControlMasterRunner
 func defaultControlMasterRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = strings.NewReader("")
+	cmd.WaitDelay = time.Second // a child of ssh can keep the output open
 	return cmd.CombinedOutput()
 }
 

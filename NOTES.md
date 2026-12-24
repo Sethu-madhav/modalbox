@@ -58,7 +58,7 @@ These are all GPU boxes, and `dev` and `lite` boxes after the fallback. The SDK 
 
 **Time limit.** `SnapshotFilesystem` gives up after 55 seconds unless `Timeout` is set (SDK). `snapshotParams` sets `types.SnapshotTimeout`, 20 minutes. An earlier deadline on the context still applies, so give anything that pauses a box at least `types.PauseTimeout`. How long a very large disk takes is unknown.
 
-**Pause** takes a snapshot with `NoExpiryTTL`, records it, and then terminates the sandbox.
+**Pause** takes a snapshot with `NoExpiryTTL`, records it, and then terminates the sandbox. Once the snapshot exists, the rest ignores cancellation and has `types.SandboxCleanupTimeout`. If the sandbox can't be terminated, the box stays recorded as running and gets the image as an `ImageKindSaved` one: as a pause image it would count as the box's last state, and the next wake would lose what the sandbox did afterwards.
 
 **Exit snapshots.** With `enable_exit_snapshot`, Modal also saves the disk whenever the sandbox exits. We can't choose the lifetime of that image; it is 30 days (docs). If Modal rejects the option, the box is created without it and gets `ExitSnapshotRejected`, because its files are then lost if it stops by itself.
 
@@ -101,8 +101,18 @@ Several modalbox processes often run at once; desktop clients start one `ssh-pro
 - After you get a reservation, look at local state again: the previous holder may just have finished.
 - The age of a sandbox doesn't tell `reap` whether its create is over, because the creation tag is set before the image build and the wait for a GPU. Call `BoxInProgress` first and read local state after it, not the other way round. Neither covers other machines.
 - **Removing.** `boxops.Remove` and `ForceRemove` delete the record while `<box>` is still locked, through the optional interface `types.BoxRemover`. A wake that gets the lock afterwards finds no record and fails, instead of starting a sandbox that nothing points at.
-- **Saving after a wake.** Use `boxops.SaveWoken` after `EnsureRunning`. If the wake changed nothing it writes only the status and the activity time, because writing the whole record could undo a snapshot that another process is saving. `internal/ssh/proxy.go` does the same by hand, because `boxops` imports `ssh`.
-- **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does.
+- **Who saves a box.** `core.ModalClient` saves a wake, pause or snapshot itself, while it holds `<box>`, or returns an error. Callers must not write the record again, because by then another process may have woken the box, and its new sandbox would drop out of the record. Use `boxops.SaveWoken` after `EnsureRunning` and `boxops.SavePaused` after `Pause`. They ask `types.PersistsTo` and write the whole record only for clients that don't save, such as the fakes in tests. `internal/ssh/proxy.go` does the same by hand, because `boxops` imports `ssh`.
+- **The hub** finishes a pause when the client that asked for it disconnects. On shutdown it cancels pauses that still wait for their snapshot, which leaves those boxes running, and waits for the others to end their sandbox and save the box (`pauseTracker`). launchd may kill it before that.
+- **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover` and `BoxStatePersister`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does.
+
+### Revisions
+
+`UpdateBox` replaces a record only if its `revision` is the one that was read, and advances it. Otherwise it fails with `types.ErrBoxConflict`. This catches a write without the lock that would undo a newer one.
+
+- **`UpdateBoxStatus` checks the revision but doesn't advance it.** `ls --refresh` and `status` call it without the lock. A pause that has just terminated its sandbox would otherwise fail to save, and lose the snapshot ID, because someone listed the boxes. If only the activity time is new, it checks the sandbox and the status instead of the revision, so that a snapshot saved meanwhile doesn't matter.
+- **The holder of the lock wins.** `saveBox` in `internal/core` reads the new revision after a conflict and tries again, since what it did on Modal is newer. The exception is a record that names a sandbox other than the one it started from. That can only happen if the lock doesn't work, and overwriting it could drop the only trace of a running sandbox. A wake then discards its new sandbox, and a pause or snapshot returns an error with the image ID.
+- modalbox versions from before this column neither check nor advance the revision, so they can still overwrite a newer record.
+- Several processes can migrate a database at once. `addColumn` accepts that another one was faster.
 
 ### A name is not an identity
 
@@ -170,7 +180,9 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 
 ## 9. Images
 
-The default image is `ubuntu:24.04` plus `DefaultImageCommands`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step.
+The default image is `ubuntu:24.04` plus `DefaultImageCommands`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step. `image.go` installs the embedded scripts unless it is given others.
+
+`/usr/bin/docker` is a link to the wrapper at `/usr/local/bin/docker`; the real CLI is `docker.real`. A wrapper that runs `/usr/bin/docker` runs itself for ever.
 
 A recipe image is built in this order:
 

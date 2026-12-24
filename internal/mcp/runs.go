@@ -494,6 +494,11 @@ func (o terminateObserver) TerminateThen(ctx context.Context, box *types.Box, th
 	})
 }
 
+// PersistsTo implements types.BoxStatePersister.
+func (o terminateObserver) PersistsTo(st types.Store) bool {
+	return types.PersistsTo(o.LifecycleClient, st)
+}
+
 type trackedLifecycle struct {
 	terminateObserver
 	store types.Store

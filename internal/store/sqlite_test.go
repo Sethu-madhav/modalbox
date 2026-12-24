@@ -161,7 +161,7 @@ func TestSQLiteStoreCRUD(t *testing.T) {
 
 	// UpdateBoxStatus updates status and last_active_at.
 	newActive := time.Date(2026, 7, 1, 12, 0, 0, 987654321, time.UTC)
-	if err := st.UpdateBoxStatus(ctx, "beta", types.StatusRunning, newActive); err != nil {
+	if err := st.UpdateBoxStatus(ctx, reloadedB, types.StatusRunning, newActive); err != nil {
 		t.Fatalf("UpdateBoxStatus(beta) error = %v", err)
 	}
 	reloadedB, err = st.GetBox(ctx, "beta")
@@ -171,7 +171,7 @@ func TestSQLiteStoreCRUD(t *testing.T) {
 	if reloadedB.Status != types.StatusRunning || !reloadedB.LastActiveAt.Equal(newActive) {
 		t.Fatalf("UpdateBoxStatus mismatch: status=%s lastActive=%v", reloadedB.Status, reloadedB.LastActiveAt)
 	}
-	if err := st.UpdateBoxStatus(ctx, "ghost", types.StatusPaused, newActive); !errors.Is(err, types.ErrBoxNotFound) {
+	if err := st.UpdateBoxStatus(ctx, missing, types.StatusPaused, newActive); !errors.Is(err, types.ErrBoxNotFound) {
 		t.Fatalf("UpdateBoxStatus(ghost) error = %v, want %v", err, types.ErrBoxNotFound)
 	}
 
@@ -373,7 +373,8 @@ func TestSQLiteStoreConcurrentAccess(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			name := fmt.Sprintf("box-%02d", id)
-			if err := st.CreateBox(ctx, sampleBox(name)); err != nil {
+			box := sampleBox(name)
+			if err := st.CreateBox(ctx, box); err != nil {
 				errCh <- fmt.Errorf("create %s: %w", name, err)
 				return
 			}
@@ -382,9 +383,10 @@ func TestSQLiteStoreConcurrentAccess(t *testing.T) {
 				if i%2 == 0 {
 					status = types.StatusRunning
 				}
-				if err := st.UpdateBoxStatus(ctx, name, status, time.Now().UTC()); err != nil {
+				if err := st.UpdateBoxStatus(ctx, box, status, time.Now().UTC()); err != nil {
 					errCh <- fmt.Errorf("update status %s: %w", name, err)
 				}
+				box.Status = status
 				if err := st.LogEvent(ctx, name, types.EventWoken, fmt.Sprintf("iter-%d", i)); err != nil {
 					errCh <- fmt.Errorf("log event %s: %w", name, err)
 				}

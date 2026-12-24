@@ -90,7 +90,7 @@ last state cannot be had; what changed after it is lost.`,
 				}
 				updated.LastActiveAt = time.Now().UTC()
 
-				if err := boxops.SaveWoken(ctx, st, before, updated); err != nil {
+				if err := boxops.SaveWoken(ctx, st, lifecycle, before, updated); err != nil {
 					return fmt.Errorf("update box state: %w", err)
 				}
 				_ = st.LogEvent(ctx, updated.Name, types.EventWoken, fmt.Sprintf("sandbox=%s", updated.SandboxID))

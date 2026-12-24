@@ -82,17 +82,15 @@ func (c *ModalClient) WakeFromOlderSnapshot(ctx context.Context, box *types.Box)
 	return c.ensureRunning(ctx, box, true)
 }
 
-// savePaused records that box's sandbox no longer runs.
+// savePaused records that box's sandbox no longer runs, even if ctx was
+// cancelled. If it cannot, the error says where the files of the box are.
 func (c *ModalClient) savePaused(ctx context.Context, box *types.Box) (*types.Box, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+	defer cancel()
 	box.Status = types.StatusPaused
-	if box.Name != "" {
-		c.recentBoxes.Store(box.Name, cachedBoxTransition{
-			prevSandboxID: box.SandboxID,
-			box:           cloneBox(box),
-		})
-	}
-	if err := c.persistBox(ctx, box); err != nil {
-		return nil, err
+	c.rememberBox(box)
+	if err := c.saveBox(ctx, box, box.SandboxID); err != nil {
+		return nil, types.PausedNotSavedError(box, err)
 	}
 	return box, nil
 }

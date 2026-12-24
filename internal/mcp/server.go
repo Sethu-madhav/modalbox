@@ -1018,7 +1018,7 @@ func (s *Server) toolWake(ctx context.Context, rawArgs json.RawMessage) toolCall
 		updated.Status = types.StatusRunning
 	}
 	updated.LastActiveAt = time.Now().UTC()
-	if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
+	if err := boxops.SaveWoken(ctx, s.store, s.lifecycle, before, updated); err != nil {
 		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err)), boxWarnings(updated))
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, "woken via mcp")
@@ -1053,14 +1053,9 @@ func (s *Server) toolPause(ctx context.Context, rawArgs json.RawMessage) toolCal
 		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp pause failed: %v", err))
 		return toolErrorResult(fmt.Sprintf("pause box %q: %v", name, err))
 	}
-	if updated == nil {
-		updated = box
-	}
-	if updated.Status == "" {
-		updated.Status = types.StatusPaused
-	}
-	if err := s.store.UpdateBox(ctx, updated); err != nil {
-		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err)), boxWarnings(updated))
+	paused := updated
+	if updated, err = boxops.SavePaused(ctx, s.store, s.lifecycle, box, updated); err != nil {
+		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", name, err)), boxWarnings(paused))
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventPaused, "paused via mcp")
 
@@ -1172,7 +1167,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		}
 		updated.LastActiveAt = time.Now().UTC()
 		warnings = boxWarnings(updated)
-		if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
+		if err := boxops.SaveWoken(ctx, s.store, s.lifecycle, before, updated); err != nil {
 			res := withWarnings(toolErrorResult(fmt.Sprintf("update woken box %q: %v", updated.Name, err)), warnings)
 			return nil, &res
 		}
@@ -1258,7 +1253,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		}
 	}
 
-	_ = s.store.UpdateBoxStatus(ctx, box.Name, box.Status, time.Now().UTC())
+	_ = s.store.UpdateBoxStatus(ctx, box, box.Status, time.Now().UTC())
 
 	return toolJSONResult(execOutput{
 		Box:      box.Name,
@@ -1308,10 +1303,11 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 		return toolErrorResult(fmt.Sprintf("refresh status for box %q: %v", name, err))
 	}
 	if liveStatus != "" && liveStatus != box.Status {
-		box.Status = liveStatus
-		if err := s.store.UpdateBoxStatus(ctx, box.Name, liveStatus, box.LastActiveAt); err != nil {
+		// After a conflict, the record is newer than liveStatus, and is read below.
+		if err := s.store.UpdateBoxStatus(ctx, box, liveStatus, box.LastActiveAt); err != nil && !errors.Is(err, types.ErrBoxConflict) {
 			return toolErrorResult(fmt.Sprintf("persist status for box %q: %v", name, err))
 		}
+		box.Status = liveStatus
 	}
 	// A refresh can also record a new snapshot for the box.
 	if latest, err := s.store.GetBox(ctx, name); err == nil {
