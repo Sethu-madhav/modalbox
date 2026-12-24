@@ -130,7 +130,8 @@ func newRunShowCmd() *cobra.Command {
 state. It doesn't contact Modal: the sandboxes are shown as the run left them.
 
 The output of the commands is saved too, per sandbox, or per item in a run with
-items. --logs prints everything, --sandbox and --item one of them.`,
+items. --logs prints everything, --sandbox and --item one of them. A sandbox that
+replaced a lost one is listed after it and has a log of its own.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, out := cmd.Context(), cmd.OutOrStdout()
@@ -400,9 +401,12 @@ func renderRunMetadata(w io.Writer, run *types.RunRecord) {
 func renderUnfinishedSandboxes(ctx context.Context, w io.Writer, st types.Store, run *types.RunRecord) {
 	tw := newSummaryTable(w)
 	fmt.Fprintln(tw, "NAME\tSANDBOX\tSTATUS")
-	for _, name := range batch.SandboxNames(run) {
+	known := batch.SandboxNames(run)
+	for _, name := range batch.PossibleSandboxNames(run) {
 		id, status := "-", "no box (not created yet, or removed)"
 		switch box, err := st.GetBox(ctx, name); {
+		case errors.Is(err, types.ErrBoxNotFound) && !slices.Contains(known, name):
+			continue // a replacement that was not needed, as far as we know
 		case err == nil:
 			id, status = box.SandboxID, string(box.Status)
 		case !errors.Is(err, types.ErrBoxNotFound):

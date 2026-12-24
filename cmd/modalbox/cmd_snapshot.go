@@ -141,6 +141,11 @@ func (t ttlSnapshots) PersistsTo(st types.Store) bool {
 	return types.PersistsTo(t.LifecycleClient, st)
 }
 
+// InspectTermination implements types.SandboxStatusInspector.
+func (t ttlSnapshots) InspectTermination(ctx context.Context, box *types.Box) (*types.TerminationInfo, error) {
+	return types.InspectTermination(ctx, t.LifecycleClient, box)
+}
+
 // parseSnapshotTTL parses --ttl: a Go duration or a number of days ("14d").
 // "" is 0, which means no expiry.
 func parseSnapshotTTL(raw string) (time.Duration, error) {

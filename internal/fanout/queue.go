@@ -22,8 +22,12 @@ type Attempt struct {
 	ExitCode   *int   `json:"exit_code,omitempty"`
 	Error      string `json:"error,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
-	// NotCounted marks an attempt that never started the command because the
-	// worker's sandbox failed; it does not use up a retry.
+	// TerminationReason is why the sandbox ended, if that is what ended the
+	// attempt (see types.TerminationReason).
+	TerminationReason string `json:"termination_reason,omitempty"`
+	// NotCounted marks an attempt that failed because of the worker's sandbox and
+	// not the item: the command never started, or Modal took the sandbox away. It
+	// does not use up a retry.
 	NotCounted bool `json:"not_counted,omitempty"`
 }
 
@@ -179,9 +183,11 @@ func (q *Queue) otherCouldTake(it *Item, worker string) bool {
 }
 
 // mayComeBack reports whether an item in flight could become pending again: by
-// failing with retries left, or by Release, which happens only before its command
-// has started. A worker waiting for the latter costs little, because commands
-// start within seconds, or a sandbox that cannot start one is given up.
+// failing with retries left, or by Release before its command has started. A worker
+// waiting for the latter costs little, because commands start within seconds, or a
+// sandbox that cannot start one is given up. A started item can be released too, if
+// Modal takes its sandbox away. Nobody waits for that, because it would keep every
+// idle sandbox billed until the last command ends; the lost sandbox is replaced.
 func (q *Queue) mayComeBack() bool {
 	for it, started := range q.inFlight {
 		if !started || it.failures < q.retries {
@@ -192,7 +198,7 @@ func (q *Queue) mayComeBack() bool {
 }
 
 // Started tells the queue that the command of an item taken with Next is
-// running, so that nobody waits for the item to be released any more.
+// running, so that nobody waits for the item to be released any more (it still can be).
 func (q *Queue) Started(it *Item) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -242,9 +248,18 @@ func (q *Queue) Snapshot(it *Item) Item {
 	}
 }
 
+// Pending reports whether an item is waiting for a worker.
+func (q *Queue) Pending() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.pending) > 0 && !q.stopped
+}
+
 // Release returns an item to the front of the queue without using up a retry,
-// for an attempt that never started because the worker's sandbox failed. The
-// attempt is recorded with NotCounted set.
+// for an attempt that never started because the worker's sandbox failed, or that
+// was cut short because Modal took the sandbox away. The attempt is recorded with
+// NotCounted set. The caller must not take items on that sandbox again, or the
+// item could be tried for ever.
 func (q *Queue) Release(it *Item, a Attempt) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

@@ -337,3 +337,112 @@ func TestRunIDsInTheHistoryAreNotReused(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// The history has the sandboxes that were lost, why, and what replaced them.
+func TestHistoryOfLostSandboxes(t *testing.T) {
+	run := func(t *testing.T, f *lostFake, opts Options) (*types.RunRecord, []*types.RunItemRecord) {
+		t.Helper()
+		st := forkStore(t)
+		deps := lostDeps(st, f, io.Discard)
+		deps.NewRunID = func() (string, error) { return "r1", nil }
+		deps.RunsDir = filepath.Join(t.TempDir(), "runs")
+		opts.Command = []string{"work"}
+		if _, err := Run(context.Background(), deps, opts); err != nil {
+			t.Fatal(err)
+		}
+		rec, items := mustGetRun(t, st.(types.RunStore))
+		var saved Result
+		if err := json.Unmarshal([]byte(rec.ResultJSON), &saved); err != nil {
+			t.Fatal(err)
+		}
+		if a, b := saved.Sandboxes[0], saved.Sandboxes[1]; a.TerminationReason != "preempted" || a.ReplacedBy != "run-r1-0-r1" || b.Name != a.ReplacedBy || b.Replaces != "run-r1-0" || b.TerminationReason != "" {
+			t.Errorf("saved sandboxes = %+v, %+v", a, b)
+		}
+		return rec, items
+	}
+
+	t.Run("per sandbox", func(t *testing.T) {
+		f := newLostFake()
+		f.command = func(_ context.Context, box string, _ map[string]string) (int, error) {
+			if box == "run-r1-0" {
+				return f.lose(box, types.TerminationPreempted)
+			}
+			return 0, nil
+		}
+		rec, _ := run(t, f, Options{Count: 2})
+		names := []string{"run-r1-0", "run-r1-0-r1", "run-r1-1"}
+		if got := SandboxNames(rec); rec.SandboxesCount != 2 || !slices.Equal(got, names) {
+			t.Errorf("names = %v of %d", got, rec.SandboxesCount)
+		}
+		for i, name := range names {
+			want := "output from " + name + "\n"
+			if i == 0 {
+				want += "=== the sandbox has ended: preempted ===\n"
+			}
+			if log := mustRead(t, rec.LogDir, SandboxLogFile(name)); log != want {
+				t.Errorf("log of %s = %q, want %q", name, log, want)
+			}
+		}
+		withoutLogs := *rec
+		withoutLogs.LogDir = ""
+		if got := SandboxNames(&withoutLogs); !slices.Equal(got, names) {
+			t.Errorf("names without logs = %v", got)
+		}
+		// If modalbox had been killed, the logs would tell which replacements ran.
+		rec.ResultJSON = ""
+		if got := SandboxNames(rec); !slices.Equal(got, names) {
+			t.Errorf("names without a result = %v", got)
+		}
+	})
+
+	t.Run("items", func(t *testing.T) {
+		f := newLostFake()
+		f.command = func(_ context.Context, box string, _ map[string]string) (int, error) {
+			if box == "run-r1-0" {
+				return f.lose(box, types.TerminationPreempted)
+			}
+			return 0, nil
+		}
+		rec, items := run(t, f, Options{Count: 1, Items: []string{"a"}})
+		if it := items[0]; it.Status != fanout.ItemDone || !strings.Contains(it.AttemptsJSON, `"termination_reason":"preempted"`) || !strings.Contains(it.AttemptsJSON, `"sandbox":"run-r1-0-r1"`) {
+			t.Errorf("item = %+v", it)
+		}
+		want := "=== attempt 1 on run-r1-0 ===\noutput from run-r1-0\n=== the sandbox has ended: preempted ===\n" +
+			"=== attempt 2 on run-r1-0-r1 ===\noutput from run-r1-0-r1\n"
+		if log := mustRead(t, rec.LogDir, items[0].LogFile); log != want {
+			t.Errorf("log = %q, want %q", log, want)
+		}
+	})
+}
+
+// While a lost sandbox is being replaced, its item is on record as waiting, with
+// the reason: modalbox may be killed before the replacement is there.
+func TestHistoryOfAReleasedItem(t *testing.T) {
+	st := forkStore(t)
+	f := newLostFake()
+	var seen []types.RunItemRecord
+	f.onCreate = func(ctx context.Context, name string) error {
+		if name != "run-r1-0-r1" {
+			return nil
+		}
+		items, err := st.(types.RunStore).ListRunItems(ctx, "r1")
+		for _, it := range items {
+			seen = append(seen, *it)
+		}
+		return err
+	}
+	f.command = func(_ context.Context, box string, _ map[string]string) (int, error) {
+		if box == "run-r1-0" {
+			return f.lose(box, types.TerminationPreempted)
+		}
+		return 0, nil
+	}
+	deps := lostDeps(st, f, io.Discard)
+	deps.NewRunID = func() (string, error) { return "r1", nil }
+	if _, err := Run(context.Background(), deps, Options{Count: 1, Items: []string{"a"}, Command: []string{"work"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0].Status != fanout.ItemPending || !strings.Contains(seen[0].AttemptsJSON, `"termination_reason":"preempted"`) {
+		t.Errorf("items during the replacement = %+v", seen)
+	}
+}

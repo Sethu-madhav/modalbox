@@ -48,6 +48,8 @@ type sandboxHandle interface {
 	ExperimentalPause(ctx context.Context) error
 	ExperimentalResume(ctx context.Context) error
 	Poll(ctx context.Context) (*int, error)
+	// Status returns a modal.InvalidError for persistent sandboxes.
+	Status(ctx context.Context) (*modal.SandboxStatus, error)
 	Terminate(ctx context.Context, wait bool) (int, error)
 	Tunnels(ctx context.Context, timeout time.Duration) (map[int]string, error)
 	// SnapshotFilesystem takes an image that Modal deletes after ttl, or never
@@ -218,6 +220,10 @@ func (s *modalSDKSandbox) ExperimentalResume(ctx context.Context) error {
 
 func (s *modalSDKSandbox) Poll(ctx context.Context) (*int, error) {
 	return s.sb.Poll(ctx, nil)
+}
+
+func (s *modalSDKSandbox) Status(ctx context.Context) (*modal.SandboxStatus, error) {
+	return s.sb.Status(ctx, nil)
 }
 
 func (s *modalSDKSandbox) Terminate(ctx context.Context, wait bool) (int, error) {

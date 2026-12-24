@@ -169,6 +169,48 @@ func TestRunHistoryCommands(t *testing.T) {
 	}
 }
 
+// preempting is a Modal that takes the first sandbox of each run away.
+type preempting struct{ *runFakeLifecycle }
+
+func (preempting) InspectTermination(_ context.Context, b *types.Box) (*types.TerminationInfo, error) {
+	if strings.HasSuffix(b.Name, "1-0") {
+		return &types.TerminationInfo{Terminated: true, Reason: types.TerminationPreempted, RawReason: "preempted"}, nil
+	}
+	return &types.TerminationInfo{}, nil
+}
+
+func TestRunHistoryShowsReplacements(t *testing.T) {
+	h, deps := historyHarness(t)
+	killed := `echo "from $MODALBOX_RUN_NAME"; case $MODALBOX_RUN_NAME in *1-0) exit 137;; esac`
+	for id, opts := range map[string]runOptions{"aaa111": {Count: 2}, "bbb111": {Count: 1, Items: []string{"x"}}} {
+		d := deps(id)
+		d.Lifecycle = preempting{h.lc}
+		opts.Command = []string{"sh", "-c", killed}
+		if err := runRun(context.Background(), d, opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const ended = "=== the sandbox has ended: preempted ===\n"
+	for _, tc := range []struct{ args, want string }{
+		{"aaa111", `(?s)run-aaa111-0 +\S+ +removed +preempted; replaced by run-aaa111-0-r1 .*\nrun-aaa111-0-r1 +\S+ +removed +0 .*\nrun-aaa111-1 +\S+ +removed +0 `},
+		{"aaa111 --logs", "(?s)==> sandboxes/run-aaa111-0.log <==\nfrom run-aaa111-0\n" + ended + "\n==> sandboxes/run-aaa111-0-r1.log <==\nfrom run-aaa111-0-r1\n\n==> sandboxes/run-aaa111-1.log <=="},
+		{"aaa111 --sandbox run-aaa111-0", "^from run-aaa111-0\n" + ended + "$"},
+		{"aaa111 --sandbox run-aaa111-0-r1", "^from run-aaa111-0-r1\n$"},
+		{"aaa111 --json", `(?s)"termination_reason": "preempted",\s+"replaced_by": "run-aaa111-0-r1".*"replaces": "run-aaa111-0"`},
+		{"bbb111", `(?s)run-bbb111-0 +\S+ +removed +0 done, 0 failed \(preempted; replaced by run-bbb111-0-r1\).*0 +x +done +0 +2 +run-bbb111-0-r1`},
+		{"bbb111 --item 0", "^=== attempt 1 on run-bbb111-0 ===\nfrom run-bbb111-0\n" + ended + "=== attempt 2 on run-bbb111-0-r1 ===\nfrom run-bbb111-0-r1\n$"},
+	} {
+		out, err := runCLI(append([]string{"run", "show"}, strings.Fields(tc.args)...)...)
+		if err != nil {
+			t.Errorf("%s: %v", tc.args, err)
+		}
+		requireOutput(t, out, tc.want)
+	}
+	if _, err := runCLI("run", "show", "aaa111", "--sandbox", "run-aaa111-0-r2"); err == nil || !strings.Contains(err.Error(), "it has run-aaa111-0, run-aaa111-0-r1, run-aaa111-1") {
+		t.Errorf("a sandbox that was not created: %v", err)
+	}
+}
+
 // A run that was killed has no result, and its items tell how far it got.
 func TestShowARunWithoutAnEnd(t *testing.T) {
 	isolateState(t)
@@ -191,6 +233,10 @@ func TestShowARunWithoutAnEnd(t *testing.T) {
 	if err := st.CreateBox(ctx, &types.Box{Name: "job-aaa111-1", SandboxID: "sb-left", Status: types.StatusRunning}); err != nil {
 		t.Fatal(err)
 	}
+	// It was killed while a replacement worked, which is still billed.
+	if err := st.CreateBox(ctx, &types.Box{Name: "job-aaa111-0-r1", SandboxID: "sb-new", Status: types.StatusRunning}); err != nil {
+		t.Fatal(err)
+	}
 	out, err := runCLI("run", "ls")
 	if err != nil {
 		t.Fatal(err)
@@ -199,8 +245,11 @@ func TestShowARunWithoutAnEnd(t *testing.T) {
 	if out, err = runCLI("run", "show", "aaa111"); err != nil {
 		t.Fatal(err)
 	}
-	requireOutput(t, out, `Status: +running \(modalbox is still working on it, or was ended`, `job-aaa111-0 +- +no box`, `job-aaa111-1 +sb-left +running`,
+	requireOutput(t, out, `Status: +running \(modalbox is still working on it, or was ended`, `job-aaa111-0 +- +no box`, `job-aaa111-0-r1 +sb-new +running`, `job-aaa111-1 +sb-left +running`,
 		`0 +a +done +0 +1 +job-aaa111-0 +1.5s`, `2 +c +collecting`, `item #1: collect failed \(stream reset\)`)
+	if strings.Contains(out, "-r2") {
+		t.Errorf("a replacement that was never created is shown:\n%s", out)
+	}
 	if _, err := runCLI("run", "show", "aaa111", "--logs"); err == nil || !strings.Contains(err.Error(), "no logs of run aaa111 were saved") {
 		t.Errorf("--logs: %v", err)
 	}

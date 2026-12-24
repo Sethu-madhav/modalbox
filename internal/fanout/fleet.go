@@ -74,6 +74,8 @@ type Member struct {
 	// Unsaved is set when results could not be copied and are only in the
 	// sandbox. --after then pauses it instead of removing it.
 	Unsaved *Unsaved
+	// Lost is set by MarkLost: the sandbox has ended without modalbox ending it.
+	Lost bool
 	// LostOutput replaces Unsaved if the sandbox was removed all the same.
 	LostOutput *Unsaved
 
@@ -87,6 +89,20 @@ func NewMember(index int, name string, opts types.CreateOpts) *Member {
 
 // Created reports whether the member's sandbox was created and recorded.
 func (m *Member) Created() bool { return m.Box != nil }
+
+// MarkLost records that Modal reports the sandbox as ended. It is not billed any
+// more, but its record is still there, and Modal may have saved its disk: --after
+// then removes the one or adopts the other.
+func (m *Member) MarkLost(now time.Time) {
+	m.Lost = true
+	m.markEnded(now)
+}
+
+func (m *Member) markEnded(now time.Time) {
+	if m.EndedAt.IsZero() {
+		m.EndedAt = now
+	}
+}
 
 // Deps are the collaborators a Fleet needs; tests substitute fakes.
 type Deps struct {
@@ -113,7 +129,7 @@ type Deps struct {
 type Fleet struct {
 	Deps
 	Console  *Console
-	Members  []*Member
+	Members  []*Member // AddReplacement appends to it while Create is running
 	Parallel int
 
 	// Noun is the plural, capitalized name used in leftover messages
@@ -136,6 +152,32 @@ type Fleet struct {
 	// ReportKept lists members left running by --after keep, with the
 	// command that removes them, even when the run was not interrupted.
 	ReportKept bool
+
+	mu       sync.Mutex // guards Members
+	semOnce  sync.Once
+	creating chan struct{} // limits creates to Parallel
+}
+
+func (f *Fleet) members() []*Member {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Members[:len(f.Members):len(f.Members)]
+}
+
+// createSlots is the semaphore that every create of the fleet goes through.
+func (f *Fleet) createSlots() chan struct{} {
+	f.semOnce.Do(func() { f.creating = make(chan struct{}, max(f.Parallel, 1)) })
+	return f.creating
+}
+
+// createContext is ctx for creates: with InterruptGrace it ends that much later.
+func (f *Fleet) createContext(ctx context.Context) (createCtx context.Context, stop func()) {
+	if f.InterruptGrace <= 0 {
+		return ctx, func() {}
+	}
+	createCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopTimer := context.AfterFunc(ctx, func() { time.AfterFunc(f.InterruptGrace, cancel) })
+	return createCtx, func() { stopTimer(); cancel() }
 }
 
 func (f *Fleet) afterTimeout(after string) time.Duration {
@@ -156,40 +198,48 @@ func (f *Fleet) afterTimeout(after string) time.Duration {
 // sandboxes while later ones are still being created; Create returns after
 // every create and every ready call has finished.
 func (f *Fleet) Create(ctx context.Context, ready func(m *Member)) {
-	createCtx := ctx
-	if f.InterruptGrace > 0 {
-		var cancel context.CancelFunc
-		createCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
-		defer cancel()
-		grace := f.InterruptGrace
-		stop := context.AfterFunc(ctx, func() { time.AfterFunc(grace, cancel) })
-		defer stop()
-	}
-
-	parallel := max(f.Parallel, 1)
-	sem := make(chan struct{}, parallel)
+	createCtx, stop := f.createContext(ctx)
+	defer stop()
 	var wg sync.WaitGroup
-	for _, m := range f.Members {
+	for _, m := range f.members() {
 		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				m.CreateError = ErrNotStarted
-				return
-			}
-			if ctx.Err() != nil {
-				<-sem
-				m.CreateError = ErrNotStarted
-				return
-			}
-			f.createOne(ctx, createCtx, m)
-			<-sem
+			f.createLimited(ctx, createCtx, m)
 			if ready != nil && m.Created() {
 				ready(m)
 			}
 		})
 	}
 	wg.Wait()
+}
+
+// AddReplacement adds m to the fleet and creates its sandbox like Create does,
+// but returns as soon as that is done or has failed (see m.Created). It is for a
+// sandbox that Modal took away, and is called from Create's ready.
+func (f *Fleet) AddReplacement(ctx context.Context, m *Member) {
+	f.mu.Lock()
+	f.Members = append(f.Members, m)
+	f.mu.Unlock()
+	createCtx, stop := f.createContext(ctx)
+	defer stop()
+	f.createLimited(ctx, createCtx, m)
+}
+
+// createLimited is createOne with at most f.Parallel at a time. Once ctx is done
+// it starts no more.
+func (f *Fleet) createLimited(ctx, createCtx context.Context, m *Member) {
+	sem := f.createSlots()
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		m.CreateError = ErrNotStarted
+		return
+	}
+	defer func() { <-sem }()
+	if ctx.Err() != nil {
+		m.CreateError = ErrNotStarted
+		return
+	}
+	f.createOne(ctx, createCtx, m)
 }
 
 func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
@@ -251,11 +301,13 @@ func (f *Fleet) createOne(ctx, createCtx context.Context, m *Member) {
 // the sandboxes instead of leaving them billing.
 //
 // A member with Unsaved results is paused instead of removed, and the user is
-// told where its results are.
+// told where its results are. A Lost member cannot be kept running: it is paused,
+// which only records the disk that Modal saved when it ended, or, if there is
+// none, removed, because then nothing is left of it.
 func (f *Fleet) ApplyAfter(ctx context.Context, after string) {
 	sem := make(chan struct{}, max(f.Parallel, 1))
 	var wg sync.WaitGroup
-	for _, m := range f.Members {
+	for _, m := range f.members() {
 		if !m.needsAfter(after) {
 			continue
 		}
@@ -284,24 +336,37 @@ func (f *Fleet) ApplyAfterOne(ctx context.Context, m *Member, after string) {
 }
 
 func (m *Member) needsAfter(after string) bool {
-	return m.Created() && !m.afterDone && (after != AfterKeep || m.Unsaved != nil)
+	return m.Created() && !m.afterDone && (after != AfterKeep || m.Unsaved != nil || m.Lost)
 }
 
 func (f *Fleet) applyAfter(ctx context.Context, m *Member, after string) {
 	m.afterDone = true
 	u := m.Unsaved
+	action := after
+	if u != nil {
+		action = AfterUnsaved(after)
+	}
+	if m.Lost && action == AfterKeep {
+		action = AfterPause
+	}
 	if u == nil {
-		f.end(ctx, m, after)
+		f.end(ctx, m, action)
 		return
 	}
 	f.Live.Hold(m.Name, u)
-	action := AfterUnsaved(after)
-	if action == AfterPause {
+	switch {
+	case m.Lost:
+		f.Console.Progressf("[%s] the sandbox has ended with the only copy of %s; looking for the disk that Modal saved", m.Name, u.what())
+	case action == AfterPause:
 		f.Console.Progressf("[%s] pausing the sandbox, because it has the only copy of %s. Saving a large disk can take many minutes.", m.Name, u.what())
 	}
 	f.end(ctx, m, action)
 	if m.Status == StateRemoved {
 		m.Unsaved, m.LostOutput = nil, u
+		if m.Lost {
+			f.Console.Progressf("[%s] %s is lost: Modal has no snapshot of the sandbox's disk", m.Name, u.what())
+			return
+		}
 		f.Console.Progressf("[%s] %s is lost: the sandbox was removed before it could be paused", m.Name, u.what())
 		return
 	}
@@ -317,8 +382,16 @@ func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 		f.Live.set(m.Name, doingPause)
 		updated, err := f.Pause(actx, m.Box)
 		if errors.Is(err, ErrAlreadyRemoved) {
-			m.Status, m.EndedAt = StateRemoved, time.Now()
+			m.Status = StateRemoved
+			m.markEnded(time.Now())
 			f.Live.ended(m.Name)
+			return
+		}
+		if m.Lost && errors.Is(err, types.ErrSandboxStopped) {
+			// Modal certainly has no snapshot, so the record leads to nothing.
+			f.Console.Progressf("[%s] cannot be paused, because Modal has no snapshot of its disk; removing its record", m.Name)
+			f.Live.Release(m.Name)
+			f.end(ctx, m, AfterRm)
 			return
 		}
 		if err != nil {
@@ -336,7 +409,7 @@ func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 		}
 		f.Live.ended(m.Name)
 		m.Status = StatePaused
-		m.EndedAt = time.Now()
+		m.markEnded(time.Now())
 		f.Console.Progressf("[%s] paused ($0/hr)", m.Name)
 	case AfterRm:
 		f.Live.set(m.Name, doingRemove)
@@ -349,7 +422,7 @@ func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 		}
 		f.Live.ended(m.Name)
 		m.Status = StateRemoved
-		m.EndedAt = time.Now()
+		m.markEnded(time.Now())
 		f.Console.Progressf("[%s] removed", m.Name)
 	}
 }
@@ -359,7 +432,7 @@ func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 // the run was interrupted or (with ReportKept) kept on purpose.
 func (f *Fleet) LeftoverNames(interrupted bool, after string) []string {
 	var running []string
-	for _, m := range f.Members {
+	for _, m := range f.members() {
 		switch m.Status {
 		case StatePauseFailed, StateRmFailed:
 			running = append(running, m.Name)
@@ -378,7 +451,7 @@ func (f *Fleet) LeftoverNames(interrupted bool, after string) []string {
 func (f *Fleet) ReportLeftovers(interrupted bool, after string) {
 	running := f.LeftoverNames(interrupted, after)
 	var orphaned []string
-	for _, m := range f.Members {
+	for _, m := range f.members() {
 		if interrupted && m.InterruptedEarly && !m.LeftRunning {
 			orphaned = append(orphaned, m.Name)
 		}
@@ -390,7 +463,7 @@ func (f *Fleet) ReportLeftovers(interrupted bool, after string) {
 			f.Console.Progressf("  modalbox rm %s", name)
 		}
 	}
-	for _, m := range f.Members {
+	for _, m := range f.members() {
 		if m.LeftRunning {
 			f.Console.Progressf("[%s] %s", m.Name, m.CreateError)
 		}

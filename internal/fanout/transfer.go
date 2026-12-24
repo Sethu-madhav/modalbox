@@ -123,6 +123,11 @@ func unsavedState(m *Member) string {
 	switch m.Status {
 	case StatePaused:
 		return "paused ($0/hr)"
+	}
+	if m.Lost {
+		return "not running any more, but could not be recorded as paused, so whether Modal saved its disk is not known"
+	}
+	switch m.Status {
 	case StatePauseFailed:
 		return "still running and billed, because pausing it failed; its disk is lost when it ends"
 	default:
@@ -137,6 +142,9 @@ func (u *Unsaved) Problem(m *Member) string {
 
 // LostProblem is Problem for results that are gone.
 func (u *Unsaved) LostProblem(m *Member) string {
+	if m.Lost {
+		return fmt.Sprintf("%s: %s is lost, because the sandbox ended before it was copied and Modal has no snapshot of its disk", m.Name, u.what())
+	}
 	return fmt.Sprintf("%s: %s is lost, because the sandbox was removed before it was copied", m.Name, u.what())
 }
 

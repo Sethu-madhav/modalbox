@@ -511,6 +511,12 @@ func (o terminateObserver) PersistsTo(st types.Store) bool {
 	return types.PersistsTo(o.LifecycleClient, st)
 }
 
+// InspectTermination implements types.SandboxStatusInspector. It returns nil if
+// the client inside does not.
+func (o terminateObserver) InspectTermination(ctx context.Context, box *types.Box) (*types.TerminationInfo, error) {
+	return types.InspectTermination(ctx, o.LifecycleClient, box)
+}
+
 type trackedLifecycle struct {
 	terminateObserver
 	store types.Store
@@ -649,7 +655,11 @@ func (t *boxTracker) pauseToKeep(ctx context.Context, box *types.Box) (*types.Bo
 		return updated, nil
 	}
 	t.mu.Lock()
-	b.pauseFailed = true
+	if errors.Is(err, types.ErrSandboxStopped) {
+		b.keep = false // it has ended, and there is no disk to keep
+	} else {
+		b.pauseFailed = true
+	}
 	t.mu.Unlock()
 	if b.removeErr != nil {
 		err = fmt.Errorf("%w (the sandbox may be gone: the stopping server had tried to remove it: %w)", err, b.removeErr)

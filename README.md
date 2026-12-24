@@ -20,7 +20,7 @@ modalbox run --from ml --gpu L4 -n 4 --collect ./out -- \
 
 ## When to use this, and when to use Modal Functions
 
-If the work is only a batch function, use [Modal Functions](https://modal.com/docs/guide). They queue inputs, scale, and retry on Modal's side, and nothing depends on your machine staying connected. In `modalbox run` the local process holds the queue and does the retries, and a run has at most 16 sandboxes.
+If the work is only a batch function, use [Modal Functions](https://modal.com/docs/guide). They queue inputs, scale, and retry on Modal's side, and nothing depends on your machine staying connected. In `modalbox run` the local process holds the queue and does the retries, and a run has at most 16 sandboxes at a time.
 
 Sandboxes are useful when:
 
@@ -77,6 +77,7 @@ modalbox run --from ml --gpu L4,A10G,A100 -n 3 --items images.txt --retries 1 \
 - **Command.** It runs as user `dev` in `/home/dev/workspace` (`--workdir`). It sees `MODALBOX_RUN_ID`, `_INDEX`, `_COUNT` and `_NAME`, `MODALBOX_INPUT`, `MODALBOX_OUTPUT`, and with items `MODALBOX_ITEM` and `MODALBOX_ITEM_INDEX`. `--timeout 30m` limits each command, in whole seconds.
 - **Outputs.** `--collect DIR` copies `/home/dev/outputs` (`--output`) to `DIR/<run id>/<sandbox>/`, or to one directory per item. Failed commands are collected too; interrupted ones are not. modalbox empties the output directory before the work and before each item, so it can't be on a Volume. **Without `--collect`, outputs are deleted with the sandbox.**
 - **Output that can't be copied.** A broken transfer is tried up to three times. If the output still can't be copied, the sandbox is paused instead of removed and takes no more items. The summary lists it with the command that copies its output. That command wakes the sandbox, which is billed until you pause or remove it. The same happens when a run is interrupted: if a command had finished but its output wasn't completely copied, its sandbox is paused. Output of commands that were still running is lost, unless you chose `--after pause` or `keep`.
+- **Sandboxes that end early.** If Modal takes a sandbox away (preemption, a platform error, a host short of memory), modalbox creates another one, copies the inputs again and runs the interrupted work again from the start: the item, without using a retry, or the whole command with the same `MODALBOX_RUN_INDEX`. This happens at most twice per sandbox. **Each replacement is billed and has a full `--max-runtime` of its own**, and it is called `<name>-r1` or `-r2`. An item that runs out of memory counts as failed, and only the other items go on in a new sandbox. A sandbox that hits `--max-runtime`, a spend limit or its idle timeout is not replaced. The summary and `--json` (`termination_reason`, `replaced_by`) say why a sandbox ended. Modal gives no reason for persistent `sx-` sandboxes, so those are never replaced.
 - **Inputs.** `--input LOCAL[:REMOTE]` copies a file or directory into every sandbox over the exec channel, which is [slow for large data](#upload-speed). Without `REMOTE` it goes to `/home/dev/inputs/<name>`, or into the recipe's `batch.input_dir`; the command finds that directory in `MODALBOX_INPUT`. The input and output directories can't overlap, because the output directory is emptied. Put model weights and big datasets on a Modal Volume (`--volume NAME:/path`).
 - **Result.** The exit status is 0 only if everything succeeded. `--json` prints the summary as JSON.
 
@@ -91,7 +92,7 @@ modalbox run show <run id> --logs            # progress lines, then the output o
 modalbox run show <run id> --item 3          # one item, all attempts; --sandbox NAME in runs without items
 ```
 
-Both commands read local state and need no Modal credentials. A run is on record from the moment its sandboxes are about to be created, and each item is saved as it finishes, so the history also shows how far an interrupted run got. If modalbox was killed, its run stays `running`, and `run show` lists the sandboxes that are still in `modalbox ls`. An item whose output couldn't be copied counts as failed.
+Both commands read local state and need no Modal credentials. A run is on record from the moment its sandboxes are about to be created, and each item is saved as it finishes, so the history also shows how far an interrupted run got. If modalbox was killed, its run stays `running`, and `run show` lists the sandboxes that are still in `modalbox ls`, replacements included. If a sandbox was lost, `run show` says why and what replaced it, and the log of its command ends with the reason. An item whose output couldn't be copied counts as failed.
 
 The logs are in `~/.modalbox/runs/<run id>/`, readable only by you. **Commands, items and output are saved as they are, so a secret in one of them is saved too.** Of `--env-file`, only the path is recorded. modalbox never deletes logs; you can remove a run's directory yourself, and `run show` then works without `--logs`.
 
@@ -112,7 +113,7 @@ modalbox cost --since 72h                    # per box; at most 168h back
 modalbox cost --by tag team                  # per value of a tag set with --tag team=...
 ```
 
-The estimate leaves out CPU and memory used above the profile's floor. How soon usage appears in Modal's stats is not documented, so a run that just ended may be missing.
+The estimate covers sandboxes that were lost and their replacements. It leaves out CPU and memory used above the profile's floor. How soon usage appears in Modal's stats is not documented, so a run that just ended may be missing.
 
 ## Recipes
 
@@ -197,6 +198,7 @@ On 2026-12-24 the `lite`, `dev` (VM and gVisor) and `gpu` (T4) images were built
 - **`reap --yes`, `snapshot prune --delete`, the MCP run tools, and runs with many sandboxes** have unit tests with fakes but have not run against Modal.
 - **Idle timeout during a long command.** GPU boxes have an idle timeout of 5 to 10 minutes. [Modal's documentation](https://modal.com/docs/guide/sandbox-lifecycle) says a sandbox is active while a command started with `exec` runs, which is how modalbox starts yours. One T4 sandbox with a 5-minute timeout did run a silent 7.5-minute command to its end. Work that you leave in the background after the command has ended does not count. `dev` and `lite` boxes were not tested.
 - **Snapshots of large disks.** modalbox allows 20 minutes for a snapshot. How long a box with many gigabytes installed takes has not been measured. Keep model weights on a Volume.
+- **Replacing lost sandboxes.** That Modal reports why a sandbox ended comes from the source of its SDK. No preemption, out-of-memory kill or replacement has been seen on Modal yet.
 - **Expired images.** How Modal reports a snapshot that has expired, as opposed to one that was deleted, has not been observed.
 
 ## Devboxes

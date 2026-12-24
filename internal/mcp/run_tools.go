@@ -76,6 +76,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 				"THIS COSTS MONEY: every sandbox, with its GPU, is billed by Modal from creation to removal. Call with dry_run: true first; it checks the arguments and returns the machine, the count, the list-price estimate and whether the recipe must first be prepared (one more billed sandbox, once), and creates nothing.\n" +
 				"Returns at once with a run_id; follow it with modalbox_run_status and stop it with modalbox_run_cancel. The run does not depend on this request, but it does depend on this server: when the client disconnects or the server stops, the run is cancelled as with modalbox_run_cancel. If the server is killed outright, Modal ends each gpu sandbox after max_runtime_secs, and pauses dev and lite ones, which `modalbox rm` removes. " +
 				fmt.Sprintf("At most %d runs and %d sandboxes at a time.\n", maxActiveRuns, maxActiveSandboxes) +
+				fmt.Sprintf("If Modal takes a sandbox away (preemption, platform error), its work is run again from the start in a new one, which has max_runtime_secs of its own and is billed too: at most %d in place of each. The estimates leave that out.\n", batch.MaxReplacementsPerSlot) +
 				"The command gets MODALBOX_INPUT (where inputs are placed), MODALBOX_OUTPUT (write results there), MODALBOX_RUN_INDEX and MODALBOX_RUN_COUNT (to split the work), and with items MODALBOX_ITEM and MODALBOX_ITEM_INDEX.\n" +
 				"Local paths (recipe file, inputs, env_file, collect_dir) must be absolute and, after resolving symlinks, inside a directory this server allows. " + dirs +
 				" Outputs only ever go into a new directory collect_dir/<run_id>; no existing file is changed. " +
@@ -466,6 +467,10 @@ type sandboxView struct {
 	Note        string  `json:"note,omitempty"`
 	RunningSecs int     `json:"running_secs"`
 	EstUSD      float64 `json:"est_usd"`
+	// TerminationReason is set if Modal ended the sandbox, and ReplacedBy if
+	// another one was then created in its place.
+	TerminationReason string `json:"termination_reason,omitempty"`
+	ReplacedBy        string `json:"replaced_by,omitempty"`
 	// UnsavedOutput is set when outputs could not be copied; the sandbox was
 	// then paused instead of removed.
 	UnsavedOutput *fanout.Unsaved `json:"unsaved_output,omitempty"`
@@ -497,6 +502,7 @@ func newSandboxView(s *batch.Sandbox, now time.Time) sandboxView {
 	v := liveSandboxView(s.Member, now)
 	v.ExitCode, v.ItemsDone, v.ItemsFailed, v.Output, v.Note = s.ExitCode, s.ItemsDone, s.ItemsFailed, s.Output, clip(s.CollectNote, 300)
 	v.UnsavedOutput = s.Unsaved
+	v.TerminationReason, v.ReplacedBy = s.TerminationReason, s.ReplacedBy
 	after := "remove"
 	if s.Unsaved != nil {
 		after = "pause"

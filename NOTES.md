@@ -63,6 +63,16 @@ For an `sx-` sandbox, `Poll` returns `(nil, nil)` both when it is running and wh
 
 Pausing is not an exit. Only termination produces an exit snapshot (SDK).
 
+### Why a sandbox ended
+
+`Sandbox.Status` returns a state, and for a sandbox that is ending or has ended a `TerminationReason` such as `preempted`, `memory_limit` or `timeout`, with an exit code and a message if there are any (SDK, all of this section unless marked otherwise). `core.ModalClient.InspectTermination` turns it into a `types.TerminationInfo`. We have not seen any of these reasons on Modal yet.
+
+- **Persistent (`sx-`) sandboxes have no status.** The call returns `InvalidError: Status isn't supported for persistent Sandboxes yet.` `InspectTermination` returns nil for them without asking, and nil means "not known", not "running". V1 (all GPU boxes) and V2 sandboxes have one.
+- **Go by the state, not by `IsRunning`.** `IsRunning` is still true while a sandbox is `terminating`, when the reason is already there, and it is false for one that is not scheduled yet.
+- `TerminationReason` is the closest reason that the SDK knows, and `TerminationReasonName` what the server said. A reason that we don't know is `unknown` and never leads to a replacement.
+- `memory_contention` is both an out-of-memory error and the platform's doing: the sandbox used more than it had requested while its host was short of memory.
+- **An exec in a sandbox whose host is gone may never return.** `ContainerProcess.Wait` retries `Unavailable` for ever if the command has no time limit. Whether that happens after a preemption is unknown. `runner.watch` in `internal/batch/ended.go` therefore asks for the status every 30 seconds while a sandbox works, and gives up on the exec one interval after Modal has said that the sandbox is ending.
+
 ## 4. Snapshot-backed boxes
 
 These are all GPU boxes, and `dev` and `lite` boxes after the fallback. The SDK creates GPU sandboxes on the V1 backend only. `gpu` with `runtime=vm` is rejected in profile validation.
@@ -116,7 +126,7 @@ Several modalbox processes often run at once; desktop clients start one `ssh-pro
 - **Removing.** `boxops.Remove` and `ForceRemove` delete the record while `<box>` is still locked, through the optional interface `types.BoxRemover`. A wake that gets the lock afterwards finds no record and fails, instead of starting a sandbox that nothing points at.
 - **Who saves a box.** `core.ModalClient` saves a wake, pause or snapshot itself, while it holds `<box>`, or returns an error. Callers must not write the record again, because by then another process may have woken the box, and its new sandbox would drop out of the record. Use `boxops.SaveWoken` after `EnsureRunning` and `boxops.SavePaused` after `Pause`. They ask `types.PersistsTo` and write the whole record only for clients that don't save, such as the fakes in tests. `internal/ssh/proxy.go` does the same by hand, because `boxops` imports `ssh`.
 - **The hub** finishes a pause when the client that asked for it disconnects. On shutdown it cancels pauses that still wait for their snapshot, which leaves those boxes running, and waits for the others to end their sandbox and save the box (`pauseTracker`). A service manager that sends `SIGKILL` before the timeout can cut that short.
-- **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover` and `BoxStatePersister`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does. A function that holds on to the client inside goes past the wrapper as well. That is why `newBatchDeps` leaves `batch.Deps.Pause` and `Remove` unset and closes the SSH connection in `BeforeTeardown`: otherwise the MCP server would report a sandbox as billed that was terminated but whose record could not be deleted.
+- **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover` and `BoxStatePersister`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does. Without `SandboxStatusInspector`, for example, a run would no longer notice that a sandbox was preempted. A function that holds on to the client inside goes past the wrapper as well. That is why `newBatchDeps` leaves `batch.Deps.Pause` and `Remove` unset and closes the SSH connection in `BeforeTeardown`: otherwise the MCP server would report a sandbox as billed that was terminated but whose record could not be deleted.
 
 ### Revisions
 
@@ -176,6 +186,25 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 - The output directory is emptied before each item, so it must not overlap `MODALBOX_INPUT` or contain an input. `Options.normalizePaths` and the recipe's validation check this.
 - If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. If there is no output directory, `Unsaved` stays unset and `--after` applies as usual.
 
+### Sandboxes that end during a run
+
+`internal/batch/ended.go` finds out why (section 3) and replaces some of them. If Modal gives no reason, it only checks whether the sandbox can still run `true`, and gives up one that can't.
+
+| Reason | With items | One command per sandbox |
+| :--- | :--- | :--- |
+| `preempted`, `platform_error`, `memory_contention` | The item goes back to the queue without using a retry; replaced if items are waiting | Replaced; the command runs again from the start with the same index and count |
+| `memory_limit`, `memory_thrashing` | The attempt counts; replaced if items are waiting | Not replaced: it would run out of memory again |
+| Anything else, or no reason | Not replaced. If the command had started, the attempt counts | Not replaced |
+
+- **`timeout` and `spend_limit` must never lead to a replacement.** They are the user's limits on the cost.
+- **The cap ends the loop.** An item that was released can be tried again without limit, so what stops a run whose sandboxes are always lost is `MaxReplacementsPerSlot` (2). A replacement has a full `--max-runtime` of its own.
+- The lost sandbox is torn down before the next one is created. `Fleet.AddReplacement` puts the new one through the same limit, grace period and record as the others, and adds it to `Members`, from which the cost, `--after` and the leftover report are made.
+- A replacement is called `<base>-<run id>-<index>-r<n>`. `replacementName` shortens the base if that would be too long.
+- **Output.** A command that had finished is not run again. If its output was not copied, `Unsaved` is set as usual, and the pause adopts the exit snapshot. The same goes for what a command had written when it hit a limit. If Modal certainly has no exit snapshot (`types.ErrSandboxStopped`), `Fleet` removes the record and reports the output as lost. What a command had written before a preemption is dropped if the command runs again.
+- `Member.Lost` marks a sandbox that ended by itself. It counts as ended for the cost estimate, and `--after keep` pauses it, because it can't be kept running.
+- `StreamCommand` calls `Hold` when a killed command exits. Call `Live.Release` before tearing such a sandbox down, or the MCP server refuses to remove it.
+- Idle workers don't wait for an item whose command has started, although a preemption can release it: they would be billed until the last command ends.
+
 ### Interrupts
 
 The first Ctrl-C cancels the context. The output of a command that was still running isn't copied, but one that had finished counts as above: if its output isn't completely copied, `Unsaved` is set.
@@ -192,6 +221,8 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 - The record starts right before the sandboxes are created. A run that ends earlier, such as one whose recipe can't be prepared, leaves no record, and its log directory is deleted.
 - An item is saved as `collecting`, not `done`, between its last attempt and the end of the copy. If modalbox is killed in between, the output is lost with the sandbox, so nothing may take the item for finished. `done` with a `collect_error` isn't a success either; `batch.CountItems` is the one place that decides.
 - Another worker can take a failed item as soon as `Queue.Finish` has put it back. `history` therefore reads items only through `Queue.Snapshot`, and holds its own lock from there until the row is written, so that an older state can't replace a newer one.
+- **Replacements** (see "Sandboxes that end during a run") are not in `sandboxes_count`, which is what the user asked for. `batch.SandboxNames` takes their names from the saved result. A killed run has none, so `run show` looks up every name that the run can have used (`PossibleSandboxNames`), because such a sandbox may still be billed.
+- A command's log is closed only after `checkEnded`, so that its last line can say why the sandbox ended, but before `Queue.Release`: from then on another worker may add to the same item's file.
 - `items_done` and `items_failed` in `runs` are written at the end only, because `UpdateRun` writes the whole spec, items included. Before that, count the rows of `run_items`.
 - A run is marked `interrupted` at the first Ctrl-C, not after the teardown, which the user may not wait for. One that is killed stays `running`: there is no lock or PID to tell, so don't present that status as proof that it is alive.
 - `RunSpec` holds what the user asked for, not what the recipe added, so that the recipe can be applied to it again. `Image` is the exception: it is what the sandboxes started from. Relative paths are below `LocalDir`. **Never put values from `EnvVars` into it.**
