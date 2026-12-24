@@ -290,6 +290,29 @@ func TestInitScriptBootstrapDuringStart(t *testing.T) {
 	}
 }
 
+// A service that is being stopped can start another process after its children
+// were listed. Nothing would stop that one, and it would keep the port and GPU.
+func TestInitScriptStopsWhatAServiceStartsMeanwhile(t *testing.T) {
+	b := newInitBox(t)
+	pgrep, err := exec.LookPath("pgrep")
+	if err != nil {
+		t.Skip("pgrep not found")
+	}
+	b.write(t, "etc/modalbox/config.env", recordedService)
+	b.write(t, "usr/local/lib/modalbox/services/comfyui.sh", "#!/usr/bin/env bash\necho $$ > "+b.dir+"/service.pid\n"+
+		"while [ ! -f "+b.dir+"/listed ]; do /bin/sleep 0.02; done\n/bin/sleep 600 &\necho $! > "+b.dir+"/service.pid\nwait\n")
+	// Gives the service time to start its process once the list is made.
+	b.write(t, "bin/pgrep", "#!/bin/sh\n"+pgrep+" \"$@\"\ntouch "+b.dir+"/listed\nexec /bin/sleep 0.5\n")
+	b.boot(t)
+	b.eventually(t, "the service runs", b.serviceRuns)
+	b.bootstrap(t, "MODALBOX_AUTH_TOKEN=new", "MODALBOX_SERVICES=,")
+	b.eventually(t, "the service is being stopped", func() bool {
+		_, err := os.Stat(filepath.Join(b.dir, "run/modalbox/svc-comfyui.pid"))
+		return os.IsNotExist(err)
+	})
+	b.eventually(t, "the service and what it started have stopped", func() bool { return !b.serviceRuns() })
+}
+
 func TestInitScriptStopsServicesOnTerm(t *testing.T) {
 	b := newInitBox(t)
 	b.write(t, "etc/modalbox/config.env", recordedService)

@@ -296,9 +296,12 @@ start_enabled_services() {
     done
 }
 
-# Prints pid $1 and the pids of everything it started, directly or not.
+# Prints pid $1 and the pids of everything it started, directly or not. Halts each
+# one before listing its children, so that it cannot start another afterwards that
+# nobody would stop.
 process_tree() {
     local child
+    kill -STOP "$1" 2>/dev/null || true
     echo "$1"
     for child in $(pgrep -P "$1" 2>/dev/null || true); do
         process_tree "$child"
@@ -321,7 +324,9 @@ stop_services() {
 
     kill -TERM "${pids[@]}" 2>/dev/null || true
     for _i in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "${pids[@]}" 2>/dev/null || break
+        # process_tree has halted them. Every time, because su halts itself when it
+        # sees that its child is.
+        kill -CONT "${pids[@]}" 2>/dev/null || break
         sleep 0.2
     done
     for pid in "${pids[@]}"; do
