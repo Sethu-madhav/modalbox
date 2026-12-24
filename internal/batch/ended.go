@@ -151,7 +151,7 @@ func (r *runner) collect(ctx, work context.Context, s *Sandbox, label string) Co
 		r.console.Progressf("[%s] collect failed: %s", s.Name, c.Err)
 		return c
 	}
-	c := r.collector.Collect(work, s.Member, CollectRequest{Label: label, RemotePath: r.opts.OutputPath})
+	c := r.collector.Collect(work, s.Member, CollectRequest{Label: label, RemotePath: r.opts.OutputPath, Replace: r.queue != nil && r.opts.cont != nil})
 	if c.Unsaved && ctx.Err() == nil {
 		if info := r.inspect(ctx, s); info != nil && info.Terminated {
 			s.noteEnd(info)

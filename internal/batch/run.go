@@ -92,6 +92,10 @@ type Deps struct {
 	RunsDir string
 	// WatchInterval overrides defaultWatchInterval.
 	WatchInterval time.Duration
+	// LockDir is where Run locks its run, so that no other process continues it
+	// meanwhile (see core.LockDir). Empty takes no lock and rules out
+	// Options.Resume.
+	LockDir string
 }
 
 func (d *Deps) fillDefaults() {
@@ -187,18 +191,53 @@ type runner struct {
 //
 // From then on the run is on record in deps.Store and its logs are kept in
 // deps.RunsDir. Neither can make a run fail.
+//
+// With opts.Resume it does only what that run has not done, and the Result has
+// both. If nothing is left, it creates no sandbox and no record.
 func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
+	deps.fillDefaults()
+	var cont *continuation
+	if opts.Resume = strings.TrimSpace(opts.Resume); opts.Resume != "" {
+		c, release, err := loadContinuation(ctx, deps, opts.Resume)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		if c.left() == 0 {
+			return c.nothingLeft(), nil
+		}
+		if opts, err = c.options(opts); err != nil {
+			return nil, err
+		}
+		if c.parent.Spec.Image == "" {
+			deps.BaseOpts.Image = "" // not configured at the time
+		}
+		cont = c
+	}
 	if err := opts.Normalize(); err != nil {
 		return nil, err
 	}
-	deps.fillDefaults()
 	startedAt := time.Now()
 
-	runID, names, err := allocateNames(ctx, deps.Store, deps.NewRunID, opts)
+	indexes := make([]int, opts.Count)
+	for i := range indexes {
+		indexes[i] = i
+	}
+	if cont != nil && opts.items == nil {
+		indexes = cont.indexes
+	}
+	runID, names, err := allocateNames(ctx, deps.Store, deps.NewRunID, opts, indexes)
 	if err != nil {
 		return nil, err
 	}
 	opts.RunID = runID
+	if deps.LockDir != "" {
+		release, err := lockRun(deps.LockDir, runID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 
 	template := withRunTag(deps.template(opts.create), runID)
 	members := make([]*fanout.Member, 0, len(names))
@@ -212,7 +251,7 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 			return nil, err
 		}
 		hourly += hourlyRate(resolved)
-		m := fanout.NewMember(i, name, resolved)
+		m := fanout.NewMember(indexes[i], name, resolved)
 		members = append(members, m)
 		sandboxes = append(sandboxes, &Sandbox{Member: m})
 	}
@@ -221,18 +260,26 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	console := fanout.NewConsole(deps.Out, deps.ErrOut, opts.JSON)
 	r := &runner{deps: deps, opts: opts, console: console}
 	if opts.items != nil {
-		r.queue = fanout.NewQueue(opts.items, opts.Retries)
+		var done map[int]*fanout.Item
+		if cont != nil {
+			done = cont.doneItems
+		}
+		r.queue = fanout.ContinueQueue(opts.items, opts.Retries, done)
 	}
 	collectRoot := ""
 	if opts.CollectDir != "" {
 		// Before anything is billed: the results need a place to go to.
 		collectRoot = filepath.Join(opts.CollectDir, runID)
+		if cont != nil {
+			collectRoot = cont.parent.Spec.CollectDir // all outputs in one place
+		}
+		_, statErr := os.Stat(collectRoot)
 		if err := os.MkdirAll(collectRoot, 0o755); err != nil {
 			return nil, fmt.Errorf("create collect directory: %w", err)
 		}
 		r.collector = &tarCollector{deps: deps, console: console, collectRoot: collectRoot}
 		defer func() {
-			if r.res == nil {
+			if r.res == nil && statErr != nil {
 				_ = os.Remove(collectRoot) // the run did not start; only if empty
 			}
 		}()
@@ -248,6 +295,9 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 				r.logs.close()
 			}
 		}()
+	}
+	if cont != nil {
+		cont.report(ctx, deps.Store, console)
 	}
 	r.printPlan(names, first, hourly)
 
@@ -299,6 +349,12 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if opts.recipe != nil {
 		r.res.Recipe = opts.recipe.Name
 	}
+	var doneLogs map[int]string
+	if cont != nil {
+		r.res.ParentRunID, r.res.Skipped, r.res.From = cont.parent.ID, cont.done(), cont.parent.Spec.From
+		r.res.Sandboxes = cont.withDone(sandboxes)
+		doneLogs = cont.adoptLogs(r.logs)
+	}
 
 	r.fleet = &fanout.Fleet{
 		Deps:         deps.fleetDeps(),
@@ -326,7 +382,7 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if opts.CollectDir != "" && opts.After == fanout.AfterRm {
 		keepNote = " A sandbox that has finished output which is not copied yet is paused instead."
 	}
-	r.history = startHistory(ctx, deps.Store, console, r.queue, r.record(startedAt))
+	r.history = startHistory(ctx, deps.Store, console, r.queue, r.record(startedAt), doneLogs)
 	stopNotice := context.AfterFunc(ctx, func() {
 		console.Progressf("Interrupted: stopping commands, letting in-flight creates finish (up to %s), and applying --after=%s to every sandbox...%s", deps.InterruptGrace, opts.After, keepNote)
 		if r.queue != nil {
@@ -373,6 +429,9 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if prep != nil && prep.Cached && !res.Interrupted && noneCreated(members) {
 		console.Progressf("No sandbox could be created from the saved snapshot %s. If Modal no longer has its image %s, prepare the recipe again with --rebuild.", prep.SnapshotID, prep.ImageID)
 	}
+	if cont != nil && imageID != "" && !res.Interrupted && noneCreated(members) {
+		console.Progressf("No sandbox could be created from %s, which run %s started from. If Modal no longer has this image, start a new run instead.", imageID, cont.parent.ID)
+	}
 	r.logs.note("Run %s ended (%s) after %s", runID, runStatus(res), fanout.FormatDuration(time.Since(startedAt)))
 	for _, p := range res.Problems {
 		r.logs.note("  problem: %s", p)
@@ -411,7 +470,11 @@ func (r *runner) printPlan(names []string, first types.CreateOpts, hourly float6
 	opts, console := r.opts, r.console
 	work := "command once per sandbox"
 	if opts.items != nil {
-		work = fmt.Sprintf("%s over %s, retries=%d", fanout.Plural(len(opts.items), "item", "items"), fanout.Plural(len(names), "worker", "workers"), opts.Retries)
+		left := len(opts.items)
+		if opts.cont != nil {
+			left = opts.cont.left()
+		}
+		work = fmt.Sprintf("%s over %s, retries=%d", fanout.Plural(left, "item", "items"), fanout.Plural(len(names), "worker", "workers"), opts.Retries)
 	}
 	extra := ""
 	if first.GPU != "" {
@@ -459,7 +522,8 @@ func shortDuration(d time.Duration) string {
 
 // allocateNames picks a run id that is not in the run history and whose sandbox
 // names are all free (a generated id is regenerated on the unlikely collision).
-func allocateNames(ctx context.Context, st types.Store, gen func() (string, error), opts Options) (string, []string, error) {
+// The sandboxes are those with the given indexes.
+func allocateNames(ctx context.Context, st types.Store, gen func() (string, error), opts Options, indexes []int) (string, []string, error) {
 	boxes, err := st.ListBoxes(ctx)
 	if err != nil {
 		return "", nil, fmt.Errorf("list boxes: %w", err)
@@ -478,12 +542,12 @@ func allocateNames(ctx context.Context, st types.Store, gen func() (string, erro
 				return "", nil, fmt.Errorf("generate run id: %w", err)
 			}
 		}
-		names := make([]string, opts.Count)
+		names := make([]string, len(indexes))
 		free := true
-		for i := range names {
-			names[i] = sandboxName(opts.BaseName, runID, i)
+		for i, index := range indexes {
+			names[i] = sandboxName(opts.BaseName, runID, index)
 			for n := 1; n <= MaxReplacementsPerSlot; n++ {
-				free = free && !existing[replacementName(opts.BaseName, runID, i, n)]
+				free = free && !existing[replacementName(opts.BaseName, runID, index, n)]
 			}
 			if err := types.ValidateBoxName(names[i]); err != nil {
 				return "", nil, fmt.Errorf("sandbox name %q: %w", names[i], err)
@@ -643,7 +707,7 @@ func (r *runner) baseEnv(s *Sandbox) map[string]string {
 	return map[string]string{
 		"MODALBOX_RUN_ID":    r.opts.RunID,
 		"MODALBOX_RUN_INDEX": fmt.Sprint(s.Index),
-		"MODALBOX_RUN_COUNT": fmt.Sprint(r.res.Count),
+		"MODALBOX_RUN_COUNT": fmt.Sprint(r.opts.Count),
 		"MODALBOX_RUN_NAME":  s.Name,
 		"MODALBOX_INPUT":     r.opts.inputDir,
 		"MODALBOX_OUTPUT":    r.opts.OutputPath,

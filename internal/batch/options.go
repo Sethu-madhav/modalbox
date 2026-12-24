@@ -60,7 +60,16 @@ const (
 // reference for their meaning.
 type Options struct {
 	// RunID names this run; generated when empty.
-	RunID    string
+	RunID string
+	// Resume is the id of a run on record that this one continues: what succeeded
+	// there is not run again. Everything comes from that run, except for what is
+	// set of Count, BaseName, GPU, Idle, Parallel, Retries, After, Timeout,
+	// MaxRuntime and JSON. The other fields are ignored.
+	Resume string
+	// NoRetries and NoTimeout say, with Resume, that a zero Retries or Timeout is
+	// meant as such.
+	NoRetries, NoTimeout bool
+
 	Count    int    // default 1, or min(items, DefaultItemWorkers)
 	BaseName string // default DefaultBaseName
 
@@ -106,6 +115,8 @@ type Options struct {
 	// Deps.Out, so the caller can print the Result as JSON there.
 	JSON bool
 
+	cont *continuation // with Resume, filled by Run
+
 	// Filled by Normalize.
 	normalized   bool
 	recipe       *recipe.Recipe
@@ -141,10 +152,14 @@ func invalid(format string, args ...any) error {
 
 // Normalize validates o, loads the recipe and the files it names, and fills
 // in defaults, without contacting Modal. Run calls it; calling it earlier
-// reports mistakes before anything is opened. A second call does nothing.
+// reports mistakes before anything is opened, except with Resume, which needs the
+// run history. A second call does nothing.
 func (o *Options) Normalize() error {
 	if o.normalized {
 		return nil
+	}
+	if o.Resume != "" && o.cont == nil {
+		return invalid("the options of a run that continues another one are only known to Run")
 	}
 	if err := o.normalizeMachine(); err != nil {
 		return err
@@ -354,7 +369,14 @@ func (o *Options) normalizeItems() error {
 	if itemsGiven {
 		o.items = items
 	}
-	if o.items != nil && o.batchCommand && !strings.Contains(o.recipe.Batch.Command, "MODALBOX_ITEM") {
+	left := len(items)
+	if o.cont != nil {
+		left = o.cont.left()
+		if spec := o.cont.parent.Spec; spec.Mode == ModeItems {
+			o.items = spec.Items
+		}
+	}
+	if o.items != nil && o.batchCommand && o.cont == nil && !strings.Contains(o.recipe.Batch.Command, "MODALBOX_ITEM") {
 		return invalid("the batch command of recipe %s does not use MODALBOX_ITEM, so every item would do the same work; put a command after `--`", o.recipe.Name)
 	}
 	if o.Retries < 0 || o.Retries > MaxRetries {
@@ -371,9 +393,12 @@ func (o *Options) normalizeItems() error {
 		o.Count = min(len(o.items), DefaultItemWorkers)
 	case o.Count == 0:
 		o.Count = 1
-	case o.items != nil && o.Count > len(o.items):
-		o.countNote = fmt.Sprintf("-n %d reduced to %d: there are only %d items", o.Count, len(o.items), len(o.items))
-		o.Count = len(o.items)
+	case o.items != nil && o.Count > left:
+		o.countNote = fmt.Sprintf("-n %d reduced to %d: there are only %d items", o.Count, left, left)
+		if o.cont != nil {
+			o.countNote = fmt.Sprintf("-n %d reduced to %d: only %s left", o.Count, left, fanout.Plural(left, "item is", "items are"))
+		}
+		o.Count = left
 	}
 	if o.Count > MaxCount {
 		return invalid("-n %d exceeds the maximum of %d sandboxes per run; every sandbox is separately billed", o.Count, MaxCount)
@@ -436,8 +461,8 @@ func (o *Options) normalizePaths() error {
 
 // addWarnings notes combinations that would spend money for little.
 func (o *Options) addWarnings() {
-	if !o.batchCommand {
-		return
+	if !o.batchCommand || o.cont != nil {
+		return // the run that is continued had them
 	}
 	script := o.recipe.Batch.Command
 	if o.CollectDir == "" && o.After == fanout.AfterRm {

@@ -3,6 +3,7 @@ package batch
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,13 +37,15 @@ type history struct {
 }
 
 // startHistory records a run that is about to create its sandboxes. It returns
-// nil if the store keeps no history or the run could not be recorded.
-func startHistory(ctx context.Context, st types.Store, console *fanout.Console, queue *fanout.Queue, run types.RunRecord) *history {
+// nil if the store keeps no history or the run could not be recorded. logs has the
+// saved output of items that were finished before, by index.
+func startHistory(ctx context.Context, st types.Store, console *fanout.Console, queue *fanout.Queue, run types.RunRecord, logs map[int]string) *history {
 	rs, ok := st.(types.RunStore)
 	if !ok {
 		return nil
 	}
 	h := &history{st: rs, ctx: context.WithoutCancel(ctx), console: console, queue: queue, run: run, logs: map[int]string{}}
+	maps.Copy(h.logs, logs)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.write(func(ctx context.Context) error { return rs.CreateRun(ctx, &h.run) }) {
@@ -193,8 +196,14 @@ func (r *runner) record(startedAt time.Time) types.RunRecord {
 	res := r.res
 	spec := r.opts.spec()
 	spec.Image, spec.CollectDir = res.Image, absPath(res.CollectDir)
+	if c := r.opts.cont; c != nil {
+		// Continued from the image that these had led to; see continuation.options.
+		spec.From, spec.SkipSetup = c.parent.Spec.From, c.parent.Spec.SkipSetup
+		spec.Indexes = c.indexes
+	}
 	return types.RunRecord{
 		ID:             res.RunID,
+		ParentRunID:    res.ParentRunID,
 		Mode:           res.Mode,
 		Status:         types.RunStatusRunning,
 		Recipe:         res.Recipe,
