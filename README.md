@@ -3,190 +3,592 @@
 [![CI](https://github.com/Sethu-madhav/modalbox/actions/workflows/ci.yml/badge.svg)](https://github.com/Sethu-madhav/modalbox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-modalbox is a command-line tool for running short GPU jobs on [Modal](https://modal.com) Sandboxes. You set a GPU box up once, over SSH or from a recipe file. modalbox snapshots its disk, starts the same environment in up to 16 sandboxes, runs your command in each, copies the results back, and removes the sandboxes.
+**modalbox** is a single-binary CLI for running parallel GPU jobs and managing pause-on-idle devboxes on [Modal](https://modal.com) Sandboxes.
+
+Set up an environment once (over SSH or from a TOML recipe), snapshot its disk, fan the same environment out to up to 16 GPU sandboxes, copy the results back to your machine, and automatically clean everything up:
 
 ```bash
-modalbox up ml --gpu L4        # one GPU box
-modalbox ssh ml                # install what the job needs, try it, exit
-modalbox pause ml              # save its disk as a snapshot and stop the box
+modalbox up ml --gpu L4        # 1. Start a GPU box
+modalbox ssh ml                # 2. Install packages, test your script, exit
+modalbox pause ml              # 3. Snapshot its disk and stop billing ($0/hr)
 
+# 4. Run across 4 GPU sandboxes and collect outputs locally
 modalbox run --from ml --gpu L4 -n 4 --collect ./out -- \
   sh -c 'python3 job.py --shard "$MODALBOX_RUN_INDEX" --of "$MODALBOX_RUN_COUNT" --out "$MODALBOX_OUTPUT"'
 ```
 
-`job.py` stands for your own script, left in `/home/dev/workspace` on the box. Each sandbox writes to its own `$MODALBOX_OUTPUT`, and the files arrive in `./out/<run id>/<sandbox>/`.
+Each sandbox writes to `$MODALBOX_OUTPUT`, files arrive in `./out/<run id>/<sandbox>/`, every run's logs are saved locally, and unfinished or interrupted runs can be resumed with `modalbox run --resume <run id>`.
 
-`run` and GPU preference lists have been tried on Modal with one or two small sandboxes. **The built-in recipes have not run there.** See [What is unverified](#what-is-unverified).
+> **Verification status:** Core workflows (`up`, SSH/SFTP, `pause`, `wake`, `run`, `fork --collect`, `cost`, `reap` listing) have been tried on Modal with one or a few small sandboxes. **The built-in recipes and several newer features have only been tested with fakes.** See [What is verified and unverified](#what-is-verified-and-unverified).
 
-## When to use this, and when to use Modal Functions
+## Contents
 
-If the work is only a batch function, use [Modal Functions](https://modal.com/docs/guide). They queue inputs, scale, and retry on Modal's side, and nothing depends on your machine staying connected. In `modalbox run` the local process holds the queue and does the retries, and a run has at most 16 sandboxes at a time.
+- [Why modalbox?](#why-modalbox)
+- [How it works](#how-it-works)
+- [Installation and setup](#installation-and-setup)
+- [Quick start](#quick-start)
+- [Batch GPU jobs](#batch-gpu-jobs)
+- [Recipes](#recipes)
+- [Interactive devboxes](#interactive-devboxes)
+- [Snapshots](#snapshots)
+- [MCP server](#mcp-server)
+- [Multi-machine hub](#multi-machine-hub)
+- [Command reference](#command-reference)
+- [What is verified and unverified](#what-is-verified-and-unverified)
+- [Benchmarks and upload speed](#benchmarks-and-upload-speed)
+- [Development](#development)
 
-Sandboxes are useful when:
+---
 
-- the environment is easier to build by hand than to write as an image: compiled CUDA extensions, ComfyUI custom nodes, a tool you are still trying out;
-- you want to work in the same environment interactively, over SSH or from an editor or coding agent, and then run it as a batch;
-- the job is an existing shell command and you don't want to write a Modal app around it;
-- you want to open a failed sandbox and look around (`--after keep` or `--after pause`, then `modalbox ssh`).
+## Why modalbox?
 
-## Install
+If your workload is a pure, stateless Python function that needs high scale or unattended execution, use [Modal Functions](https://modal.com/docs/guide) — Modal queues inputs, scales, and retries on its side even when your laptop is closed. In `modalbox run`, your local process coordinates the queue and runs up to 16 sandboxes at once.
 
-The one-line installers download the latest [release](https://github.com/Sethu-madhav/modalbox/releases) for your system and check its SHA-256:
+**modalbox** is built for the cases where Sandboxes shine:
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.sh | bash   # macOS, Linux
-irm https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.ps1 | iex          # Windows PowerShell
+- **Interactive-first environments:** Compiling CUDA extensions, configuring ComfyUI custom nodes, or experimenting with tools that are easier to set up over SSH than to encode in a Dockerfile upfront.
+- **Same box for dev and batch:** Develop interactively over SSH, VS Code/Cursor, or a coding agent, then fan out that exact disk state as a parallel batch job.
+- **Existing shell commands:** Run `blender`, `ffmpeg`, Python scripts, or coding agents without wrapping them in a Modal Python app.
+- **Inspectable failures:** Keep or pause a failing sandbox (`--after keep` or `--after pause`) and `modalbox ssh` right into it.
+
+---
+
+## How it works
+
+### 1. Batch fan-out (`modalbox run`)
+
+```text
+  Source (--from box | snapshot | im-... | --recipe)
+                        │
+                        ▼  snapshot once (reused across workers)
+        ┌───────────────┼───────────────┐
+        ▼               ▼               ▼
+   Sandbox 0       Sandbox 1       Sandbox N-1     (up to 16 parallel GPUs)
+  copy --input    copy --input    copy --input
+   run command     run command     run command     (sharded by index OR shared --items queue)
+        │               │               │
+        ▼               ▼               ▼
+   Copy $MODALBOX_OUTPUT ──▶ ./out/<run id>/<sandbox or item>/
+   Save logs & status    ──▶ ~/.modalbox/runs/<run id>/  +  state.db
+   Remove sandbox        ──▶ (or pause it if output copy failed so nothing is lost)
 ```
 
-They install to `~/.local/bin/modalbox`, or `%LOCALAPPDATA%\modalbox\bin` on Windows. With Go 1.27.5 or newer you can also run `go install github.com/Sethu-madhav/modalbox/cmd/modalbox@latest`, or build from a checkout:
+- **Local coordination, Modal compute:** Your local `modalbox` process creates sandboxes, uploads inputs, streams command output to local log files, copies `$MODALBOX_OUTPUT` back, and removes each sandbox as soon as its work ends.
+- **Nothing is silently lost:** If Modal preempts a sandbox, modalbox replaces it (up to twice per slot). If an output copy fails, modalbox pauses that sandbox instead of deleting it. If a run fails or gets interrupted, `modalbox run --resume <run id>` runs only what did not finish.
+- **Hard billing safety net:** Every sandbox gets a `--max-runtime` timeout (default `1h`) enforced on Modal's side, so sandboxes stop even if your machine crashes or loses network.
+
+### 2. Zero-open-port SSH, SFTP, and tunnels
+
+```text
+  ssh modalbox-dev1  (or VS Code / Cursor / sftp / modalbox tunnel)
+          │
+          ▼  ~/.ssh/config ProxyCommand
+  modalbox ssh-proxy dev1
+          │  1. Wakes the box automatically if paused
+          │  2. Opens a Modal exec stream (no open SSH port on the sandbox)
+          ▼
+  sshd -i  inside the Modal sandbox (as user `dev`)
+```
+
+`modalbox init` writes a managed `Host modalbox-*` block into `~/.ssh/config`. Any OpenSSH client (terminal, `sftp`, VS Code Remote-SSH, Cursor) connects to `modalbox-<box>` seamlessly without exposing port 22. To reach web UIs or dev servers privately, forward them over SSH with `modalbox tunnel <box> <port>`.
+
+### 3. Pausing and snapshots ($0/hr idle)
+
+Boxes stop billing compute when paused and resume automatically when you connect:
+
+- **`dev` and `lite` boxes** use Modal persistent sandboxes (`sx-`) where the workspace supports them: they pause in place and resume quickly. Where a workspace does not support persistent sandboxes, modalbox falls back to disk snapshots automatically.
+- **`gpu` boxes** pause by taking a Modal filesystem snapshot (`im-...`) and terminating the sandbox. Waking starts a fresh GPU sandbox from that snapshot.
+
+### 4. Local state (`~/.modalbox`)
+
+Everything modalbox tracks lives on your machine under `~/.modalbox` (override with `MODALBOX_DIR`):
+
+- `state.db` — SQLite database of boxes, snapshots, prepared recipes, and run history
+- `config.toml` — settings and optional hub connection
+- `id_ed25519` / `id_ed25519.pub` — SSH keypair managed by modalbox
+- `runs/<run id>/` — saved progress logs and per-item/per-sandbox command output (`0700`/`0600`)
+
+State belongs to one machine unless other machines connect through a [multi-machine hub](#multi-machine-hub).
+
+---
+
+## Installation and setup
+
+### Prerequisites
+
+- A [Modal](https://modal.com) account with API credentials
+- An OpenSSH client (`ssh` and `sftp`, built into macOS, Linux, and modern Windows)
+
+### 1. Install `modalbox`
+
+**macOS & Linux** (downloads the latest [GitHub release](https://github.com/Sethu-madhav/modalbox/releases) and verifies its SHA-256 checksum):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.sh | bash
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.ps1 | iex
+```
+
+Binaries install to `~/.local/bin/modalbox` on macOS/Linux and `%LOCALAPPDATA%\modalbox\bin\modalbox.exe` on Windows. Add that directory to your `PATH` if the installer notes it is missing.
+
+<details>
+<summary>Other install options (custom directory, pinned version, Go install, build from source)</summary>
+
+**Custom install directory or specific version (macOS/Linux):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sethu-madhav/modalbox/master/scripts/install.sh | \
+  bash -s -- --dir /usr/local/bin --version v0.4.0
+```
+
+**Install with Go (requires Go 1.27.5+):**
+
+```bash
+go install github.com/Sethu-madhav/modalbox/cmd/modalbox@latest
+```
+
+**Build from a local checkout:**
 
 ```bash
 git clone https://github.com/Sethu-madhav/modalbox.git && cd modalbox
-./scripts/install.sh           # -d DIR installs elsewhere; on Windows: .\scripts\install.ps1
+./scripts/install.sh          # uses Go to build from source; -d DIR installs elsewhere
+# Windows PowerShell:
+.\scripts\install.ps1
 ```
 
-After an update, restart `modalbox serve` and the clients that run `modalbox mcp`. Processes of an older version don't take part in all of the locking that keeps two modalbox processes from changing the same box at once.
+</details>
 
-modalbox finds Modal credentials in `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, in `~/.modal.toml` (written by `modal token set`), or in the macOS Keychain (service `modalbox` or `modal`). Then:
+> **Upgrading:** After updating `modalbox`, restart `modalbox serve` and any AI/editor clients running `modalbox mcp`. Older processes do not participate in all of the locking that keeps concurrent `modalbox` commands from modifying the same box at once.
+
+### 2. Configure Modal credentials
+
+modalbox automatically looks for Modal credentials in three places:
+
+1. Environment variables: `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`
+2. `~/.modal.toml` (created by running `modal token set` from the [Modal CLI](https://modal.com/docs/guide))
+3. macOS Keychain (service `modalbox` or `modal`)
+
+### 3. Initialize and verify
+
+Run `init` once, then verify with `doctor`:
 
 ```bash
-modalbox init                  # creates ~/.modalbox, an SSH key, and a Host block in ~/.ssh/config
-modalbox doctor                # checks credentials, SSH and local state; creates no sandbox
+modalbox init    # creates ~/.modalbox, generates an SSH keypair, updates ~/.ssh/config
+modalbox doctor  # checks credentials, SSH/SFTP, and local state (creates no sandboxes)
 ```
 
-## Batch runs
+---
 
-Without items, the command runs once in each sandbox, and you split the work by index:
+## Quick start
+
+Here is the core workflow from start to finish:
+
+```bash
+# 1. Spin up a single GPU box and set up your environment interactively
+modalbox up ml --gpu L4
+modalbox ssh ml
+# ... inside the box (in /home/dev/workspace): install packages, put your job.py there, test it, then exit
+
+# 2. Pause the box to snapshot its disk and stop GPU billing ($0/hr)
+modalbox pause ml
+
+# 3. Fan out that exact environment to 4 L4 sandboxes and collect outputs locally
+modalbox run --from ml --gpu L4 -n 4 --collect ./out -- \
+  sh -c 'python3 job.py --shard "$MODALBOX_RUN_INDEX" --of "$MODALBOX_RUN_COUNT" --out "$MODALBOX_OUTPUT"'
+
+# 4. Inspect past runs, logs, or resume if anything failed
+modalbox run ls
+modalbox run show <run id> --logs
+modalbox run --resume <run id>
+```
+
+---
+
+## Batch GPU jobs
+
+`modalbox run` supports two ways to divide work across sandboxes: **sharding by index** or **pulling from a shared item queue**.
+
+### Mode 1: Sharded by sandbox index
+
+Without `--items` or `--item`, your command runs once in each of the `-n` sandboxes. Use `MODALBOX_RUN_INDEX` (`0` to `N-1`) and `MODALBOX_RUN_COUNT` (`N`) to split work:
 
 ```bash
 modalbox snapshot ml --name render-base
+
 modalbox run --from render-base --gpu L4 -n 4 --collect ./renders -- \
-  sh -c 'blender -b scene.blend -o "$MODALBOX_OUTPUT/f_####" -s $((MODALBOX_RUN_INDEX*25+1)) -e $((MODALBOX_RUN_INDEX*25+25)) -a'
+  sh -c 'blender -b scene.blend -o "$MODALBOX_OUTPUT/f_####" \
+    -s $((MODALBOX_RUN_INDEX*25+1)) -e $((MODALBOX_RUN_INDEX*25+25)) -a'
 ```
 
-With `--items FILE` or `--item X`, the sandboxes take items from one queue. The command runs once per item, and `{}` in its arguments is replaced by the item:
+### Mode 2: Shared work queue (`--items` / `--item`)
+
+Pass a file with one item per line (`--items FILE`, skipping blank lines and `#` comments) or repeat `--item X`. Sandboxes pull items from a shared queue; `{}` in your command arguments is replaced with the current item:
 
 ```bash
-modalbox run --from ml --gpu L4,A10G,A100 -n 3 --items images.txt --retries 1 \
-  --input ./images:/home/dev/images --collect ./meshes -- \
+modalbox run --from ml --gpu L4,A10G,A100 -n 3 \
+  --items images.txt --retries 1 \
+  --input ./images:/home/dev/images \
+  --collect ./meshes -- \
   python3 gen.py --image {} --out /home/dev/outputs
 ```
 
-- **Source.** `--from` takes a box, a saved snapshot, or a Modal image ID (`im-...`). A running box is snapshotted once and keeps running. A paused GPU box is used from its pause snapshot without waking it.
-- **GPU.** `--gpu` takes one type or a list in order of preference, which Modal chooses from by availability. Counts work too (`A100:2`). `modalbox run --help` lists the types.
-- **Command.** It runs as user `dev` in `/home/dev/workspace` (`--workdir`). It sees `MODALBOX_RUN_ID`, `_INDEX`, `_COUNT` and `_NAME`, `MODALBOX_INPUT`, `MODALBOX_OUTPUT`, and with items `MODALBOX_ITEM` and `MODALBOX_ITEM_INDEX`. `--timeout 30m` limits each command, in whole seconds.
-- **Outputs.** `--collect DIR` copies `/home/dev/outputs` (`--output`) to `DIR/<run id>/<sandbox>/`, or to one directory per item. Failed commands are collected too; interrupted ones are not. modalbox empties the output directory before the work and before each item, so it can't be on a Volume. **Without `--collect`, outputs are deleted with the sandbox.**
-- **Output that can't be copied.** A broken transfer is tried up to three times. If the output still can't be copied, the sandbox is paused instead of removed and takes no more items. The summary lists it with the command that copies its output. That command wakes the sandbox, which is billed until you pause or remove it. The same happens when a run is interrupted: if a command had finished but its output wasn't completely copied, its sandbox is paused. Output of commands that were still running is lost, unless you chose `--after pause` or `keep`.
-- **Sandboxes that end early.** If Modal takes a sandbox away (preemption, a platform error, a host short of memory), modalbox creates another one, copies the inputs again and runs the interrupted work again from the start: the item, without using a retry, or the whole command with the same `MODALBOX_RUN_INDEX`. This happens at most twice per sandbox. **Each replacement is billed and has a full `--max-runtime` of its own**, and it is called `<name>-r1` or `-r2`. An item that runs out of memory counts as failed, and only the other items go on in a new sandbox. A sandbox that hits `--max-runtime`, a spend limit or its idle timeout is not replaced. The summary and `--json` (`termination_reason`, `replaced_by`) say why a sandbox ended. Modal gives no reason for persistent `sx-` sandboxes, so those are never replaced.
-- **Inputs.** `--input LOCAL[:REMOTE]` copies a file or directory into every sandbox over the exec channel, which is [slow for large data](#upload-speed). Without `REMOTE` it goes to `/home/dev/inputs/<name>`, or into the recipe's `batch.input_dir`; the command finds that directory in `MODALBOX_INPUT`. The input and output directories can't overlap, because the output directory is emptied. Put model weights and big datasets on a Modal Volume (`--volume NAME:/path`).
-- **Result.** The exit status is 0 only if everything succeeded. `--json` prints the summary as JSON.
+With `--retries K` (0–10), a failed item is re-queued up to `K` times, preferably onto a different sandbox.
 
-### Past runs
+### Environment variables available to your command
 
-modalbox records every run and saves the output of its commands, whether you started it with `run` or an agent did through MCP:
+Commands run as user `dev` in `/home/dev/workspace` (override with `--workdir`).
+
+| Variable | Meaning |
+| :--- | :--- |
+| `MODALBOX_RUN_ID` | Unique ID for this run |
+| `MODALBOX_RUN_INDEX` | Zero-based sandbox slot index (`0` to `N-1`) |
+| `MODALBOX_RUN_COUNT` | Total sandbox slots (`N`) |
+| `MODALBOX_RUN_NAME` | Sandbox name (e.g. `run-<id>-0`) |
+| `MODALBOX_INPUT` | Input directory inside the sandbox (default `/home/dev/inputs`, or recipe's `batch.input_dir`) |
+| `MODALBOX_OUTPUT` | Output directory inside the sandbox (default `/home/dev/outputs`, or `--output`) |
+| `MODALBOX_ITEM` | Current queue item (when using `--items` / `--item`) |
+| `MODALBOX_ITEM_INDEX` | Zero-based index of the current item in the queue |
+
+### Sources, GPUs, inputs, and outputs
+
+- **Source (`--from`):** Accepts an existing box name, a saved snapshot name/ID, or a Modal image ID (`im-...`). A running box is snapshotted once and keeps running; a paused GPU box is used directly from its pause snapshot without waking it.
+- **GPU selection (`--gpu`):** Accepts a single GPU (`L4`), a count (`A100:2`), or a comma-separated preference list (`L4,A10G,A100`) that Modal picks from by availability. Supported types include `T4`, `L4`, `A10`, `A10G`, `L40S`, `A100`, `A100-40GB`, `A100-80GB`, `RTX-PRO-6000`, `H100`, `H100!`, `H200`, `B200`, `B200+`, and `B300` (see `modalbox run --help` for upgrade/CUDA notes).
+- **Inputs (`--input` vs `--volume`):**
+  - `--input LOCAL[:REMOTE]` copies a local file or directory into every sandbox before work starts (default destination: `$MODALBOX_INPUT/<name>`). It streams over the exec channel, which is slow for large files (see [Upload speed](#benchmarks-and-upload-speed)).
+  - **Put model weights and large datasets on a Modal Volume** with `--volume NAME:/abs/path`.
+  - Input and output directories cannot overlap.
+- **Outputs (`--collect` & `--output`):**
+  - Write results to `$MODALBOX_OUTPUT` (`/home/dev/outputs` by default).
+  - `--collect DIR` copies outputs to `DIR/<run id>/<sandbox>/` (or one directory per item). Failed commands are collected too; interrupted ones are not.
+  - modalbox empties `$MODALBOX_OUTPUT` before work starts and before each item, so it **cannot be on a Volume**.
+  - **Without `--collect`, all outputs are deleted when the sandbox is removed.**
+- **Limits & scripting:** Use `--timeout 30m` to cap each command/item (in whole seconds). Exit status is `0` only if every item/sandbox succeeded. Pass `--json` to print the summary as JSON on stdout (live progress goes to stderr).
+
+### Past runs and saved logs
+
+Every run — whether started via `modalbox run` or through MCP — is recorded in `~/.modalbox/state.db`, with full command output saved under `~/.modalbox/runs/<run id>/`:
 
 ```bash
-modalbox run ls                              # newest first; --limit 0 for all, --json
-modalbox run show <run id>                   # settings, sandboxes, items, problems, cost estimate
-modalbox run show <run id> --logs            # progress lines, then the output of every command
-modalbox run show <run id> --item 3          # one item, all attempts; --sandbox NAME in runs without items
+modalbox run ls                        # newest first (--limit 0 for all, --json)
+modalbox run show <run id>             # settings, sandboxes, items, problems, cost estimate
+modalbox run show <run id> --logs      # progress lines + output of every command
+modalbox run show <run id> --item 3    # one item across all attempts (--sandbox NAME without items)
 ```
 
-Both commands read local state and need no Modal credentials. A run is on record from the moment its sandboxes are about to be created, and each item is saved as it finishes, so the history also shows how far an interrupted run got. If modalbox was killed, its run stays `running`, and `run show` lists the sandboxes that are still in `modalbox ls`, replacements included. If a sandbox was lost, `run show` says why and what replaced it, and the log of its command ends with the reason. An item whose output couldn't be copied counts as failed.
-
-The logs are in `~/.modalbox/runs/<run id>/`, readable only by you. **Commands, items and output are saved as they are, so a secret in one of them is saved too.** Of `--env-file`, only the path is recorded. modalbox never deletes logs; you can remove a run's directory yourself, and `run show` then works without `--logs`.
+- Both `run ls` and `run show` read local state and need no Modal credentials.
+- Runs are recorded before sandboxes are created, and each item is saved as it finishes — so even if `modalbox` is killed mid-run, `run show` shows how far it got and lists any sandboxes still in `modalbox ls`.
+- Logs are created with `0700`/`0600` permissions and are never deleted automatically (you may delete any `~/.modalbox/runs/<run id>` directory yourself; `run show` still works without `--logs`).
+- **Secrets warning:** Commands, items, and stdout/stderr are saved verbatim. Avoid passing secrets directly on the command line or printing them; for `--env-file`, only the file path is recorded.
 
 ### Resuming a run
 
-`--resume` starts a new run that does only what an earlier one didn't finish, whether that failed or was interrupted, or modalbox was killed:
+`--resume` starts a new run that executes **only what an earlier run did not finish** — whether items failed, the run was interrupted with Ctrl-C, or the process was killed:
 
 ```bash
 modalbox run --resume <run id>
 modalbox run --resume <run id> --gpu A100 --retries 2
 ```
 
-- **With items**, it runs those that failed or never ran, and those whose output wasn't completely copied or is no longer in the `--collect` directory. Each keeps its `MODALBOX_ITEM_INDEX`.
-- **Without items**, it starts only the sandboxes that didn't succeed, with their `MODALBOX_RUN_INDEX` and the same `MODALBOX_RUN_COUNT`. If modalbox was killed, nothing tells how the sandboxes ended, and such a run can't be resumed.
-- **Outputs** go to the directory of the earlier run. The new output of an item replaces what a failed attempt left there. A sandbox has a new name, so its output gets a new directory next to the old one.
-- **Settings**, items and the snapshot come from the earlier run. Only `-n` (with items), `--parallel`, `--retries`, `--gpu`, `--after`, `--timeout`, `--max-runtime`, `--idle`, `--name` and `--json` can be changed. The files of `--input`, `--env-file` and a recipe file are read again as they are now. The snapshot has to exist still, so don't prune it before.
-- **Results.** The new run lists the finished work of the earlier one too, so you can resume it again. Always resume the newest run of such a series; modalbox refuses the others and names it. If nothing is left to do, no sandbox is created, the exit status is 0, and `run_id` is empty in the `--json` output.
+- **With items:** Runs items that failed, never ran, failed to copy output, or whose output is missing from `--collect`. Each item keeps its original `MODALBOX_ITEM_INDEX`, and new output replaces what a failed attempt left behind.
+- **Without items:** Restarts only the sandboxes that did not succeed, keeping their original `MODALBOX_RUN_INDEX` and `MODALBOX_RUN_COUNT`. (If `modalbox` was hard-killed in non-item mode, sandbox outcomes are unknown so that run cannot be resumed.)
+- **Settings & overrides:** Settings, items, and the starting snapshot come from the earlier run (do not prune that snapshot beforehand). Local `--input`, `--env-file`, and recipe files are re-read from disk as they are now. You may override `-n` (with items), `--parallel`, `--retries`, `--gpu`, `--after`, `--timeout`, `--max-runtime`, `--idle`, `--name`, and `--json`.
+- **Chaining resumes:** Each resumed run carries forward completed results from earlier runs. Always resume the **newest** run ID in the chain (modalbox refuses older ones and names the latest). If nothing remains to do, no sandboxes are created and exit status is `0` (`run_id` is empty in `--json`).
+- A currently running run cannot be resumed, and sandboxes left behind by an earlier run are not reused (`--resume` lists them so you can remove them).
 
-A run that is still going on can't be resumed. Sandboxes that the earlier run left behind are not used again; `--resume` lists them so that you can remove them.
+### Preemption, failed copies, interrupts, and cleanup
 
-### How sandboxes get shut down
+modalbox is designed around two rules: **never lose finished output**, and **never leave sandboxes billing unnoticed**.
 
-1. Each sandbox is removed as soon as its own work ends, whether it succeeded, failed or timed out. The exception is one that still [holds output](#batch-runs), which is paused. Ctrl-C, closing the terminal, or ending the program that the output is piped to stops the commands and removes the sandboxes, except those with finished output that isn't copied yet, which are paused. Pausing can take many minutes; press Ctrl-C again to see what is left, and once more to exit without waiting. Start the run with `nohup` if it should survive a closed terminal.
-2. `--max-runtime` (default 1 hour) is set as the sandbox's timeout on Modal, so a sandbox ends even if your machine disappears. A persistent `sx-` sandbox, which only non-GPU profiles use, is paused instead: the command stops, and the box stays until you remove it.
-3. If a sandbox can't be terminated, its box stays in `modalbox ls`, and `modalbox rm <box>` tries again. Pass `--yes` (`-y`) to skip the confirmation prompt in scripts while still keeping the local record if termination fails. `rm --force` (`-f`) skips confirmation and drops the record even if termination fails, warning that the sandbox may still be billed.
-4. `modalbox reap` lists running modalbox sandboxes that no local box refers to, and `modalbox reap --yes` terminates those created on this machine. It skips boxes that this machine is still creating or waking. It can't see `sx-` sandboxes, which carry no tags, or creates in progress on other machines, so be careful with `--all-hosts`.
+1. **Preemption & lost sandboxes:** If Modal takes a sandbox away (preemption, platform error, or host out of memory), modalbox creates a replacement (`<name>-r1`, up to `-r2`), re-uploads `--input`, and re-runs the interrupted item (without consuming a retry) or the full command with the same `MODALBOX_RUN_INDEX`.
+   - **Each replacement is billed and gets a fresh `--max-runtime` of its own.**
+   - If an *item* hits container OOM, that item counts as failed and remaining items continue on a replacement sandbox.
+   - Sandboxes that hit `--max-runtime`, a spend limit, or idle timeout are **not** replaced, nor are persistent `sx-` sandboxes (Modal reports no termination reason for them).
+   - The summary, `run show`, and `--json` (`termination_reason`, `replaced_by`) show why any sandbox ended.
+2. **Failed output copies:** Broken transfers are retried up to 3 times. If output still cannot be copied, that sandbox is **paused** (`$0/hr`) instead of removed and takes no more items. The summary prints the command to copy its output later (note: waking it to copy resumes billing until you pause or remove it).
+3. **Ctrl-C and terminal hangups:** Ctrl-C, closing the terminal, or breaking a pipe stops running commands and removes sandboxes — except any sandbox holding finished, uncopied output, which is paused. Pausing can take several minutes; press Ctrl-C a second time to see what is still in progress, and a third time to exit immediately. Start with `nohup` if a run should survive closing the terminal.
+4. **Hard lifetime (`--max-runtime`):** Default `1h` (`1m`–`24h`), enforced by Modal even if your machine goes offline. Non-persistent/GPU sandboxes terminate; persistent `sx-` sandboxes (`dev`/`lite`) pause.
+5. **Cleaning up stragglers:**
+   - If a sandbox could not be terminated, it stays in `modalbox ls` so you can retry `modalbox rm <box>` (`--yes` skips confirmation in scripts while keeping the local record if termination fails). Only use `modalbox rm --force` if you intentionally want to drop the local record even when termination failed — it warns that the sandbox may still be billing.
+   - Run `modalbox reap` to find running modalbox sandboxes that no local record points to, and `modalbox reap --yes` to terminate orphans created by this host. It skips sandboxes currently being created or woken on this machine. Be careful with `--all-hosts` (it cannot see creates in progress on other machines), and note that untagged `sx-` sandboxes do not appear in `reap`.
 
-### What it costs
+### Tracking costs
 
-The summary ends with an estimate from list prices (read on 2026-12-13) and the command that shows what Modal billed for that run:
+Every run summary prints a list-price estimate (rates read on `2026-12-13`, including any replacement sandboxes, excluding CPU/memory usage above the profile floor) along with the command to query what Modal actually billed:
 
 ```bash
-modalbox cost --filter modalbox_run=<run id>
-modalbox cost --since 72h                    # per box; at most 168h back
-modalbox cost --by tag team                  # per value of a tag set with --tag team=...
+modalbox cost --filter modalbox_run=<run id>   # billed cost for one run
+modalbox cost --since 72h                      # per box (up to 168h back)
+modalbox cost --by tag team                    # grouped by a --tag team=... value
 ```
 
-The estimate covers sandboxes that were lost and their replacements. It leaves out CPU and memory used above the profile's floor. How soon usage appears in Modal's stats is not documented, so a run that just ended may be missing.
+*(Modal does not document how quickly usage appears in sandbox stats, so a run that just ended may not show up immediately. Persistent `sx-` sandboxes are untagged and appear under `(untagged)`.)*
+
+---
 
 ## Recipes
 
-A recipe is a TOML file that describes a workload: GPU preferences, image layers, setup commands, Volumes, an optional service, and a batch command.
+A **recipe** is a TOML file describing a complete workload: GPU preferences, container image layers, one-time setup commands, Volumes, Secrets, environment variables, an optional service, and a default batch command.
 
 ```bash
 modalbox recipe ls
 modalbox run --recipe blender -n 4 --input ./scene.blend --collect ./renders
-modalbox up studio --recipe comfyui          # the same kind of recipe as an interactive box
+modalbox up studio --recipe comfyui    # launch the same recipe as an interactive devbox
 ```
 
-The first `run` of a recipe on a machine creates one extra billed sandbox, runs the setup in it, saves a snapshot and removes it. It prints the licence and the maximum cost of the setup time first. Later runs start from the snapshot until you change something that shapes it: the image, setup, `env`, Volumes or Secrets. A run doesn't start the recipe's service and opens only the ports you give with `--port`. `modalbox recipe prepare` does only this step. If another process on the machine is already preparing the same recipe, the second one stops with an error instead of paying for it again.
+### How recipe preparation works
 
-**All four built-in recipes are `untested`:** they were written from upstream documentation and have not been brought up on Modal.
+The first time you `modalbox run --recipe ...` on a machine, modalbox:
+1. Prints the recipe's licence summary and maximum setup cost.
+2. Starts one extra billed sandbox, runs the recipe's setup commands, snapshots the result, and removes the setup sandbox.
+3. Reuses that snapshot on all future runs until you change something that shapes it (image, setup, `env`, Volumes, or Secrets) or pass `--rebuild`.
 
-| Recipe | GPU preference | Before you use it |
+You can also run only the preparation step with `modalbox recipe prepare <name|path>`. If another process on the same machine is already preparing the same recipe, the second process stops with an error instead of paying twice. During `run`, a recipe's interactive service is not started and only ports explicitly passed with `--port` are opened.
+
+Ctrl-C during `recipe prepare` removes the setup sandbox; during `up --recipe` it pauses the box (just like a failed setup) so you can inspect it.
+
+### Built-in recipes
+
+> **All four built-in recipes are currently `untested`:** they were written from upstream documentation and have not yet been brought up on Modal.
+
+| Recipe | GPU preference | Notes, security, and licence caveats |
 | :--- | :--- | :--- |
-| `blender` | L4, T4 | Blender 5.2.5 LTS, Cycles on CUDA. With `-n N`, each sandbox renders every Nth frame. |
-| `comfyui` | L4, A100 | **The web UI has no authentication. Anyone with the Modal tunnel URL for port 8188 can use it**, so don't share the URL (use `modalbox tunnel` for private access without exposing a port). Setup downloads about 17 GB of FLUX.1 [schnell] weights to a Volume. |
-| `trellis` | A100, H100 | **Treat as non-commercial.** The TRELLIS.2 code and weights are MIT, but it loads nvdiffrast, nvdiffrec and RMBG-2.0, which are non-commercial. Needs a Modal secret `huggingface-secret` with an `HF_TOKEN` that has been granted access to two gated models (DINOv3 and RMBG-2.0). |
-| `hunyuan3d` | A100, H100 | **Tencent's licence does not apply in the EU, the UK or South Korea, so use there is unlicensed.** It also requires a separate licence above 1 million monthly active users and forbids using outputs to improve other AI models. |
+| `blender` | `L4, T4` | Blender 5.2.5 LTS with Cycles on CUDA. With `-n N`, each sandbox renders every Nth frame. |
+| `comfyui` | `L4, A100` | **No web UI authentication:** anyone with the Modal tunnel URL for port `8188` can use it — do not share the URL (use `modalbox tunnel` for private access without exposing a port). Setup downloads ~17 GB of FLUX.1 [schnell] weights to a Volume. |
+| `trellis` | `A100, H100` | **Non-commercial dependencies:** TRELLIS.2 itself is MIT, but loads nvdiffrast, nvdiffrec, and RMBG-2.0 (non-commercial). Requires a Modal secret `huggingface-secret` containing an `HF_TOKEN` with access to gated DINOv3 and RMBG-2.0 models. |
+| `hunyuan3d` | `A100, H100` | **Geographic & commercial restrictions:** Tencent's licence does not apply in the EU, UK, or South Korea (unlicensed there), requires a separate licence above 1M MAU, and forbids using outputs to improve other AI models. |
 
-`modalbox recipe ls` prints each recipe's `licence` field in full. It is a summary, so read the upstream licences before you rely on it. To write your own recipe, save the output of `modalbox recipe show NAME` as `./name.toml`, edit it, and run `modalbox recipe check ./name.toml`. Your own recipes don't need a `description`, `status`, `status_note` or `licence`. Its batch command should read `$MODALBOX_INPUT` and write to `$MODALBOX_OUTPUT`.
+Run `modalbox recipe ls` to read each recipe's full `licence` summary, and always verify upstream licences yourself.
 
-Ctrl-C during `recipe prepare` removes the sandbox. During `up --recipe` it pauses the box, as a failed setup does. In both, press Ctrl-C again to see what is left, and once more to exit without waiting.
+### Writing your own recipe
+
+```bash
+modalbox recipe show blender > ./my-job.toml   # start from an existing recipe
+# edit ./my-job.toml (custom recipes don't need description, status, status_note, or licence)
+modalbox recipe check ./my-job.toml            # validate offline without contacting Modal
+modalbox run --recipe ./my-job.toml -n 2 --input ./data --collect ./out
+```
+
+In your custom recipe's `[batch]` command, read inputs from `$MODALBOX_INPUT` and write results to `$MODALBOX_OUTPUT`.
+
+---
+
+## Interactive devboxes
+
+The same boxes double as persistent cloud devboxes that pause automatically when idle and wake when you connect:
+
+```bash
+modalbox up dev1 --volume hf-cache:/cache --repo https://github.com/org/app.git --env-file ./.env.local
+modalbox ssh dev1                       # interactive shell (auto-wakes if paused)
+modalbox ssh -A dev1 -- claude          # forward SSH agent and run a command
+modalbox tunnel dev1 3000               # forward port 3000 privately to 127.0.0.1:3000
+sftp modalbox-dev1                      # transfer files over SFTP
+modalbox ls --refresh                   # live status and estimated hourly burn rate
+modalbox status dev1                    # SSH host, exposed port URLs, recent events
+modalbox pause --all                    # stop billing on all running boxes
+```
+
+### Profiles and pre-installed tools
+
+| Profile | Runtime | CPU / memory floor | Idle timeout | Pause mechanism | Pre-installed tools |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `dev` *(default)* | VM | 0.5 CPU, 512 MiB | 30m | Persistent sandbox (`sx-`) | Ubuntu 24.04, Python 3, `git`, `claude`, `codex`, Go, Node.js 22, `gh`, C compiler, `ripgrep`, `fd`, `tmux`, lazy-started Docker |
+| `lite` | gVisor | 0.25 CPU, 256 MiB | 30m | Persistent sandbox (`sx-`) | Ubuntu 24.04, Python 3, `git` (small image) |
+| `gpu` *(implied by `--gpu`)* | gVisor | none | 10m (5m–10m) | Disk snapshot (`im-...`) | Ubuntu 24.04, Python 3, `git` (small image) |
+
+- Where a Modal workspace does not support persistent sandboxes, `dev` and `lite` boxes automatically fall back to disk snapshots like `gpu`.
+- On `lite` and `gpu` boxes, install system dependencies with `sudo apt-get install` (e.g. `build-essential python3-dev` for compiled Python packages) and Python packages in a `venv`.
+
+### Connecting editors and SSH tools
+
+Because `modalbox init` registers `Host modalbox-*` in `~/.ssh/config`, any OpenSSH tool connects as user `dev`:
+
+```bash
+cursor --remote ssh-remote+modalbox-dev1 /home/dev/workspace
+code   --remote ssh-remote+modalbox-dev1 /home/dev/workspace
+ssh modalbox-dev1 -- codex app-server
+```
+
+### Private vs. public ports
+
+A box opens **no ports** by default.
+
+- **Private access (recommended):** Leave out `--port` and forward ports over SSH:
+  ```bash
+  modalbox tunnel dev1 3000                # http://127.0.0.1:3000 -> box:3000
+  modalbox tunnel dev1 3000:8080 6006      # custom local:remote mapping, multiple ports
+  modalbox ssh -L 8188:127.0.0.1:8188 ml   # forward while opening a shell
+  ```
+- **Public URL (`--port`):** Passing `--port 3000` exposes a **public Modal tunnel URL** with **no login in front of it**. Anyone with the URL can reach that service. Run `modalbox status <box>` to see exposed ports and URLs.
+
+### Waking a GPU box on a different GPU
+
+If a paused GPU box's original GPU type is out of capacity on Modal, you can wake it on another type or a preference list:
+
+```bash
+modalbox wake ml --gpu L4,A10G,A100
+```
+
+Your disk and files stay identical, the hourly price matches the granted GPU, and the box remembers the new GPU list for future wakes (including auto-wakes via `ssh`).
+
+### Forking a box for parallel coding agents
+
+`modalbox fork` snapshots a box once, spins up up to 16 clones (`dev1-f1` .. `dev1-fN`), runs a command in each clone's git repo, and collects each clone's changes as a patch file:
+
+```bash
+modalbox fork dev1 -n 5 --collect ./forks --timeout 45m -- \
+  claude -p "fix the flaky test in pkg/queue"
+```
+
+- Each clone's commits, edits, and new untracked files (excluding ignored files and pre-existing dirty changes) are saved to `./forks/<run id>/<clone>.patch`. Apply a winning patch with `git apply`, or inspect a clone with `modalbox ssh dev1-f3`.
+- `--after pause|keep|rm` controls what happens to each clone as soon as it finishes (default: `pause` with a command, `keep` without one). Existing patches are never overwritten; if a patch cannot be copied (including when the workdir is not a git repo), that clone is paused even with `--after rm`.
+- Clones inherit profile, GPU, exposed ports, secrets, Volumes, and tags. Commands see `MODALBOX_FORK_INDEX` (`1`..`N`), `MODALBOX_FORK_COUNT`, `MODALBOX_FORK_NAME`, and `MODALBOX_FORK_SOURCE`.
+- Wake a paused persistent `dev`/`lite` box before forking it.
+
+---
 
 ## Snapshots
 
-```bash
-modalbox snapshot ml --name base-v1          # kept until you delete it; --ttl 14d lets it expire
-modalbox up ml2 --gpu L4 --from base-v1
-modalbox snapshot ls
-modalbox snapshot rm base-v1                 # deletes the image on Modal, permanently
-modalbox snapshot prune                      # lists images nothing here uses; --delete deletes them
-```
-
-- `snapshot rm` and `snapshot prune --delete` **permanently delete images on Modal**. They check only this machine's state, so look through the list first if you gave an image ID to another machine or script. `snapshot rm --keep-image` removes only the local record.
-- Pausing a GPU box, `fork`, `run --from <box>` and `up --from <box>` each leave an image that **does not expire**. These accumulate, and Modal's SDK has no call to list them, so run `prune` now and then.
-- When a GPU box stops by itself, its last state is in an exit snapshot, which Modal keeps for 30 days. `ls`, `status` and `doctor` warn in the last 7 days.
-- If Modal can't say whether that exit snapshot exists, `wake` fails rather than continue from an older snapshot, and you can try again. `modalbox wake ml --accept-older-snapshot` continues from the older one and loses what changed after it.
-- A GPU box wakes on the GPU type it was created with, and can't start while Modal has none free. `modalbox wake ml --gpu L4,A10G,A100` accepts other types, in order of preference, and the box keeps that list for later wakes. Its files stay the same, but the hourly price is that of the GPU it gets.
-
-## Upload speed
-
-In Modal's Go SDK v0.12.1, each write to an exec's stdin is one unary RPC that the caller waits for (`cpStdin.Write` calls `TaskExecStdinWrite`). SFTP hands modalbox 32 KiB at a time. At about 35 ms per round trip that allows roughly 0.9 MiB/s, and the benchmark below measured 0.79 MiB/s up against 7.06 MiB/s down.
-
-modalbox now keeps one write in flight and sends whatever arrived meanwhile as the next one, up to 256 KiB. A single keystroke is still sent at once. **The effect has not been measured on Modal.** To compare, in a checkout:
+Save reusable disk states and share them across boxes or batch runs:
 
 ```bash
-MODALBOX_EXEC_STDIN_CHUNK=off make bench    # one RPC per read, as before
-make bench                                  # batched; the variable also takes a size, such as 1M
+modalbox snapshot ml --name base-v1        # kept until deleted (--ttl 14d to auto-expire)
+modalbox up ml2 --gpu L4 --from base-v1    # boot a new box from the snapshot
+modalbox snapshot ls                       # list saved snapshots
+modalbox snapshot rm base-v1               # permanently deletes the image on Modal
+modalbox snapshot prune                    # preview unused images (--delete removes them on Modal)
 ```
 
-## Benchmark
+- **Permanent deletion:** `snapshot rm` and `snapshot prune --delete` permanently delete images on Modal based only on this machine's local state. Check the list first if another machine or script uses an image ID. Pass `snapshot rm --keep-image` to remove only the local record.
+- **Pruning:** Pausing GPU boxes, `fork`, `run --from <box>`, and `up --from <box>` create non-expiring snapshots on Modal. Run `modalbox snapshot prune` periodically to clean up ones nothing references anymore.
+- **Exit snapshots:** When a GPU box stops on its own (idle or session timeout), Modal keeps its exit snapshot for 30 days. `ls`, `status`, and `doctor` warn in the last 7 days. If Modal cannot confirm whether that exit snapshot exists, `wake` fails safely so you can retry rather than silently rolling back; pass `modalbox wake <box> --accept-older-snapshot` only if you want to discard changes since the previous snapshot.
 
-`make bench`, in a checkout, builds and runs `cmd/modalbox-bench`, a separate program that is not part of the release. It times what a user waits for, on real, billed `bench-<hex>` boxes that it removes afterwards. If you interrupt it while a box is waking, it lets the wake finish first (up to 30 seconds), so that the new sandbox can be removed too. The defaults are 3 runs, the `lite` profile and an 8 MiB payload. This is an excerpt from one such run, on one machine on one day, in a workspace without persistent sandboxes. **It predates the upload batching described above.**
+---
+
+## MCP server
+
+`modalbox mcp` exposes box management and batch runs over stdio JSON-RPC 2.0 (Model Context Protocol) for AI coding agents and desktop clients.
+
+### Automatic client setup
+
+```bash
+modalbox setup claude-code --allow-dir ~/renders   # targets: claude-code, claude-desktop, codex, cursor, all
+modalbox setup all --dry-run                       # preview changes without writing anything
+modalbox setup claude-code --uninstall             # remove registration
+```
+
+- `setup` updates only modalbox's entry (mode `0600`, following symlinks including `~/.ssh/config`) and preserves custom `env` blocks/arguments — except for Claude Code (when `claude` CLI is installed) and Codex (when `codex` CLI is installed), whose `mcp add` commands cannot carry over custom `env`/extra settings; `setup` warns before replacing them. If `codex` is not on `PATH` (or `--config` is given), `setup codex` updates `~/.ssh/config` and prints a copy-pasteable TOML snippet.
+
+### Available MCP tools
+
+- **Box tools:** `modalbox_list`, `modalbox_create` (setting `gpu` implies `gpu` profile), `modalbox_wake`, `modalbox_pause`, `modalbox_exec`, `modalbox_status`, `modalbox_snapshot`, `modalbox_rm`
+- **Run tools:** `modalbox_recipes`, `modalbox_run` (supports `dry_run` to preview the plan first), `modalbox_run_status` (reports uncopied outputs as `unsaved_output`), `modalbox_run_cancel`
+- Unknown arguments are rejected so typos never fail silently; expiring snapshots and similar issues are surfaced in `warnings`.
+
+### Security and lifecycle
+
+- **Directory allowlist (`--allow-dir`):** **An agent can upload any file inside an allowed directory to a sandbox with network access.** Only allow directories you are comfortable sharing. Repeat `--allow-dir` to allow multiple directories. Re-running `setup` without `--allow-dir` keeps previously registered directories; passing `--allow-dir` replaces them. If none are configured, runs may only access the server's working directory — or no local files at all if that directory is (or contains) your home directory.
+- **Limits & disconnect cleanup:** One MCP server allows up to 3 active runs and 16 sandboxes at once. Runs belong to the server session: when the client disconnects, sandboxes are removed (or paused if they hold finished, uncopied output). If the server is hard-killed before pausing completes, sandboxes remain in `modalbox ls` until their `max_runtime_secs` unless you pause or remove them. Use CLI `modalbox run` for jobs that should outlive your client.
+
+---
+
+## Multi-machine hub
+
+`modalbox serve` exposes a control REST API (`/api/v1/*`) and SSH WebSocket bridge (`/api/v1/boxes/{name}/ssh`) so secondary machines (like a laptop) can use your boxes without holding Modal credentials.
+
+```bash
+# On the host machine that holds your Modal credentials
+modalbox serve --addr 0.0.0.0:4321            # generates and prints a hub token the first time
+
+# On a secondary machine (no Modal credentials needed)
+modalbox init --hub http://<hub-host>:4321 --hub-token "<token>"
+modalbox ls
+modalbox ssh web
+modalbox tunnel web 3000                      # private port forwarding works through the hub too
+```
+
+By default, `modalbox serve` listens on `127.0.0.1:4321`. You can also keep it on loopback behind an HTTP reverse proxy such as Tailscale Serve, Caddy, or nginx.
+
+- **What works from a hub client:** `ls`, `status`, `wake` (without `--gpu` or `--accept-older-snapshot`), `pause` (completes on the hub even if the client disconnects), `ssh`, and `tunnel`.
+- **What must run on the hub host:** `up`, `run` (including `run ls` and `run show`), `recipe prepare`, `fork`, `rm`, `snapshot`, `reap`, `cost`, and benchmarks.
+
+### Hub authentication
+
+Whoever can reach the hub API can inspect, wake, pause, and SSH into your boxes.
+
+| Request origin | `GET /api/v1/health` | All other `/api/v1/*` |
+| :--- | :--- | :--- |
+| Local (loopback, no forwarding headers, localhost/loopback `Host`) | Open | Hub token (if configured) |
+| Remote (non-loopback, or via reverse proxy headers) | Open | Hub token required |
+| Remote, no hub token configured | Open | `403 Forbidden` |
+
+- **Token setup:** Binding to a non-loopback `--addr` automatically generates and saves `hub_token` in `~/.modalbox/config.toml`. You can also set `--hub-token` or `MODALBOX_HUB_TOKEN` (required when exposing a loopback `serve` behind an HTTP reverse proxy). To rotate the token, update it and restart `serve`.
+- **Client headers:** Send `Authorization: Bearer <token>` or `X-Modalbox-Auth: <token>`.
+- **Rate limiting:** Remote clients are limited to 10 failed auth attempts per minute; after that, all credentialed requests get `429` until the minute resets.
+
+> **Warning — do not TCP-forward `serve` without a hub token:** Tools like `ssh -L`, `socat`, and `tailscale serve --tcp` deliver traffic from loopback with no HTTP forwarding headers, making remote traffic look local and skipping auth if `hub_token` is unset. Always configure a hub token or use an HTTP reverse proxy / non-loopback `--addr`.
+
+---
+
+## Command reference
+
+Run `modalbox <command> --help` for every flag and default.
+
+| Category | Commands | Purpose |
+| :--- | :--- | :--- |
+| **Setup** | `init`, `doctor`, `setup <client>` | Initialize `~/.modalbox` & SSH config, check health, register MCP clients |
+| **Batch runs** | `run [flags] -- cmd...` | Fan out N sandboxes, run command or `--items` queue, collect outputs, clean up |
+| | `run --resume <run id>` | Continue unfinished work from an earlier run |
+| | `run ls`, `run show <run id>` | Inspect past runs and saved logs offline |
+| **Recipes** | `recipe ls`, `show`, `check`, `prepare` | Discover, inspect, validate, and pre-build workload recipes |
+| **Devboxes** | `up <box>`, `wake`, `pause`, `rm` | Create, wake (including `--gpu`), pause (`$0/hr`), and terminate boxes |
+| | `ls`, `status <box>` | List boxes with burn-rate estimates; view SSH host, exposed ports, events |
+| | `ssh [flags] <box> [-- cmd...]` | Interactive shell, `-A` agent forwarding, `-L` port forwarding, remote exec |
+| | `tunnel <box> <port...>` | Forward box ports privately to localhost over SSH |
+| | `fork <box> [-- cmd...]` | Snapshot a box once, run N parallel clones, collect git patches |
+| **Snapshots** | `snapshot <box>`, `ls`, `rm`, `prune` | Create, list, delete, and clean up unused Modal disk snapshots |
+| **Billing & ops** | `cost`, `reap` | Query Modal billed usage; find and clean up orphaned sandboxes |
+| **Servers** | `mcp`, `serve` | Run the stdio MCP server; run the multi-machine hub API & SSH bridge |
+
+---
+
+## What is verified and unverified
+
+On **2026-12-24**, the `lite`, `dev` (VM and gVisor), and `gpu` (T4) images were built and started on Modal, and `up`, SSH, SFTP, `pause`, `wake`, `run`, `fork --collect`, `cost`, `reap` (listing), and idle/session limits worked — each exercised once or a few times.
+
+The following have unit tests with fakes, **not** live Modal runs:
+
+- **Built-in recipes** (`blender`, `comfyui`, `trellis`, `hunyuan3d`) and the images they build.
+- **`reap --yes`, `snapshot prune --delete`, `wake --gpu`, MCP run tools, and runs with many sandboxes.**
+- **Preemption, OOM kills, and automatic replacement:** Termination reason parsing comes from Modal's Go SDK source and has not yet been observed during a real preemption on Modal.
+- **Idle timeout during long commands:** Modal's docs state a sandbox stays active while an `exec` command runs. One T4 sandbox with a 5-minute idle timeout ran a silent 7.5-minute command to completion; `dev` and `lite` boxes were not tested, and background processes left behind after an exec ends do not count as activity.
+- **Large disk snapshots:** modalbox allows up to 20 minutes for a snapshot; multi-gigabyte disk snapshot times have not been measured (keep weights on Volumes).
+- **Expired images:** How Modal reports an expired snapshot versus a deleted one has not been observed.
+- **Upload batching speedup:** Implemented, not yet re-benchmarked on Modal.
+
+---
+
+## Benchmarks and upload speed
+
+### Upload speed
+
+In Modal's Go SDK (`v0.12.1`), each write to an exec's stdin is a synchronous unary RPC (`TaskExecStdinWrite`). Because SFTP writes 32 KiB chunks, a ~35 ms round trip caps single-write uploads around 0.9 MiB/s (measured at 0.79 MiB/s up vs. 7.06 MiB/s down below).
+
+modalbox now pipelines one write in flight and coalesces arriving data up to 256 KiB while still sending single keystrokes immediately. **The speedup has not been measured on Modal yet.** To compare from a checkout:
+
+```bash
+MODALBOX_EXEC_STDIN_CHUNK=off make bench   # unbatched (one RPC per read)
+make bench                                 # batched (or set e.g. MODALBOX_EXEC_STDIN_CHUNK=1M)
+```
+
+### Benchmark (`make bench`)
+
+`make bench` (in a git checkout) builds and runs `cmd/modalbox-bench`, which times user-perceived latency on real, billed `bench-<hex>` boxes and removes them afterwards (defaults: 3 runs, `lite` profile, 8 MiB payload).
+
+Sample run on one machine in a workspace without persistent sandboxes (**predates upload batching**; no GPU sandbox measured):
 
 ```text
 PHASE                         N   MEDIAN  P90    MIN    MAX    MIB/S
@@ -204,160 +606,24 @@ wake.ssh                      3   2.00s   2.35s  1.89s  2.43s
 terminate                     3   984ms   1.09s  647ms  1.12s
 ```
 
-`ssh.connect` is a new connection to a running box, `ssh.exec` is a command over an open one, and `wake.ssh` is a connection to a paused box, including the wake. `create.persistent_rejected` is the time until Modal refused a persistent sandbox and modalbox fell back to an ordinary one. No GPU sandbox was measured.
+Run `./bin/modalbox-bench` directly to customize `--profile`, `--gpu`, `--runs`, `--size`, `--warmup`, or `--json`. To log phase timings for regular SSH sessions, set `MODALBOX_TIMINGS_FILE=/path/trace.jsonl`.
 
-For other settings, run `./bin/modalbox-bench` yourself: `--profile`, `--gpu`, `--runs` and `--size` change the setup, `--warmup` keeps a cold image build out of the first create, and `--json` prints the full report. With `MODALBOX_TIMINGS_FILE=/path/trace.jsonl`, every SSH connection through modalbox appends its own phase timings to that file.
-
-## What is unverified
-
-On 2026-12-24 the `lite`, `dev` (VM and gVisor) and `gpu` (T4) images were built and started on Modal, and create, SSH, SFTP, pause, wake, `run`, `fork --collect`, `cost`, listing with `reap`, and idle and session limits worked, each tried once or a few times. This is still open:
-
-- **The built-in recipes** and the images they build.
-- **`reap --yes`, `snapshot prune --delete`, the MCP run tools, and runs with many sandboxes** have unit tests with fakes but have not run against Modal.
-- **Idle timeout during a long command.** GPU boxes have an idle timeout of 5 to 10 minutes. [Modal's documentation](https://modal.com/docs/guide/sandbox-lifecycle) says a sandbox is active while a command started with `exec` runs, which is how modalbox starts yours. One T4 sandbox with a 5-minute timeout did run a silent 7.5-minute command to its end. Work that you leave in the background after the command has ended does not count. `dev` and `lite` boxes were not tested.
-- **Snapshots of large disks.** modalbox allows 20 minutes for a snapshot. How long a box with many gigabytes installed takes has not been measured. Keep model weights on a Volume.
-- **Replacing lost sandboxes.** That Modal reports why a sandbox ended comes from the source of its SDK. No preemption, out-of-memory kill or replacement has been seen on Modal yet.
-- **Expired images.** How Modal reports a snapshot that has expired, as opposed to one that was deleted, has not been observed.
-
-## Devboxes
-
-The same boxes work as longer-lived development machines. A box pauses when it is idle, and connecting to it wakes it.
-
-```bash
-modalbox up dev1 --volume hf-cache:/cache --port 3000,8000 \
-  --repo https://github.com/org/app.git --env-file ./.env.local
-modalbox ssh dev1 -- claude                  # -A forwards your SSH agent; -L forwards ports
-modalbox tunnel dev1 3000                    # private localhost forwarding over SSH
-sftp modalbox-dev1
-modalbox ls --refresh                        # status and estimated hourly rate
-modalbox pause --all
-```
-
-SSH and SFTP run over Modal's exec stream into an on-demand `sshd -i`, so no SSH port is open. A box has no open ports at all unless you ask for them with `--port` or use a recipe that lists some.
-
-**A port you expose is public.** `--port 3000` gives the box a Modal tunnel URL for that port, and anyone who has the URL can use whatever listens there. modalbox puts no login in front of it. To reach a port privately, leave out `--port` and forward it over SSH: `modalbox tunnel dev1 3000` (binds `127.0.0.1` by default; `<local>:<remote>` and multiple ports work too, or pass `-L` to `modalbox ssh`). `modalbox status <box>` lists the exposed ports and who can reach them.
-
-Every box has Ubuntu 24.04, Python 3 and `git`. `dev` boxes also have `claude`, `codex`, Go, Node.js 22, `gh`, a C compiler, `ripgrep`, `fd` and `tmux`, and Docker, which starts on first use. `lite` and `gpu` boxes leave these out so that their image stays small; install what a job needs with `sudo apt-get install` (`build-essential python3-dev` for Python packages that compile), and Python packages in a virtual environment (`python3 -m venv`).
-
-| Profile | Runtime | CPU / memory floor | Idle timeout | How it pauses |
-| :--- | :--- | :--- | :--- | :--- |
-| `dev` (default) | VM | 0.5 CPU, 512 MiB | 30m | Persistent sandbox (`sx-`) |
-| `lite` | gVisor | 0.25 CPU, 256 MiB | 30m | Persistent sandbox (`sx-`) |
-| `gpu` (implied by `--gpu`) | gVisor | none | 10m (5m to 10m) | Snapshot, then a new sandbox on wake |
-
-Persistent sandboxes are not available in every workspace. Where Modal refuses them, `dev` and `lite` boxes are snapshot-backed like `gpu` ones.
-
-### Editors and SSH clients
-
-`modalbox init` writes a `Host modalbox-*` block, so any OpenSSH client can connect to `modalbox-<box>` as user `dev`:
-
-```bash
-cursor --remote ssh-remote+modalbox-dev1 /home/dev/workspace
-code   --remote ssh-remote+modalbox-dev1 /home/dev/workspace
-ssh modalbox-dev1 -- codex app-server
-```
-
-`modalbox status <box>` prints the SSH host and the URLs of exposed ports.
-
-### Fork a box for coding agents
-
-```bash
-modalbox fork dev1 -n 5 --collect ./forks --timeout 45m -- claude -p "fix the flaky test in pkg/queue"
-```
-
-This snapshots `dev1` once, starts `dev1-f1` to `dev1-f5` from it, and runs the command in each clone's repo checkout. Each clone's changes are saved as `./forks/<run id>/<clone>.patch`, and the clone is paused as soon as that is done, without waiting for the others. Apply one with `git apply`, or open the clone with `modalbox ssh dev1-f3`.
-
-- The patch holds commits, edits and new untracked files made by the command. Ignored files, and uncommitted work that `dev1` already had, are left out. An existing patch is never replaced. If a patch can't be copied, its clone is paused even with `--after rm`. That includes a clone whose working directory isn't in a git repository, because there is no patch to make from it. The summary says why, and how to copy the files or discard them, and `fork` exits with an error.
-- `--after pause|keep|rm` decides what happens to the clones. The default is `pause` with a command and `keep` without one. `-n` is 1 to 16, default 2.
-- Clones inherit the source's profile, GPU, exposed ports, secrets, Volumes and tags. The command sees `MODALBOX_FORK_INDEX` (1 to `_COUNT`, whatever the number in the clone's name), `_COUNT`, `_NAME` and `_SOURCE`.
-- Wake a paused persistent `dev` or `lite` box before you fork it.
-
-## MCP server
-
-`modalbox mcp` lets an MCP client manage boxes and start batch runs. `setup` registers it:
-
-```bash
-modalbox setup claude-code --allow-dir ~/renders     # or claude-desktop, codex, cursor, all
-modalbox setup all --dry-run                         # preview; --uninstall removes it
-```
-
-- **Box tools:** `modalbox_list`, `_create`, `_wake`, `_pause`, `_exec`, `_status`, `_snapshot`, `_rm`. For `_create`, giving a `gpu` implies the `gpu` profile.
-- **Run tools:** `modalbox_recipes`, `modalbox_run` (with `dry_run` to see the plan first), `modalbox_run_status`, `modalbox_run_cancel`.
-- All tools refuse arguments they don't know, so a misspelled one has no silent effect.
-
-**An agent can upload any file in an allowed directory** to a sandbox with network access, so allow only directories you would share. `--allow-dir` can be repeated, and `setup` writes it into the client's registration. Running `setup` again without it keeps the registered directories; with it, they are replaced. If none are registered, runs may use the directory the server was started in, or no local files at all if that is, or contains, your home directory.
-
-`setup` changes only modalbox's own entry in a client's config and keeps an `env` block and arguments you added to it. The exceptions are Claude Code (with `claude` installed) and Codex (with `codex` installed), which register through the client's own `mcp add` command: if an existing entry has to be replaced, `env` and other settings in it are lost. `setup` names them first, and `--dry-run` shows this without changing anything. When `codex` is not on `PATH` (or `--config` is given), `setup codex` still updates `~/.ssh/config` and prints a copy-pasteable TOML snippet for `config.toml` instead of editing it directly. Config files are written with mode 0600, and symlinks, including `~/.ssh/config`, are followed rather than replaced.
-
-One server allows 3 active runs and 16 sandboxes at a time. Its runs end when the client disconnects: their sandboxes are removed, or paused if they hold finished output that isn't copied yet. If the client kills the server before such a pause is done, the sandbox stays in `modalbox ls` and is billed until its [maximum runtime](#how-sandboxes-get-shut-down) unless you pause or remove it. Use `modalbox run` for work that must outlive the client. Tools report problems such as an expiring snapshot in `warnings`, and `modalbox_run_status` shows output that couldn't be copied as `unsaved_output`.
-
-## Hub server
-
-`modalbox serve` runs the hub control REST API (`/api/v1/*`) and SSH WebSocket bridge (`/api/v1/boxes/{name}/ssh`) so other machines can list, wake, pause and connect to your boxes without holding Modal credentials. By default it listens on `127.0.0.1:4321`; pass `--addr` to bind another address, or put a reverse proxy (such as Tailscale Serve, Caddy or nginx) in front of it.
-
-```bash
-# On the machine that holds the Modal credentials
-modalbox serve --addr 0.0.0.0:4321           # creates and prints a hub token the first time
-
-# On another machine, without Modal credentials
-modalbox init --hub http://<hub-host>:4321 --hub-token "<token>"
-modalbox ssh web
-modalbox tunnel web 3000                     # private port forwarding works through the hub too
-```
-
-A hub client can list, wake, pause, SSH into and tunnel ports to boxes. The hub finishes a pause even if the client disconnects. `up`, `run` (also `run ls` and `run show`), `recipe prepare`, `fork`, `rm`, `snapshot`, `reap` and `cost` must run on the hub machine, and so must the benchmark.
-
-### Authentication
-
-Whoever can reach the hub API can inspect, wake, pause and open SSH sessions to your boxes. It tells requests apart as follows.
-
-| Request | `GET /api/v1/health` | Other `/api/v1/*` |
-| :--- | :--- | :--- |
-| Local | Open | Hub token, if one is configured |
-| Remote | Open | Hub token |
-| Remote, no hub token configured | Open | `403` |
-
-A request is local only if it comes from a loopback address, has no forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-Ip`, `Tailscale-*`), and its `Host` is `localhost`, `*.localhost` or a loopback IP. Traffic through reverse proxies such as Tailscale Serve, Caddy or nginx is therefore remote, and so are web pages that use DNS rebinding.
-
-> **Don't forward the serve port at the TCP level without a hub token.** `ssh -L`, `socat` and `tailscale serve --tcp` deliver connections from loopback without forwarding headers, so they look local and skip the token check if no `hub_token` is configured. Set `--hub-token` / `hub_token` or use an HTTP reverse proxy or non-loopback `--addr`.
-
-- **Token.** `serve` creates one automatically when `--addr` is non-loopback and none is set, and saves it as `hub_token` in `~/.modalbox/config.toml`. `--hub-token` or `MODALBOX_HUB_TOKEN` sets your own (also required if you expose loopback `serve` behind an HTTP reverse proxy). To rotate it, change it and restart `serve`.
-- **Clients** send `Authorization: Bearer <token>` (or `X-Modalbox-Auth: <token>`).
-- **Failed attempts** are limited to 10 per minute for each remote client. After that, every request with a credential gets `429` until the minute is over, even with the right token.
-
-## Command reference
-
-`modalbox <command> --help` has every flag.
-
-| Command | Purpose |
-| :--- | :--- |
-| `run [flags] -- cmd...` | Start N short-lived sandboxes, run a command in each, collect outputs, remove them |
-| `run --resume <run id>` | Do what an earlier run did not finish |
-| `run ls`, `run show <run id>` | List past runs; show one, or its saved logs |
-| `recipe ls`, `show`, `check`, `prepare` | List, print, validate and prepare recipes |
-| `snapshot <box>`, `snapshot ls`, `rm`, `prune` | Take, list and delete snapshots |
-| `cost`, `reap` | Show what Modal billed; find sandboxes left running |
-| `up <box>`, `wake`, `pause`, `rm` | Create a box and manage its lifecycle |
-| `fork <box> [-- cmd...]` | Clone a box N times, optionally run a command in each |
-| `ls`, `status <box>` | Inspect boxes, their ports and how to connect |
-| `ssh [flags] <box> [-- cmd...]` | Open a shell, forward ports (`-L`), or run a command |
-| `tunnel <box> <port...>` | Forward local ports to a box over SSH (loopback by default) |
-| `serve`, `mcp`, `setup <client>` | Hub control API and SSH bridge, MCP server, client registration |
-| `init`, `doctor` | Set up and check |
-
-State is in `~/.modalbox` (`MODALBOX_DIR` changes this) and belongs to one machine: another machine does not see your boxes, snapshots, prepared recipes or past runs unless it connects through the hub.
+---
 
 ## Development
 
 ```bash
-make check       # gofmt, go vet, go test -race, bash -n on the scripts
-make build       # ./bin/modalbox
-make build-all   # macOS, Linux and Windows on arm64 and amd64, into ./dist
-make smoke       # end-to-end test on Modal; creates billed sandboxes
-make bench       # cmd/modalbox-bench on Modal; creates billed sandboxes
+make check                 # gofmt, go vet, go test -race, bash -n on shell scripts
+make build                 # build ./bin/modalbox
+make build-all             # cross-compile all 6 release targets into ./dist
+GOOS=windows go vet ./...  # verify Windows build
+make smoke                 # end-to-end Modal smoke test (creates billed sandboxes!)
+make bench                 # run cmd/modalbox-bench on Modal (creates billed sandboxes!)
 ```
 
-[CI](.github/workflows/ci.yml) runs `make check` on Linux and macOS and cross-compiles all targets. Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml), which publishes the binaries and `checksums.txt`. [NOTES.md](NOTES.md) records what we learned about the Modal Go SDK and how the code is organised.
+- [CI](.github/workflows/ci.yml) runs `make check` on Linux and macOS and cross-compiles all 6 release targets (`darwin`/`linux`/`windows` × `amd64`/`arm64`).
+- Pushing a `v*` tag triggers the [release workflow](.github/workflows/release.yml), publishing binaries and `checksums.txt`.
+- Read [NOTES.md](NOTES.md) for Modal Go SDK behaviour, locking rules, and architecture notes before modifying core packages.
 
 ## License
 
