@@ -39,7 +39,7 @@ func newRecipeInfo(r *recipe.Recipe) recipeInfo {
 
 func (s *Server) toolRecipes(rawArgs json.RawMessage) toolCallResult {
 	var args recipesArgs
-	if err := unmarshalStrict(rawArgs, &args); err != nil {
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
 		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
 	}
 	if strings.TrimSpace(args.Name) != "" {

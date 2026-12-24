@@ -66,9 +66,13 @@ type Deps struct {
 	// to, in any stable form. Saved recipe snapshots are kept apart by it,
 	// because an image exists only where it was created.
 	Workspace string
-	// Pause and Remove default to boxops.Pause and boxops.Remove.
+	// Pause and Remove default to boxops.Pause and boxops.Remove on Lifecycle.
+	// Leave them unset outside tests: one that calls another client hides what
+	// it does from a wrapper that the MCP server puts around Lifecycle.
 	Pause  func(ctx context.Context, box *types.Box) (*types.Box, error)
 	Remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
+	// BeforeTeardown, if set, is called by the default Pause and Remove first.
+	BeforeTeardown func(ctx context.Context, box *types.Box)
 	// AfterTimeout bounds teardown of each sandbox (default 5m).
 	AfterTimeout time.Duration
 	// NewRunID generates run ids (default fanout.NewRunID).
@@ -91,11 +95,17 @@ func (d *Deps) fillDefaults() {
 	}
 	if d.Pause == nil {
 		d.Pause = func(ctx context.Context, b *types.Box) (*types.Box, error) {
+			if d.BeforeTeardown != nil {
+				d.BeforeTeardown(ctx, b)
+			}
 			return boxops.Pause(ctx, b, d.Store, d.Lifecycle)
 		}
 	}
 	if d.Remove == nil {
 		d.Remove = func(ctx context.Context, b *types.Box, _ io.Writer) error {
+			if d.BeforeTeardown != nil {
+				d.BeforeTeardown(ctx, b)
+			}
 			return boxops.Remove(ctx, b, d.Store, d.Lifecycle)
 		}
 	}

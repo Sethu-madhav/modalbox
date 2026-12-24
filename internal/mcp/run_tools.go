@@ -129,18 +129,6 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 	}
 }
 
-// unmarshalStrict is unmarshalArgs that rejects unknown names: a misspelled
-// dry_run must not start a run.
-func unmarshalStrict(raw json.RawMessage, dst any) error {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
-}
-
 type runInput struct {
 	Local  string `json:"local"`
 	Remote string `json:"remote,omitempty"`
@@ -390,7 +378,7 @@ func (s *Server) toolRun(ctx context.Context, rawArgs json.RawMessage) toolCallR
 		return toolErrorResult(m.cfg.Unavailable.Error())
 	}
 	var args runArgs
-	if err := unmarshalStrict(rawArgs, &args); err != nil {
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
 		return toolErrorResult(fmt.Sprintf("invalid arguments, nothing was started: %v", err))
 	}
 	opts, err := args.options(m.paths)
@@ -582,7 +570,7 @@ func (r *managedRun) view(outputLines int) runView {
 
 func (s *Server) toolRunStatus(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
 	var args runStatusArgs
-	if err := unmarshalStrict(rawArgs, &args); err != nil {
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
 		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
 	}
 	if args.RunID == "" {
@@ -621,7 +609,7 @@ func (s *Server) toolRunCancel(rawArgs json.RawMessage) toolCallResult {
 	var args struct {
 		RunID string `json:"run_id"`
 	}
-	if err := unmarshalStrict(rawArgs, &args); err != nil {
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
 		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
 	}
 	if strings.TrimSpace(args.RunID) == "" {

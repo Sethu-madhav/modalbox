@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 )
@@ -45,7 +46,7 @@ func ResolveAllowedDirs(given []string) ([]string, error) {
 		if real, err := filepath.EvalSymlinks(home); err == nil {
 			home = real
 		}
-		if within(home, dir) || filepath.Dir(dir) == dir {
+		if mayBeWithin(home, dir) || filepath.Dir(dir) == dir {
 			return nil, nil
 		}
 		return []string{dir}, nil
@@ -83,8 +84,42 @@ func realDir(p string) (string, error) {
 	return real, nil
 }
 
-// within reports whether p is dir or below it; both absolute and clean.
+// within reports whether p is dir or below it; both absolute, clean and with
+// symlinks resolved. It decides what is allowed, so names that differ only in
+// case or Unicode form count as the same directory only if the file system says
+// so: macOS and Windows can have volumes and directories that are case-sensitive.
 func within(p, dir string) bool {
+	want, err := os.Lstat(dir)
+	if err != nil {
+		return withinOS(p, dir, "") // dir is gone; compare the names as they are
+	}
+	for cur := p; ; {
+		if cur == dir {
+			return true
+		}
+		if fi, err := os.Lstat(cur); err == nil && os.SameFile(fi, want) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+// mayBeWithin is within for refusing a directory. It also says yes when only the
+// case differs and the system usually ignores that, whether p can be looked up
+// or not.
+func mayBeWithin(p, dir string) bool {
+	return within(p, dir) || withinOS(p, dir, runtime.GOOS)
+}
+
+// withinOS compares only the names, as a default file system of goos would.
+func withinOS(p, dir, goos string) bool {
+	if goos == "darwin" || goos == "windows" {
+		p, dir = strings.ToLower(p), strings.ToLower(dir)
+	}
 	rel, err := filepath.Rel(dir, p)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }

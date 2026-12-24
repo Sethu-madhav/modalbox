@@ -119,6 +119,41 @@ func TestRunsRemoveUnderTheBoxLock(t *testing.T) {
 	}
 }
 
+// The hook runs before a sandbox is paused or removed, and the tracker still sees
+// how that ends.
+func TestTrackBoxesCallsBeforeTeardown(t *testing.T) {
+	t.Setenv("MODALBOX_DIR", t.TempDir())
+	ctx := context.Background()
+	lc := &mockLifecycle{}
+	st := &lockCheckStore{memStore: newMemStore(), lc: &removerLifecycle{}, deleteErr: errors.New("disk full")}
+	var before []string
+	deps := batch.Deps{Store: st, Lifecycle: lc, BeforeTeardown: func(_ context.Context, b *types.Box) {
+		before = append(before, fmt.Sprintf("%s after %d", b.Name, lc.pauseCalls+lc.terminateCalls))
+	}}
+	boxes := trackBoxes(&deps)
+	for _, name := range []string{"paused", "removed"} {
+		box := &types.Box{Name: name, SandboxID: "sb-" + name}
+		_ = st.CreateBox(ctx, box)
+		boxes.add(box)
+	}
+	if _, err := deps.Pause(ctx, boxes.find("paused").member.Box); err != nil {
+		t.Fatal(err)
+	}
+	gone := boxes.find("removed").member.Box
+	if err := deps.Remove(ctx, gone, io.Discard); err == nil {
+		t.Error("the failed removal was reported as done")
+	}
+	if got := strings.Join(before, ", "); got != "paused after 0, removed after 1" {
+		t.Errorf("hook calls: %s", got)
+	}
+	if left := boxes.running(); len(left) != 0 {
+		t.Errorf("running = %v", left)
+	}
+	if _, err := deps.Pause(ctx, gone); !errors.Is(err, fanout.ErrAlreadyRemoved) {
+		t.Errorf("pause = %v, want ErrAlreadyRemoved", err)
+	}
+}
+
 // Another process saves a snapshot of the running box while it is "woken".
 func TestMCPWakeKeepsASnapshotSavedMeanwhile(t *testing.T) {
 	for tool, args := range map[string]string{

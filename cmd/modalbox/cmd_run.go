@@ -232,13 +232,8 @@ func newBatchDeps(cfg *types.Config, st types.Store, lifecycle types.LifecycleCl
 			DockerLazyScript: image.DockerLazyScript,
 		},
 		Workspace: workspace,
-		Pause: func(ctx context.Context, b *types.Box) (*types.Box, error) {
+		BeforeTeardown: func(ctx context.Context, b *types.Box) {
 			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
-			return pauseLocalBox(ctx, b, st, lifecycle)
-		},
-		Remove: func(ctx context.Context, b *types.Box, errOut io.Writer) error {
-			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
-			return removeLocalBox(ctx, b, st, lifecycle, false, errOut)
 		},
 	}
 }
