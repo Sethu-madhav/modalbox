@@ -2038,7 +2038,7 @@ func buildImageSpec(opts types.CreateOpts) imageSpec {
 		}
 		return imageSpec{
 			RegistryTag: base,
-			Layers:      RecipeImageLayers(opts.InitScript, opts.DockerLazyScript, cmds),
+			Layers:      RecipeImageLayers(opts.InitScript, cmds),
 		}
 	}
 	initScript, dockerLazyScript := opts.InitScript, opts.DockerLazyScript
@@ -2050,8 +2050,8 @@ func buildImageSpec(opts types.CreateOpts) imageSpec {
 		return imageSpec{RegistryTag: trimmed}
 	default:
 		return imageSpec{
-			RegistryTag:        defaultBaseRegistryImage,
-			DockerfileCommands: DefaultImageCommands(initScript, dockerLazyScript),
+			RegistryTag: defaultBaseRegistryImage,
+			Layers:      DefaultImageLayers(opts.Profile, opts.Runtime, initScript, dockerLazyScript),
 		}
 	}
 }

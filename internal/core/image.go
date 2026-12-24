@@ -4,15 +4,24 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-const defaultBaseRegistryImage = "ubuntu:24.04"
+const (
+	defaultBaseRegistryImage = "ubuntu:24.04"
+	defaultGoVersion         = "go1.27.5"
+)
 
 const fallbackInitScript = `#!/usr/bin/env bash
 set -euo pipefail
 
 mkdir -p /home/dev/.ssh /etc/modalbox /run/sshd
 chmod 700 /home/dev/.ssh
+
+if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
+  ssh-keygen -A >/dev/null 2>&1 || true
+fi
 
 if [ -n "${MODALBOX_USER_ENV_B64:-}" ]; then
   ( umask 077 && printf '%s' "$MODALBOX_USER_ENV_B64" | base64 -d > /home/dev/.modalbox_env )
@@ -31,7 +40,7 @@ if [ "${1:-}" = "--bootstrap" ]; then
   {
     printf 'MODALBOX_AUTH_TOKEN=%q\n' "${MODALBOX_AUTH_TOKEN:-}"
     printf 'MODALBOX_SERVICES=%q\n' "${MODALBOX_SERVICES:-}"
-    printf 'MODALBOX_PORT=%q\n' "${MODALBOX_PORT:-3773}"
+    printf 'MODALBOX_PORT=%q\n' "${MODALBOX_PORT:-}"
   } > /etc/modalbox/config.env
   chmod 600 /etc/modalbox/config.env
   exit 0
@@ -68,72 +77,54 @@ fi
 exec "$REAL_DOCKER" "$@"
 `
 
-// DefaultImageCommands returns Dockerfile instructions applied on top of
-// ubuntu:24.04 to construct the universal modalbox devbox image directly on Modal.
-func DefaultImageCommands(initScript, dockerLazyScript string) []string {
-	return modalboxLayerCommands(initScript, dockerLazyScript, false)
+// DefaultImageLayers returns tiered, cache-friendly DockerfileCommands layers
+// applied on top of ubuntu:24.04 for default modalbox images:
+//   - lite / gpu (gVisor): [slimBase, scripts]
+//   - dev (gVisor):        [slimBase, devboxWithoutDocker, scripts]
+//   - dev (VM):            [slimBase, devboxWithDocker, scripts]
+//
+// Because Modal caches each DockerfileCommands call as its own layer, keeping
+// init.sh (and docker-lazy.sh) in the final layer ensures script changes never
+// invalidate apt or toolchain caches.
+func DefaultImageLayers(profile types.ProfileName, runtime types.Runtime, initScript, dockerLazyScript string) [][]string {
+	includeDevbox := profile == types.ProfileDev || runtime == types.RuntimeVM
+	includeDocker := runtime == types.RuntimeVM
+
+	layers := make([][]string, 0, 3)
+	layers = append(layers, slimBaseLayerCommands(false))
+	if includeDevbox {
+		layers = append(layers, devboxLayerCommands(includeDocker))
+	}
+	layers = append(layers, scriptsLayerCommands(initScript, dockerLazyScript, includeDocker))
+	return layers
 }
 
-// modalboxLayerCommands renders the modalbox layer. With portable=false it is
-// the default image's layer for ubuntu:24.04, kept in step with
-// image/Dockerfile. With portable=true (recipe images) it also works on other
-// Ubuntu 22.04/24.04 bases such as nvidia/cuda images: it checks the base OS,
+// slimBaseLayerCommands renders the slim modalbox base layer shared by lite,
+// gpu, dev, and recipe images. It installs OpenSSH, Python, Git, procps, and
+// the dev user without baking shared SSH host keys (modalbox-init generates
+// unique host keys on first boot).
+//
+// With portable=true (recipe images), it also works on other Ubuntu
+// 22.04/24.04 bases such as nvidia/cuda images: it checks /etc/os-release,
 // clears the base image's ENTRYPOINT (Modal replaces only CMD, so a base
-// ENTRYPOINT would otherwise wrap modalbox-init), picks the Docker apt suite
-// from /etc/os-release instead of assuming noble, keeps the base image's PATH,
-// and installs the script RecipeImageEnvCaptureCommand runs.
-func modalboxLayerCommands(initScript, dockerLazyScript string, portable bool) []string {
-	if strings.TrimSpace(initScript) == "" {
-		initScript = fallbackInitScript
-	}
-	if strings.TrimSpace(dockerLazyScript) == "" {
-		dockerLazyScript = fallbackDockerLazyScript
-	}
-
-	initB64 := base64.StdEncoding.EncodeToString([]byte(initScript))
-	dockerB64 := base64.StdEncoding.EncodeToString([]byte(dockerLazyScript))
-
-	dockerSuite := "noble"
+// ENTRYPOINT would otherwise wrap modalbox-init), preserves the base image's
+// PATH, and installs imageEnvCaptureScript and /usr/local/lib/modalbox/services.
+func slimBaseLayerCommands(portable bool) []string {
 	pathEnv := "/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	if portable {
-		dockerSuite = "$(. /etc/os-release && echo \"$VERSION_CODENAME\")"
 		pathEnv = "/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:$PATH"
 	}
 
 	cmds := []string{
 		"ENV DEBIAN_FRONTEND=noninteractive",
 		"RUN apt-get update && apt-get install -y --no-install-recommends " +
-			"openssh-server openssh-client tmux git ripgrep fd-find jq curl ca-certificates gnupg " +
-			"build-essential sudo python3 python3-pip python3-venv unzip wget iproute2 netcat-openbsd procps locales " +
-			"&& ln -sf /usr/bin/fdfind /usr/local/bin/fd " +
+			"openssh-server openssh-client git curl ca-certificates sudo python3 python3-venv procps locales " +
 			"&& locale-gen en_US.UTF-8 " +
-			"&& rm -rf /var/lib/apt/lists/*",
-		"RUN install -m 0755 -d /etc/apt/keyrings " +
-			"&& (curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg " +
-			"&& chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg " +
-			"&& echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" > /etc/apt/sources.list.d/github-cli.list " +
-			"&& apt-get update && apt-get install -y --no-install-recommends gh) " +
-			"|| (rm -f /etc/apt/sources.list.d/github-cli.list && apt-get update && apt-get install -y --no-install-recommends gh || true) " +
-			"&& rm -rf /var/lib/apt/lists/*",
-		"RUN install -m 0755 -d /etc/apt/keyrings " +
-			"&& curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg " +
-			"&& chmod a+r /etc/apt/keyrings/nodesource.gpg " +
-			"&& echo \"deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main\" > /etc/apt/sources.list.d/nodesource.list " +
-			"&& apt-get update && apt-get install -y --no-install-recommends nodejs " +
-			"&& rm -rf /var/lib/apt/lists/*",
-		"RUN ARCH=\"$(dpkg --print-architecture)\" " +
-			"&& { GO_VER=\"$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -n1 || true)\" && [ -n \"${GO_VER}\" ] || GO_VER=\"go1.24.2\"; } " +
-			"&& curl -fsSL \"https://go.dev/dl/${GO_VER}.linux-${ARCH}.tar.gz\" | tar -C /usr/local -xz",
-		"RUN install -m 0755 -d /etc/apt/keyrings " +
-			"&& curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc " +
-			"&& chmod a+r /etc/apt/keyrings/docker.asc " +
-			"&& echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu " + dockerSuite + " stable\" > /etc/apt/sources.list.d/docker.list " +
-			"&& apt-get update && apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin " +
+			"&& rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub " +
 			"&& rm -rf /var/lib/apt/lists/*",
 		"RUN if id -u ubuntu >/dev/null 2>&1; then userdel -r ubuntu || true; fi " +
 			"&& if getent group ubuntu >/dev/null 2>&1; then groupdel ubuntu || true; fi " +
-			"&& (getent group docker >/dev/null 2>&1 || groupadd docker) " +
-			"&& (id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo,docker dev) " +
+			"&& (id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo dev) " +
 			"&& usermod -p '*' dev " +
 			"&& echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev " +
 			"&& chmod 0440 /etc/sudoers.d/dev",
@@ -152,26 +143,22 @@ func modalboxLayerCommands(initScript, dockerLazyScript string, portable bool) [
 			"'ClientAliveCountMax 3' " +
 			"'AcceptEnv LANG LC_*' " +
 			"> /etc/ssh/sshd_config.d/modalbox.conf " +
-			"&& ssh-keygen -A && /usr/sbin/sshd -t",
+			"&& ssh-keygen -t ed25519 -f /tmp/modalbox-sshd-test -N \"\" -q " +
+			"&& /usr/sbin/sshd -t -h /tmp/modalbox-sshd-test " +
+			"&& rm -f /tmp/modalbox-sshd-test /tmp/modalbox-sshd-test.pub",
 		"RUN printf '%s\\n' 'export PATH=\"/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH}\"' '[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env' > /etc/profile.d/modalbox.sh " +
 			"&& chmod 0644 /etc/profile.d/modalbox.sh " +
 			"&& { printf '%s\\n' 'export PATH=\"/usr/local/bin:/usr/local/go/bin:/home/dev/.local/bin:${PATH}\"' '[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env'; [ -f /home/dev/.bashrc ] && cat /home/dev/.bashrc || true; } > /home/dev/.bashrc.tmp " +
 			"&& mv /home/dev/.bashrc.tmp /home/dev/.bashrc " +
-			"&& chown dev:dev /home/dev/.bashrc",
-		"RUN npm install -g --prefix /usr/local @anthropic-ai/claude-code @openai/codex " +
-			"&& (npm install -g --prefix /usr/local t3 || true) " +
-			"&& (npm cache clean --force || true) " +
-			"&& mkdir -p /home/dev/.claude /home/dev/.codex /home/dev/.t3 /home/dev/.ssh /home/dev/.local/bin /home/dev/workspace /etc/modalbox /var/lock/modalbox " +
+			"&& mkdir -p /home/dev/.ssh /home/dev/.local/bin /home/dev/workspace /etc/modalbox /var/lock/modalbox " +
 			"&& chmod 0700 /home/dev/.ssh " +
 			"&& chown -R dev:dev /home/dev " +
-			"&& chown dev:docker /var/lock/modalbox " +
+			"&& chown dev:dev /var/lock/modalbox " +
 			"&& chmod 0775 /var/lock/modalbox",
-		"RUN mv /usr/bin/docker /usr/local/bin/docker.real",
-		fmt.Sprintf("RUN printf '%%s' '%s' | base64 -d > /usr/local/bin/docker && chmod 0755 /usr/local/bin/docker && ln -sf /usr/local/bin/docker /usr/bin/docker", dockerB64),
-		fmt.Sprintf("RUN printf '%%s' '%s' | base64 -d > /usr/local/bin/modalbox-init && chmod 0755 /usr/local/bin/modalbox-init", initB64),
 		"ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PATH=" + pathEnv,
 		"WORKDIR /home/dev/workspace",
 	}
+
 	if !portable {
 		return cmds
 	}
@@ -186,11 +173,81 @@ func modalboxLayerCommands(initScript, dockerLazyScript string, portable bool) [
 	)
 }
 
+// devboxLayerCommands returns the developer toolchain layer added only for dev
+// and VM boxes (kept in step with image/Dockerfile). Docker CE is installed
+// only when includeDocker is true (VM runtime).
+func devboxLayerCommands(includeDocker bool) []string {
+	cmds := []string{
+		"RUN apt-get update && apt-get install -y --no-install-recommends " +
+			"tmux ripgrep fd-find jq gnupg build-essential python3-pip unzip wget iproute2 netcat-openbsd " +
+			"&& ln -sf /usr/bin/fdfind /usr/local/bin/fd " +
+			"&& rm -rf /var/lib/apt/lists/*",
+		"RUN install -m 0755 -d /etc/apt/keyrings " +
+			"&& (curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg " +
+			"&& chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg " +
+			"&& echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" > /etc/apt/sources.list.d/github-cli.list " +
+			"&& apt-get update && apt-get install -y --no-install-recommends gh) " +
+			"|| (rm -f /etc/apt/sources.list.d/github-cli.list && apt-get update && apt-get install -y --no-install-recommends gh || true) " +
+			"&& rm -rf /var/lib/apt/lists/*",
+		"RUN install -m 0755 -d /etc/apt/keyrings " +
+			"&& curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg " +
+			"&& chmod a+r /etc/apt/keyrings/nodesource.gpg " +
+			"&& echo \"deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main\" > /etc/apt/sources.list.d/nodesource.list " +
+			"&& apt-get update && apt-get install -y --no-install-recommends nodejs " +
+			"&& rm -rf /var/lib/apt/lists/*",
+		"RUN ARCH=\"$(dpkg --print-architecture)\" " +
+			"&& curl -fsSL \"https://go.dev/dl/" + defaultGoVersion + ".linux-${ARCH}.tar.gz\" | tar -C /usr/local -xz",
+		"RUN npm install -g --prefix /usr/local @anthropic-ai/claude-code @openai/codex " +
+			"&& (npm cache clean --force || true) " +
+			"&& mkdir -p /home/dev/.claude /home/dev/.codex " +
+			"&& chown -R dev:dev /home/dev",
+	}
+	if includeDocker {
+		cmds = append(cmds,
+			"RUN install -m 0755 -d /etc/apt/keyrings "+
+				"&& curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc "+
+				"&& chmod a+r /etc/apt/keyrings/docker.asc "+
+				"&& echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable\" > /etc/apt/sources.list.d/docker.list "+
+				"&& apt-get update && apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin "+
+				"&& rm -rf /var/lib/apt/lists/*",
+			"RUN (getent group docker >/dev/null 2>&1 || groupadd docker) "+
+				"&& usermod -aG docker dev "+
+				"&& chown dev:docker /var/lock/modalbox "+
+				"&& chmod 0775 /var/lock/modalbox "+
+				"&& mv /usr/bin/docker /usr/local/bin/docker.real",
+		)
+	}
+	return cmds
+}
+
+// scriptsLayerCommands returns the final layer that installs modalbox-init
+// (and the lazy docker wrapper when includeDocker is true). Keeping scripts
+// in their own last layer ensures editing init.sh or docker-lazy.sh never
+// busts Modal's cache for base, toolchain, or recipe layers.
+func scriptsLayerCommands(initScript, dockerLazyScript string, includeDocker bool) []string {
+	if strings.TrimSpace(initScript) == "" {
+		initScript = fallbackInitScript
+	}
+	initB64 := base64.StdEncoding.EncodeToString([]byte(initScript))
+
+	cmds := []string{
+		fmt.Sprintf("RUN printf '%%s' '%s' | base64 -d > /usr/local/bin/modalbox-init && chmod 0755 /usr/local/bin/modalbox-init", initB64),
+	}
+	if includeDocker {
+		if strings.TrimSpace(dockerLazyScript) == "" {
+			dockerLazyScript = fallbackDockerLazyScript
+		}
+		dockerB64 := base64.StdEncoding.EncodeToString([]byte(dockerLazyScript))
+		cmds = append(cmds,
+			fmt.Sprintf("RUN printf '%%s' '%s' | base64 -d > /usr/local/bin/docker && chmod 0755 /usr/local/bin/docker && ln -sf /usr/local/bin/docker /usr/bin/docker", dockerB64),
+		)
+	}
+	return cmds
+}
+
 // recipeBaseCheck fails the image build early, with a clear message, when a
 // recipe's base image is not one the modalbox layer is known to install on.
-// The layer uses apt, Ubuntu package names (fd-find, ripgrep from universe),
-// the Ubuntu Docker CE repository, and NodeSource; Ubuntu 22.04 and 24.04
-// cover the CUDA images these workloads use.
+// Ubuntu 22.04 and 24.04 cover the CUDA images these workloads use.
 const recipeBaseCheck = `. /etc/os-release 2>/dev/null || { echo "modalbox: recipe base image has no /etc/os-release; use an Ubuntu 22.04 or 24.04 based image" >&2; exit 1; }; ` +
 	`case "${ID:-}:${VERSION_ID:-}" in ubuntu:22.04|ubuntu:24.04) ;; *) echo "modalbox: recipe base image must be Ubuntu 22.04 or 24.04 based (found ${ID:-unknown} ${VERSION_ID:-unknown})" >&2; exit 1 ;; esac`
 
@@ -247,15 +304,18 @@ fi
 `
 
 // RecipeImageLayers returns the image layers for a recipe build, in order:
-// the portable modalbox layer, one layer per recipe command (so editing one
-// command reuses the cached layers before it), and a final layer that records
-// the resulting image ENV for login shells. Modal caches per
-// DockerfileCommands call, so each element is built and cached separately.
-func RecipeImageLayers(initScript, dockerLazyScript string, commands []string) [][]string {
-	layers := make([][]string, 0, len(commands)+2)
-	layers = append(layers, modalboxLayerCommands(initScript, dockerLazyScript, true))
+// the portable slim modalbox base layer, one layer per recipe command (so
+// editing one command reuses the cached layers before it), a layer that
+// records the resulting image ENV for login shells, and a final layer that
+// installs modalbox-init (so editing init.sh never busts recipe build caches).
+// Modal caches per DockerfileCommands call, so each element is built and
+// cached separately.
+func RecipeImageLayers(initScript string, commands []string) [][]string {
+	layers := make([][]string, 0, len(commands)+3)
+	layers = append(layers, slimBaseLayerCommands(true))
 	for _, c := range commands {
 		layers = append(layers, []string{c})
 	}
-	return append(layers, []string{"RUN " + imageEnvCapturePath})
+	layers = append(layers, []string{"RUN " + imageEnvCapturePath})
+	return append(layers, scriptsLayerCommands(initScript, "", false))
 }
