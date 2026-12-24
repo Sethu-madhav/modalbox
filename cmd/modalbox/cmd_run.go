@@ -177,8 +177,8 @@ func refuseHubClient(cfg *types.Config, what string) error {
 	return fmt.Errorf("%s needs local Modal credentials, but this CLI is configured as a secondary hub client (%s); run it on the hub host", what, cfg.HubURL)
 }
 
-// openBatchDeps opens local state and the Modal client for `run` and `recipe
-// prepare`. close must be called when err is nil.
+// openBatchDeps opens local state and the Modal client for `run`, `fork` and
+// `recipe prepare`. close must be called when err is nil.
 func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll func(), err error) {
 	cfg, err := types.LoadConfig()
 	if err != nil {
@@ -207,7 +207,7 @@ func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll f
 	return deps, func() { lifecycle.Close(); _ = st.Close() }, nil
 }
 
-// newBatchDeps is what every way of starting a run has in common: `run`,
+// newBatchDeps is what every way of starting a run has in common: `run`, `fork`,
 // `recipe prepare` and the MCP server. The caller sets BaseOpts.SSHPubKey and
 // the writers. It must stay the only place that sets Workspace, or recipe
 // snapshots prepared one way would not be found another way.

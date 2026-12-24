@@ -273,8 +273,6 @@ func newUpCmd() *cobra.Command {
 
 func parsePortSpecs(specs []string) ([]int, error) { return boxops.ParsePorts(specs) }
 
-func storedSnapshotImage(box *types.Box) string { return boxops.StoredSnapshotImage(box) }
-
 func resolveFromSource(ctx context.Context, from string, st types.Store) (string, *types.Box, error) {
 	return boxops.ResolveSource(ctx, from, st)
 }
