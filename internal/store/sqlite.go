@@ -276,6 +276,10 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_box_name_created_at
 		}
 	}
 
+	if err := s.migrateRuns(); err != nil {
+		return err
+	}
+
 	const createEventsSQL = `
 CREATE TABLE IF NOT EXISTS events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,

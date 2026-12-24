@@ -25,6 +25,7 @@ type Console struct {
 	out    io.Writer // summary destination (stdout)
 	errOut io.Writer // progress (stderr)
 	live   io.Writer // live command stdout (stdout, or stderr with --json)
+	log    io.Writer // copy of the progress lines; nil for none
 }
 
 // NewConsole returns a console writing the summary to out and progress to
@@ -44,6 +45,10 @@ func NewConsole(out, errOut io.Writer, jsonMode bool) *Console {
 	return c
 }
 
+// SetLog makes the console write what goes to Progressf and ErrWriter, but not the
+// commands' output, to w as well. Call it before the console is shared.
+func (c *Console) SetLog(w io.Writer) { c.log = w }
+
 // Out is the summary destination (stdout). It is not locked: write to it only
 // once all concurrent work has finished.
 func (c *Console) Out() io.Writer { return c.out }
@@ -57,10 +62,13 @@ func (c *Console) Progressf(format string, args ...any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, _ = io.WriteString(c.errOut, line)
+	if c.log != nil {
+		_, _ = io.WriteString(c.log, line)
+	}
 }
 
 // ErrWriter returns a stderr writer that holds the console lock per Write.
-func (c *Console) ErrWriter() io.Writer { return &lockedWriter{mu: &c.mu, w: c.errOut} }
+func (c *Console) ErrWriter() io.Writer { return &lockedWriter{mu: &c.mu, w: c.errOut, log: c.log} }
 
 // LiveWriter returns a line writer for a command's stdout, prefixed with
 // "[name] ". Close it when the command is done to flush a partial last line.
@@ -75,13 +83,17 @@ func (c *Console) StderrWriter(name string) *PrefixLineWriter {
 }
 
 type lockedWriter struct {
-	mu *sync.Mutex
-	w  io.Writer
+	mu  *sync.Mutex
+	w   io.Writer
+	log io.Writer // may be nil
 }
 
 func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.log != nil {
+		_, _ = l.log.Write(p)
+	}
 	return l.w.Write(p)
 }
 

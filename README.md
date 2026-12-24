@@ -80,6 +80,21 @@ modalbox run --from ml --gpu L4,A10G,A100 -n 3 --items images.txt --retries 1 \
 - **Inputs.** `--input LOCAL[:REMOTE]` copies a file or directory into every sandbox over the exec channel, which is [slow for large data](#upload-speed). Without `REMOTE` it goes to `/home/dev/inputs/<name>`, or into the recipe's `batch.input_dir`; the command finds that directory in `MODALBOX_INPUT`. The input and output directories can't overlap, because the output directory is emptied. Put model weights and big datasets on a Modal Volume (`--volume NAME:/path`).
 - **Result.** The exit status is 0 only if everything succeeded. `--json` prints the summary as JSON.
 
+### Past runs
+
+modalbox records every run and saves the output of its commands, whether you started it with `run` or an agent did through MCP:
+
+```bash
+modalbox run ls                              # newest first; --limit 0 for all, --json
+modalbox run show <run id>                   # settings, sandboxes, items, problems, cost estimate
+modalbox run show <run id> --logs            # progress lines, then the output of every command
+modalbox run show <run id> --item 3          # one item, all attempts; --sandbox NAME in runs without items
+```
+
+Both commands read local state and need no Modal credentials. A run is on record from the moment its sandboxes are about to be created, and each item is saved as it finishes, so the history also shows how far an interrupted run got. If modalbox was killed, its run stays `running`, and `run show` lists the sandboxes that are still in `modalbox ls`. An item whose output couldn't be copied counts as failed.
+
+The logs are in `~/.modalbox/runs/<run id>/`, readable only by you. **Commands, items and output are saved as they are, so a secret in one of them is saved too.** Of `--env-file`, only the path is recorded. modalbox never deletes logs; you can remove a run's directory yourself, and `run show` then works without `--logs`.
+
 ### How sandboxes get shut down
 
 1. Each sandbox is removed as soon as its own work ends, whether it succeeded, failed or timed out. The exception is one that still [holds output](#batch-runs), which is paused. Ctrl-C, closing the terminal, or ending the program that the output is piped to stops the commands and removes the sandboxes, except those with finished output that isn't copied yet, which are paused. Pausing can take many minutes; press Ctrl-C again to see what is left, and once more to exit without waiting. Start the run with `nohup` if it should survive a closed terminal.
@@ -270,7 +285,7 @@ modalbox ssh web
 modalbox tunnel web 3000                     # private port forwarding works through the hub too
 ```
 
-A hub client can list, wake, pause, SSH into and tunnel ports to boxes. The hub finishes a pause even if the client disconnects. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap` and `cost` must run on the hub machine, and so must the benchmark.
+A hub client can list, wake, pause, SSH into and tunnel ports to boxes. The hub finishes a pause even if the client disconnects. `up`, `run` (also `run ls` and `run show`), `recipe prepare`, `fork`, `rm`, `snapshot`, `reap` and `cost` must run on the hub machine, and so must the benchmark.
 
 ### Authentication
 
@@ -297,6 +312,7 @@ A request is local only if it comes from a loopback address, has no forwarding h
 | Command | Purpose |
 | :--- | :--- |
 | `run [flags] -- cmd...` | Start N short-lived sandboxes, run a command in each, collect outputs, remove them |
+| `run ls`, `run show <run id>` | List past runs; show one, or its saved logs |
 | `recipe ls`, `show`, `check`, `prepare` | List, print, validate and prepare recipes |
 | `snapshot <box>`, `snapshot ls`, `rm`, `prune` | Take, list and delete snapshots |
 | `cost`, `reap` | Show what Modal billed; find sandboxes left running |
@@ -308,7 +324,7 @@ A request is local only if it comes from a loopback address, has no forwarding h
 | `serve`, `mcp`, `setup <client>` | Hub control API and SSH bridge, MCP server, client registration |
 | `init`, `doctor` | Set up and check |
 
-State is in `~/.modalbox` (`MODALBOX_DIR` changes this) and belongs to one machine: another machine does not see your boxes, snapshots or prepared recipes unless it connects through the hub.
+State is in `~/.modalbox` (`MODALBOX_DIR` changes this) and belongs to one machine: another machine does not see your boxes, snapshots, prepared recipes or past runs unless it connects through the hub.
 
 ## Development
 

@@ -84,6 +84,10 @@ type Deps struct {
 	CollectBackoff time.Duration
 	// Live, if not nil, is kept up to date with what the sandboxes are doing.
 	Live *fanout.Live
+	// RunsDir is where Run saves its logs, in a directory named after the run id.
+	// Empty saves none. The record of the run goes to Store, if that is a
+	// types.RunStore.
+	RunsDir string
 }
 
 func (d *Deps) fillDefaults() {
@@ -152,6 +156,8 @@ type runner struct {
 	queue     *fanout.Queue
 	res       *Result
 	collector Collector // nil without CollectDir
+	logs      *runLogs  // nil without Deps.RunsDir
+	history   *history  // nil if Deps.Store keeps none
 }
 
 // Run creates the sandboxes, runs the work, collects outputs, and applies
@@ -166,11 +172,15 @@ type runner struct {
 // whenever the run got as far as creating sandboxes, also with an error; it is
 // nil when the options were invalid or the source image or recipe snapshot
 // could not be produced.
+//
+// From then on the run is on record in deps.Store and its logs are kept in
+// deps.RunsDir. Neither can make a run fail.
 func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if err := opts.Normalize(); err != nil {
 		return nil, err
 	}
 	deps.fillDefaults()
+	startedAt := time.Now()
 
 	runID, names, err := allocateNames(ctx, deps.Store, deps.NewRunID, opts)
 	if err != nil {
@@ -215,6 +225,18 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 			}
 		}()
 	}
+	if deps.RunsDir != "" {
+		if r.logs, err = openRunLogs(deps.RunsDir, runID, console); err != nil {
+			console.Progressf("Warning: the logs of this run are not saved: %v", err)
+		}
+		defer func() {
+			if r.res == nil {
+				r.logs.discard()
+			} else {
+				r.logs.close()
+			}
+		}()
+	}
 	r.printPlan(names, first, hourly)
 
 	var prep *Prepared
@@ -253,6 +275,7 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		Retries:           opts.Retries,
 		OutputPath:        opts.OutputPath,
 		CollectDir:        collectRoot,
+		LogDir:            r.logs.path(),
 		Inputs:            opts.inputs,
 		Tags:              first.Tags,
 		EstHourlyUSD:      hourly,
@@ -289,11 +312,13 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if opts.CollectDir != "" && opts.After == fanout.AfterRm {
 		keepNote = " A sandbox that has finished output which is not copied yet is paused instead."
 	}
+	r.history = startHistory(ctx, deps.Store, console, r.queue, r.record(startedAt))
 	stopNotice := context.AfterFunc(ctx, func() {
 		console.Progressf("Interrupted: stopping commands, letting in-flight creates finish (up to %s), and applying --after=%s to every sandbox...%s", deps.InterruptGrace, opts.After, keepNote)
 		if r.queue != nil {
 			r.queue.Stop()
 		}
+		r.history.interrupted()
 	})
 	defer stopNotice()
 
@@ -330,6 +355,11 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if prep != nil && prep.Cached && !res.Interrupted && noneCreated(members) {
 		console.Progressf("No sandbox could be created from the saved snapshot %s. If Modal no longer has its image %s, prepare the recipe again with --rebuild.", prep.SnapshotID, prep.ImageID)
 	}
+	r.logs.note("Run %s ended (%s) after %s", runID, runStatus(res), fanout.FormatDuration(time.Since(startedAt)))
+	for _, p := range res.Problems {
+		r.logs.note("  problem: %s", p)
+	}
+	r.history.finish(res)
 
 	if !res.OK {
 		return res, fmt.Errorf("run %s finished with %d problem(s): %s", runID, len(res.Problems), strings.Join(res.Problems, "; "))
@@ -409,8 +439,8 @@ func shortDuration(d time.Duration) string {
 	return s
 }
 
-// allocateNames picks a run id whose sandbox names are all free (a generated
-// id is regenerated on the unlikely collision).
+// allocateNames picks a run id that is not in the run history and whose sandbox
+// names are all free (a generated id is regenerated on the unlikely collision).
 func allocateNames(ctx context.Context, st types.Store, gen func() (string, error), opts Options) (string, []string, error) {
 	boxes, err := st.ListBoxes(ctx)
 	if err != nil {
@@ -422,6 +452,7 @@ func allocateNames(ctx context.Context, st types.Store, gen func() (string, erro
 			existing[b.Name] = true
 		}
 	}
+	history, _ := st.(types.RunStore)
 	for attempt := 0; attempt < 5; attempt++ {
 		runID := opts.RunID
 		if runID == "" {
@@ -437,6 +468,14 @@ func allocateNames(ctx context.Context, st types.Store, gen func() (string, erro
 				return "", nil, fmt.Errorf("sandbox name %q: %w", names[i], err)
 			}
 			free = free && !existing[names[i]]
+		}
+		if history != nil && free {
+			if _, err := history.GetRun(ctx, runID); err == nil {
+				if opts.RunID != "" {
+					return "", nil, fmt.Errorf("%w: run %s is already in the history (see `modalbox run show %s`)", types.ErrInvalidConfig, runID, runID)
+				}
+				free = false
+			}
 		}
 		if free {
 			return runID, names, nil
@@ -588,11 +627,16 @@ func (r *runner) baseEnv(s *Sandbox) map[string]string {
 func (r *runner) runOnce(ctx context.Context, s *Sandbox) {
 	r.console.Progressf("[%s] running in %s", s.Name, r.opts.Workdir)
 	hold := func() { r.hold(s, nil) }
+	log := r.logs.command(SandboxLogFile(s.Name))
 	start := time.Now()
 	code, started, err := fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, r.opts.Command),
-		r.baseEnv(s), r.opts.Timeout, fanout.Hooks{Exited: hold}, r.console.LiveWriter(s.Name), r.console.StderrWriter(s.Name))
+		r.baseEnv(s), r.opts.Timeout, fanout.Hooks{Exited: hold}, log.tee(r.console.LiveWriter(s.Name)), log.tee(r.console.StderrWriter(s.Name)))
 	s.Ran = started
 	s.DurationMS = time.Since(start).Milliseconds()
+	if err != nil {
+		log.mark("%v", err)
+	}
+	log.close()
 	if err != nil {
 		s.CommandError = err.Error()
 		r.console.Progressf("[%s] %s", s.Name, s.CommandError)
@@ -658,6 +702,13 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 		}
 		label := fmt.Sprintf("%s #%d", s.Name, it.Index)
 		att := fanout.Attempt{Sandbox: s.Name}
+		logFile := itemLogFile(itemLabel(it, width))
+		log := r.logs.command(logFile)
+		if log != nil {
+			log.mark("attempt %d on %s", len(it.Attempts)+1, s.Name)
+			r.history.setItemLog(it.Index, logFile)
+		}
+		r.history.saveItem(it, "")
 		start := time.Now()
 
 		var code int
@@ -681,14 +732,19 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 			}
 			r.console.Progressf("[%s] item %q", label, it.Value)
 			code, started, err = fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, argv),
-				env, r.opts.Timeout, fanout.Hooks{Started: func() { q.Started(it) }, Exited: func() { r.hold(s, it) }}, r.console.LiveWriter(label), r.console.StderrWriter(label))
+				env, r.opts.Timeout, fanout.Hooks{Started: func() { q.Started(it) }, Exited: func() { r.hold(s, it) }}, log.tee(r.console.LiveWriter(label)), log.tee(r.console.StderrWriter(label)))
 		}
+		if err != nil {
+			log.mark("%v", err)
+		}
+		log.close()
 		att.DurationMS = time.Since(start).Milliseconds()
 
 		switch {
 		case ctx.Err() != nil && (!started || fanout.IsInterrupted(err)):
 			att.Error = fanout.ErrInterrupted
 			q.Interrupt(it, att)
+			r.history.saveItem(it, "")
 			return
 		case ctx.Err() != nil:
 			// The command was over before the interrupt. Nobody will try the
@@ -699,6 +755,7 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 			// hit --max-runtime): hand the item back without using a retry.
 			att.Error = err.Error()
 			q.Release(it, att)
+			r.history.saveItem(it, "")
 			s.Retired = err.Error()
 			r.console.Progressf("[%s] cannot run commands (%v); this sandbox stops taking items and item #%d goes back to the queue", s.Name, err, it.Index)
 			return
@@ -711,6 +768,13 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 		}
 		ok = err == nil && code == 0
 		final := q.Finish(it, att, ok)
+		collect := final && started && r.collector != nil
+		if collect {
+			// Not done yet: if modalbox is killed now, the output is lost.
+			r.history.saveItem(it, types.RunItemCollecting)
+		} else {
+			r.history.saveItem(it, "")
+		}
 		dur := fanout.FormatDuration(time.Duration(att.DurationMS) * time.Millisecond)
 		switch {
 		case ok:
@@ -728,10 +792,11 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 				r.console.Progressf("[%s] failed (%s) after %s; re-queued", label, what, dur)
 			}
 		}
-		if final && started && r.collector != nil {
+		if collect {
 			r.hold(s, it) // also after a timeout
 			c := r.collector.Collect(ctx, s.Member, CollectRequest{Label: itemLabel(it, width), RemotePath: r.opts.OutputPath})
-			it.Output, it.CollectNote, it.CollectError = c.Path, c.Note, c.Err
+			q.Collected(it, c.Path, c.Note, c.Err)
+			r.history.saveItem(it, "")
 			if c.Unsaved {
 				r.keepOutput(ctx, s, it)
 				r.console.Progressf("[%s] takes no more items, because the next one would replace the output of item #%d", s.Name, it.Index)

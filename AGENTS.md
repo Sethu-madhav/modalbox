@@ -53,7 +53,7 @@ Before you push, run `make check`, `make build-all` and the Windows vet. CI runs
 **Things that must change together:**
 
 - `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh`.
-- A new column in `boxes`: both the `CREATE TABLE` and the `boxColumns` list in `internal/store/sqlite.go`, so that existing databases get it.
+- A new column in `boxes`: both the `CREATE TABLE` and the `boxColumns` list in `internal/store/sqlite.go`, so that existing databases get it. For `runs` and `run_items` the same in `internal/store/runs.go`.
 - Prices in `internal/types/pricing.go` and `PriceTableDate`.
 - Behaviour or flags, the command's `--help`, and `README.md`. If the reason isn't obvious from the code, `NOTES.md` too.
 

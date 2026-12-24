@@ -2,6 +2,7 @@ package fanout
 
 import (
 	"context"
+	"slices"
 	"sync"
 )
 
@@ -26,9 +27,10 @@ type Attempt struct {
 	NotCounted bool `json:"not_counted,omitempty"`
 }
 
-// Item is one unit of work in a Queue. Fields are written only by the worker
-// that holds the item (between Next and Finish/Release) and read after the
-// queue is drained.
+// Item is one unit of work in a Queue. Only the queue's methods change it, for
+// the worker that holds the item: from Next until Release, Interrupt or a Finish
+// that is not final, and after a final one for good. That worker may read it.
+// Others use Snapshot until the queue is drained.
 type Item struct {
 	Index    int       `json:"index"`
 	Value    string    `json:"item"`
@@ -221,6 +223,23 @@ func (q *Queue) Finish(it *Item, a Attempt, ok bool) (final bool) {
 	}
 	it.Status = ItemFailed
 	return true
+}
+
+// Collected records what became of the output of an item after its final attempt.
+func (q *Queue) Collected(it *Item, output, note, errText string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	it.Output, it.CollectNote, it.CollectError = output, note, errText
+}
+
+// Snapshot returns a copy of it as it is now, whoever holds it.
+func (q *Queue) Snapshot(it *Item) Item {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return Item{
+		Index: it.Index, Value: it.Value, Status: it.Status, Attempts: slices.Clone(it.Attempts),
+		Output: it.Output, CollectNote: it.CollectNote, CollectError: it.CollectError,
+	}
 }
 
 // Release returns an item to the front of the queue without using up a retry,

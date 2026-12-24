@@ -636,7 +636,9 @@ func TestRunFromSourcesAndGPUDefaults(t *testing.T) {
 
 	// --from a running box: one live snapshot for all sandboxes.
 	h.lc.createOpts = nil
-	if err := runRun(ctx, h.deps(), runOptions{Count: 3, Parallel: 3, From: "ml", Command: []string{"true"}}); err != nil {
+	deps := h.deps()
+	deps.NewRunID = func() (string, error) { return "abc124", nil } // abc123 is in the history now
+	if err := runRun(ctx, deps, runOptions{Count: 3, Parallel: 3, From: "ml", Command: []string{"true"}}); err != nil {
 		t.Fatalf("runRun --from box: %v", err)
 	}
 	if h.lc.snapshotCalls != 1 {

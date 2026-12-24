@@ -184,6 +184,18 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 - `finishOrQuit` in `cmd/modalbox/interrupt.go` handles further Ctrl-Cs in `run`, `fork`, `recipe prepare` and `up`. The second lists what is still going on. The third exits with status 130, leaves the rest as it is, and prints how to save or remove each sandbox. It is ignored within a second of the list, so that pressing the keys several times in a row doesn't leave sandboxes behind.
 - When the MCP server stops, its client may kill it within seconds. `beginStop` therefore removes the sandboxes at once, except those with the only copy of an output, which are paused. `pauseToKeep` sets `keep` on a sandbox before it pauses it, and the mark stays even if the pause fails. `removeOnce` refuses a sandbox that is marked or held in `Live`; both are checked under one lock. The server waits up to 5 minutes, and `types.PauseTimeout` longer for such a pause. It logs these sandboxes first, in case it is killed.
 
+### Run history
+
+`batch.Run` keeps a record of the run in `runs` and `run_items` (through the optional interface `types.RunStore`), and logs in `Deps.RunsDir`. Fork and `recipe prepare` have neither.
+
+- **It never fails a run.** What can't be written is reported once, and `history.finish` tries again. If the run can't be recorded at the start, it has no history at all. Log files swallow write errors for the same reason: `StreamCommand` would otherwise stop reading the command's output.
+- The record starts right before the sandboxes are created. A run that ends earlier, such as one whose recipe can't be prepared, leaves no record, and its log directory is deleted.
+- An item is saved as `collecting`, not `done`, between its last attempt and the end of the copy. If modalbox is killed in between, the output is lost with the sandbox, so nothing may take the item for finished. `done` with a `collect_error` isn't a success either; `batch.CountItems` is the one place that decides.
+- Another worker can take a failed item as soon as `Queue.Finish` has put it back. `history` therefore reads items only through `Queue.Snapshot`, and holds its own lock from there until the row is written, so that an older state can't replace a newer one.
+- `items_done` and `items_failed` in `runs` are written at the end only, because `UpdateRun` writes the whole spec, items included. Before that, count the rows of `run_items`.
+- A run is marked `interrupted` at the first Ctrl-C, not after the teardown, which the user may not wait for. One that is killed stays `running`: there is no lock or PID to tell, so don't present that status as proof that it is alive.
+- `RunSpec` holds what the user asked for, not what the recipe added, so that the recipe can be applied to it again. `Image` is the exception: it is what the sandboxes started from. Relative paths are below `LocalDir`. **Never put values from `EnvVars` into it.**
+
 ## 7. Tags, listing and cost
 
 **Tags.** Every V1 or V2 sandbox gets the tags in `internal/core/tags.go`; `run`, `fork` and `recipe prepare` add `modalbox_run`, and recipes `modalbox_recipe`. If Modal rejects the tags, the sandbox is created without them and the box gets `TagsRejected`. `reap` can't find such a sandbox, or any `sx-` one, and `cost` counts them as "(untagged)".

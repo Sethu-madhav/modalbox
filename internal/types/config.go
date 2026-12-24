@@ -57,6 +57,16 @@ func StateDBPath() (string, error) {
 	return filepath.Join(dir, "state.db"), nil
 }
 
+// RunsDir returns the directory inside StateDir that holds the saved logs of
+// runs, one directory per run id.
+func RunsDir() (string, error) {
+	dir, err := StateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "runs"), nil
+}
+
 // ConfigPath returns the path to config.toml inside StateDir.
 func ConfigPath() (string, error) {
 	dir, err := StateDir()
