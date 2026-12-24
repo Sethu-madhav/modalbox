@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/Sethu-madhav/modalbox/image"
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -46,7 +48,8 @@ func newUpCmd() *cobra.Command {
 		Long: "Creates a new Modal sandbox using the selected profile (dev, lite, or gpu), configures SSH access and optional services, and persists it in the local state database.\n\n" +
 			"--recipe NAME|PATH brings a workload up in one command: a built-in recipe name (see `modalbox recipe ls`) or a recipe file path (use ./name for a file in the current directory). " +
 			"The recipe's image layers are built on Modal on top of the modalbox layer, its setup commands run once as dev after the box starts, and its service (if any) is started by the box's init and again after every wake. " +
-			"If setup fails the box is paused ($0/hr) and kept so you can inspect it, and up exits non-zero.\n\n" + recipe.PrecedenceHelp,
+			"If setup fails or you press Ctrl-C, the box is paused ($0/hr) and kept so you can inspect it, and up exits non-zero. " +
+			"Saving its disk can take many minutes. Press Ctrl-C again to see what is still going on, and once more to exit without waiting.\n\n" + recipe.PrecedenceHelp,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -160,7 +163,12 @@ func newUpCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer st.Close()
+			working := false // the goroutine that may outlive this function has st
+			defer func() {
+				if !working {
+					_ = st.Close()
+				}
+			}()
 
 			if _, err := st.GetBox(ctx, resolvedOpts.Name); err == nil {
 				return fmt.Errorf("%w: %s (use `modalbox wake %s` or `modalbox rm %s`)", types.ErrBoxExists, resolvedOpts.Name, resolvedOpts.Name, resolvedOpts.Name)
@@ -188,67 +196,13 @@ func newUpCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer lifecycle.Close()
 
-			if fromBoxToSnapshot != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Snapshotting source box %q...\n", fromBoxToSnapshot.Name)
-				snapImageID, err := boxops.SnapshotSource(ctx, lifecycle, fromBoxToSnapshot)
-				if err != nil {
-					return err
-				}
-				if w := boxops.SourceWarning(ctx, st, fromBoxToSnapshot.Name, snapImageID); w != "" {
-					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s.\n", w)
-				}
-				resolvedOpts.Image = snapImageID
-			}
-
-			if rec != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Recipe %q (%s): %s\n", rec.Name, rec.Status, rec.StatusNote)
-				if rec.Licence != "" && !skipSetup {
-					fmt.Fprintf(cmd.ErrOrStderr(), "Licence of recipe %q:\n%s\n", rec.Name, indentLines(rec.Licence, "  "))
-				}
-				if resolvedOpts.ImageBuild.IsSet() {
-					fmt.Fprintf(cmd.ErrOrStderr(), "Building the recipe image on Modal if it is not cached (the first build can take a long time; build logs are in the Modal dashboard)...\n")
-				} else if imageRef != "" || fromRef != "" {
-					fmt.Fprintf(cmd.ErrOrStderr(), "Using --image/--from instead of the recipe's image.\n")
-				}
-			}
-			for _, note := range types.GPUNotes(resolvedOpts.GPU) {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Note: %s.\n", note)
-			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "Creating box %q (profile=%s, runtime=%s)...\n", resolvedOpts.Name, resolvedOpts.Profile, resolvedOpts.Runtime)
-
-			box, err := lifecycle.Create(ctx, resolvedOpts)
-			if err != nil {
-				return err
-			}
-
-			detail := fmt.Sprintf("profile=%s runtime=%s sandbox=%s", box.Profile, box.Runtime, box.SandboxID)
-			if box.GPU != "" {
-				detail += " gpu=" + box.GPU
-			}
-			if fromRef != "" {
-				detail += " from=" + fromRef
-			}
-			if rec != nil {
-				detail += " recipe=" + rec.Name
-			}
-			if err := boxops.PersistCreated(ctx, st, lifecycle, box, detail, cmd.ErrOrStderr()); err != nil {
-				return err
-			}
-
-			if rec != nil {
-				if err := provisionRecipe(ctx, lifecycle, st, box, rec, skipSetup, cmd.ErrOrStderr()); err != nil {
-					return err
-				}
-			}
-
-			renderUpSummary(out, box, cfg)
-			printSandboxWarnings(cmd.ErrOrStderr(), box)
-			if rec != nil {
-				renderRecipeSummary(out, box, rec, cfg, skipSetup)
-			}
-			return nil
+			working = true
+			d := upDeps{lc: lifecycle, st: st, cfg: cfg, out: out, errOut: cmd.ErrOrStderr()}
+			return upOrQuit(ctx, d, upRequest{
+				opts: resolvedOpts, snapshotFrom: fromBoxToSnapshot, from: fromRef, recipe: rec, skipSetup: skipSetup,
+				ownImage: imageRef != "" || fromRef != "",
+			}, func() { lifecycle.Close(); _ = st.Close() }, repeatedSignals)
 		},
 	}
 
@@ -269,6 +223,104 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&skipSetup, "skip-setup", false, "With --recipe: do not run the recipe's setup commands (its service is still installed)")
 
 	return cmd
+}
+
+type upDeps struct {
+	lc          types.LifecycleClient
+	st          types.Store
+	cfg         *types.Config
+	live        *fanout.Live // set by upOrQuit
+	out, errOut io.Writer
+}
+
+type upRequest struct {
+	opts         types.CreateOpts // resolved
+	snapshotFrom *types.Box       // --from is this box, which must be snapshotted first
+	from         string           // --from, for the event log
+	recipe       *recipe.Recipe
+	skipSetup    bool
+	ownImage     bool // --image or --from replaces the recipe's image
+}
+
+// upOrQuit is runUp for a user who may press Ctrl-C again (see finishOrQuit).
+// It calls closeAll once the work is over.
+func upOrQuit(ctx context.Context, d upDeps, r upRequest, closeAll func(), repeated func() (<-chan os.Signal, func())) error {
+	d.live = &fanout.Live{}
+	return finishOrQuit(ctx, d.errOut, d.live, repeated, func() error {
+		defer closeAll()
+		return runUp(ctx, d, r)
+	})
+}
+
+// runUp creates the box, records it, sets it up and prints the summary. After an
+// interrupt it still removes a sandbox that cannot be used, and pauses a box
+// whose setup was cut short.
+func runUp(ctx context.Context, d upDeps, r upRequest) error {
+	opts := r.opts
+	if r.snapshotFrom != nil {
+		fmt.Fprintf(d.errOut, "Snapshotting source box %q...\n", r.snapshotFrom.Name)
+		snapImageID, err := boxops.SnapshotSource(ctx, d.lc, r.snapshotFrom)
+		if err != nil {
+			return err
+		}
+		if w := boxops.SourceWarning(ctx, d.st, r.snapshotFrom.Name, snapImageID); w != "" {
+			fmt.Fprintf(d.errOut, "Warning: %s.\n", w)
+		}
+		opts.Image = snapImageID
+	}
+
+	if r.recipe != nil {
+		fmt.Fprintf(d.errOut, "Recipe %q (%s): %s\n", r.recipe.Name, r.recipe.Status, r.recipe.StatusNote)
+		if r.recipe.Licence != "" && !r.skipSetup {
+			fmt.Fprintf(d.errOut, "Licence of recipe %q:\n%s\n", r.recipe.Name, indentLines(r.recipe.Licence, "  "))
+		}
+		if opts.ImageBuild.IsSet() {
+			fmt.Fprintf(d.errOut, "Building the recipe image on Modal if it is not cached (the first build can take a long time; build logs are in the Modal dashboard)...\n")
+		} else if r.ownImage {
+			fmt.Fprintf(d.errOut, "Using --image/--from instead of the recipe's image.\n")
+		}
+	}
+	for _, note := range types.GPUNotes(opts.GPU) {
+		fmt.Fprintf(d.errOut, "Note: %s.\n", note)
+	}
+	fmt.Fprintf(d.errOut, "Creating box %q (profile=%s, runtime=%s)...\n", opts.Name, opts.Profile, opts.Runtime)
+
+	d.live.Creating(opts.Name)
+	defer d.live.Ended(opts.Name)
+	box, err := d.lc.Create(ctx, opts)
+	if err != nil {
+		return err
+	}
+
+	detail := fmt.Sprintf("profile=%s runtime=%s sandbox=%s", box.Profile, box.Runtime, box.SandboxID)
+	if box.GPU != "" {
+		detail += " gpu=" + box.GPU
+	}
+	if r.from != "" {
+		detail += " from=" + r.from
+	}
+	if r.recipe != nil {
+		detail += " recipe=" + r.recipe.Name
+	}
+	if err := boxops.PersistCreated(ctx, d.st, d.lc, box, detail, d.errOut); err != nil {
+		return err
+	}
+
+	if r.recipe != nil {
+		// Said before setup starts, because live is only read after an interrupt,
+		// and that makes provisionRecipe stop the setup and pause the box.
+		d.live.Pausing(box.Name)
+		if err := provisionRecipe(ctx, d.lc, d.st, box, r.recipe, r.skipSetup, d.errOut); err != nil {
+			return err
+		}
+	}
+
+	renderUpSummary(d.out, box, d.cfg)
+	printSandboxWarnings(d.errOut, box)
+	if r.recipe != nil {
+		renderRecipeSummary(d.out, box, r.recipe, d.cfg, r.skipSetup)
+	}
+	return nil
 }
 
 func parsePortSpecs(specs []string) ([]int, error) { return boxops.ParsePorts(specs) }

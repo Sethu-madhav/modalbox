@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -144,5 +145,66 @@ func TestMCPAllowDirFlagMustExist(t *testing.T) {
 	cmd.SetArgs([]string{"mcp", "--allow-dir", filepath.Join(t.TempDir(), "nope")})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--allow-dir") {
 		t.Errorf("error = %v", err)
+	}
+}
+
+// undeletable is a store that cannot delete the records of run sandboxes.
+type undeletable struct{ types.Store }
+
+func (undeletable) DeleteBox(context.Context, string) error { return errors.New("disk full") }
+
+// The MCP server follows its sandboxes through a wrapper around the client. The
+// dependencies as `modalbox mcp` builds them must not go past it: if a sandbox
+// is terminated and only its record stays, it is not billed any more.
+func TestMCPSeesSandboxesEndWithProductionDeps(t *testing.T) {
+	h := newRunHarness(t)
+	// The control master is closed with ssh. Record that instead of doing it.
+	bin := t.TempDir()
+	sshLog := filepath.Join(bin, "log")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" >> '%s'\n", sshLog)
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	st := undeletable{h.st}
+	deps := newBatchDeps(&types.Config{AppName: "modalbox"}, st, h.lc)
+	deps.BaseOpts.SSHPubKey = "ssh-ed25519 AAAAtest user@mac"
+	srv := mcp.NewServerWithOptions(st, h.lc, nil, mcp.WithRuns(mcp.RunsConfig{Deps: deps}))
+	t.Cleanup(srv.StopRuns)
+	call := func(params string) (out struct {
+		RunID            string   `json:"run_id"`
+		State            string   `json:"state"`
+		MayStillBeBilled []string `json:"may_still_be_billed"`
+	}) {
+		t.Helper()
+		b, _ := srv.HandleRequest(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}`))
+		var resp struct {
+			Result struct {
+				Content []struct{ Text string }
+			}
+		}
+		if err := json.Unmarshal(b, &resp); err != nil || len(resp.Result.Content) != 1 {
+			t.Fatalf("response %q: %v", b, err)
+		}
+		if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &out); err != nil {
+			t.Fatalf("answer %q: %v", resp.Result.Content[0].Text, err)
+		}
+		return out
+	}
+	id := call(`{"name":"modalbox_run","arguments":{"command":["true"]}}`).RunID
+	got := call(fmt.Sprintf(`{"name":"modalbox_run_status","arguments":{"run_id":%q,"wait_secs":30}}`, id))
+
+	h.lc.mu.Lock()
+	terminated := append([]string(nil), h.lc.terminated...)
+	h.lc.mu.Unlock()
+	if got.State != "failed" || len(terminated) == 0 {
+		t.Fatalf("state %q, terminated %v; the sandbox was to be terminated and its record to stay", got.State, terminated)
+	}
+	if len(got.MayStillBeBilled) != 0 {
+		t.Errorf("may_still_be_billed = %v, but it was terminated", got.MayStillBeBilled)
+	}
+	if log := readFile(t, sshLog); !strings.Contains(log, "-O exit") || !strings.Contains(log, terminated[0]) {
+		t.Errorf("the SSH control master was not closed: %q", log)
 	}
 }

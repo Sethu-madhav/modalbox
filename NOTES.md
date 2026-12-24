@@ -58,7 +58,7 @@ These are all GPU boxes, and `dev` and `lite` boxes after the fallback. The SDK 
 
 **Time limit.** `SnapshotFilesystem` gives up after 55 seconds unless `Timeout` is set (SDK). `snapshotParams` sets `types.SnapshotTimeout`, 20 minutes. An earlier deadline on the context still applies, so give anything that pauses a box at least `types.PauseTimeout`. How long a very large disk takes is unknown.
 
-**Pause** takes a snapshot with `NoExpiryTTL`, records it, and then terminates the sandbox.
+**Pause** takes a snapshot with `NoExpiryTTL`, records it, and then terminates the sandbox. Once the snapshot exists, the rest ignores cancellation and has `types.SandboxCleanupTimeout`. If the sandbox can't be terminated, the box stays recorded as running and gets the image as an `ImageKindSaved` one: as a pause image it would count as the box's last state, and the next wake would lose what the sandbox did afterwards.
 
 **Exit snapshots.** With `enable_exit_snapshot`, Modal also saves the disk whenever the sandbox exits. We can't choose the lifetime of that image; it is 30 days (docs). If Modal rejects the option, the box is created without it and gets `ExitSnapshotRejected`, because its files are then lost if it stops by itself.
 
@@ -101,8 +101,18 @@ Several modalbox processes often run at once; desktop clients start one `ssh-pro
 - After you get a reservation, look at local state again: the previous holder may just have finished.
 - The age of a sandbox doesn't tell `reap` whether its create is over, because the creation tag is set before the image build and the wait for a GPU. Call `BoxInProgress` first and read local state after it, not the other way round. Neither covers other machines.
 - **Removing.** `boxops.Remove` and `ForceRemove` delete the record while `<box>` is still locked, through the optional interface `types.BoxRemover`. A wake that gets the lock afterwards finds no record and fails, instead of starting a sandbox that nothing points at.
-- **Saving after a wake.** Use `boxops.SaveWoken` after `EnsureRunning`. If the wake changed nothing it writes only the status and the activity time, because writing the whole record could undo a snapshot that another process is saving. `internal/ssh/proxy.go` does the same by hand, because `boxops` imports `ssh`.
-- **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does.
+- **Who saves a box.** `core.ModalClient` saves a wake, pause or snapshot itself, while it holds `<box>`, or returns an error. Callers must not write the record again, because by then another process may have woken the box, and its new sandbox would drop out of the record. Use `boxops.SaveWoken` after `EnsureRunning` and `boxops.SavePaused` after `Pause`. They ask `types.PersistsTo` and write the whole record only for clients that don't save, such as the fakes in tests. `internal/ssh/proxy.go` does the same by hand, because `boxops` imports `ssh`.
+- **The hub** finishes a pause when the client that asked for it disconnects. On shutdown it cancels pauses that still wait for their snapshot, which leaves those boxes running, and waits for the others to end their sandbox and save the box (`pauseTracker`). launchd may kill it before that.
+- **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover` and `BoxStatePersister`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does. A function that holds on to the client inside goes past the wrapper as well. That is why `newBatchDeps` leaves `batch.Deps.Pause` and `Remove` unset and closes the SSH connection in `BeforeTeardown`: otherwise the MCP server would report a sandbox as billed that was terminated but whose record could not be deleted.
+
+### Revisions
+
+`UpdateBox` replaces a record only if its `revision` is the one that was read, and advances it. Otherwise it fails with `types.ErrBoxConflict`. This catches a write without the lock that would undo a newer one.
+
+- **`UpdateBoxStatus` checks the revision but doesn't advance it.** `ls --refresh` and `status` call it without the lock. A pause that has just terminated its sandbox would otherwise fail to save, and lose the snapshot ID, because someone listed the boxes. If only the activity time is new, it checks the sandbox and the status instead of the revision, so that a snapshot saved meanwhile doesn't matter.
+- **The holder of the lock wins.** `saveBox` in `internal/core` reads the new revision after a conflict and tries again, since what it did on Modal is newer. The exception is a record that names a sandbox other than the one it started from. That can only happen if the lock doesn't work, and overwriting it could drop the only trace of a running sandbox. A wake then discards its new sandbox, and a pause or snapshot returns an error with the image ID.
+- modalbox versions from before this column neither check nor advance the revision, so they can still overwrite a newer record.
+- Several processes can migrate a database at once. `addColumn` accepts that another one was faster.
 
 ### A name is not an identity
 
@@ -117,13 +127,19 @@ Another process can take a box name, or remove a box and reuse its name. Use `Bo
 - **Hangup.** Closing the terminal (`SIGHUP`) or the output pipe (`SIGPIPE`) ends a Go program at once by default. `stopOwnersOnHangup` in `cmd/modalbox/hangup.go` turns both into a cancelled context for the commands in `sandboxOwners`. **Add a new command that creates sandboxes to that list**, and write through `cmd.OutOrStdout()` and `cmd.ErrOrStderr()`, because the closed pipe is noticed there. `mcp` handles both signals itself.
 - Under `nohup`, `SIGHUP` is already ignored, and the command keeps going. `SIGPIPE` is caught with `signal.Notify`, not ignored, because child processes would inherit that.
 
+### MCP server
+
+- **The end of `ServeStdio` ends its runs**, so only a client that is gone or framing that can't be followed may end it. A message over 16 MiB is skipped without being kept in memory and answered with an error. The error has no `id`, because that can be anywhere in the part that was skipped.
+- On every way out, `ServeStdio` first stops the runs and waits for their sandboxes, and then waits up to 5 seconds for answers that are still being written. The order matters: a client that no longer reads must not delay the first part. An answer that is finished after the server was told to stop is still sent, because it can name a new sandbox.
+- **Allowed directories.** `within` decides what `--allow-dir` covers and asks the file system (`os.SameFile`) whether two names are the same directory. Ignoring case instead would also allow a different directory on a case-sensitive macOS volume, and would miss other Unicode forms of a name. `mayBeWithin`, which keeps the home directory closed, additionally ignores case on macOS and Windows, since refusing too much does no harm there.
+
 ## 6. Exec, stdin and SSH
 
 SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for stdout and stderr, so no `sshd` daemon runs in the box. Execs go through the Task Command Router.
 
 **Stdin is not a stream.** Each `cpStdin.Write` is one unary `TaskExecStdinWrite` RPC with a byte offset, and the call returns only after the response (SDK). `Close` sends EOF. Throughput is therefore at most the write size divided by the round-trip time. With 32 KiB writes and about 35 ms that is 0.9 MiB/s; the benchmark measured 0.79 MiB/s (observed).
 
-**Batching.** `stream.WrapExecStdin` keeps one write in flight, sends at once when none is, and collects what arrives meanwhile into the next write, up to 256 KiB. A full buffer blocks the writer. The SSH proxy, the hub's SSH bridge and `run --input` use it, and new code that sends bulk data to stdin should too. `MODALBOX_EXEC_STDIN_CHUNK` sets the size (4 KiB to 3 MiB) or turns batching off (`0` or `off`). The effect on Modal is not measured. The router's size limit for this RPC is undocumented; 256 KiB is the SDK's own `streamingStdinChunkSize`.
+**Batching.** `stream.WrapExecStdin` keeps one write in flight, sends at once when none is, and collects what arrives meanwhile into the next write, up to 256 KiB. A full buffer blocks the writer. The SSH proxy, the hub's SSH bridge and `run --input` use it, and new code that sends bulk data to stdin should too. `MODALBOX_EXEC_STDIN_CHUNK` sets the size (4 KiB to 3 MiB) or turns batching off (`0` or `off`). Both ways never call `Write` and `Close` of the SDK's stdin at the same time, because it counts the byte offset without a lock (SDK). An `Abort` therefore returns at once, but the EOF follows only after the write in flight, so limit how long you wait for `Done`. The effect on Modal is not measured. The router's size limit for this RPC is undocumented; 256 KiB is the SDK's own `streamingStdinChunkSize`.
 
 **The streaming alternative.** The SDK has a client-streaming `TaskExecStdinWriteStream`, but reaches it only through `Sandbox.Filesystem` writes, which need an `io.ReadSeeker`. That rules it out for SSH. It could suit `run --input`, which does not use it today.
 
@@ -141,6 +157,8 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
 - `RetryTransfer` tries three times. Wrap an error in `fanout.Permanent` if another try can't help, such as a full local disk.
+- The `--collect` directory is created before anything is billed, so that a wrong path costs nothing. It is removed again if the run ends before its sandboxes.
+- The output directory is emptied before each item, so it must not overlap `MODALBOX_INPUT` or contain an input. `Options.normalizePaths` and the recipe's validation check this.
 - If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. If there is no output directory, `Unsaved` stays unset and `--after` applies as usual.
 
 ### Interrupts
@@ -148,7 +166,7 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 The first Ctrl-C cancels the context. The output of a command that was still running isn't copied, but one that had finished counts as above: if its output isn't completely copied, `Unsaved` is set.
 
 - `fanout.Live` knows at any moment what each sandbox is doing and, from the exit of a command until its output is copied, that it has the only copy (`Hold`, `Release`).
-- `finishOrQuit` in `cmd/modalbox/interrupt.go` handles further Ctrl-Cs in `run` and `fork`. The second lists what is still going on. The third exits with status 130, leaves the rest as it is, and prints how to save or remove each sandbox. It is ignored within a second of the list, so that pressing the keys several times in a row doesn't leave sandboxes behind.
+- `finishOrQuit` in `cmd/modalbox/interrupt.go` handles further Ctrl-Cs in `run`, `fork`, `recipe prepare` and `up`. The second lists what is still going on. The third exits with status 130, leaves the rest as it is, and prints how to save or remove each sandbox. It is ignored within a second of the list, so that pressing the keys several times in a row doesn't leave sandboxes behind.
 - When the MCP server stops, its client may kill it within seconds. `beginStop` therefore removes the sandboxes at once, except those with the only copy of an output, which are paused. `pauseToKeep` sets `keep` on a sandbox before it pauses it, and the mark stays even if the pause fails. `removeOnce` refuses a sandbox that is marked or held in `Live`; both are checked under one lock. The server waits up to 5 minutes, and `types.PauseTimeout` longer for such a pause. It logs these sandboxes first, in case it is killed.
 
 ## 7. Tags, listing and cost
@@ -168,7 +186,9 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 
 ## 9. Images
 
-The default image is `ubuntu:24.04` plus `DefaultImageCommands`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step.
+The default image is `ubuntu:24.04` plus `DefaultImageCommands`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step. `image.go` installs the embedded scripts unless it is given others.
+
+`/usr/bin/docker` is a link to the wrapper at `/usr/local/bin/docker`; the real CLI is `docker.real`. A wrapper that runs `/usr/bin/docker` runs itself for ever.
 
 A recipe image is built in this order:
 

@@ -452,17 +452,29 @@ type trackedBox struct {
 	removeErr error      // of the last removal; guarded by removeMu
 }
 
-// trackBoxes makes deps report to a new tracker.
+// trackBoxes makes deps report to a new tracker. A deps.Remove that ends the
+// sandbox through another client than deps.Lifecycle and then fails would leave
+// the tracker believing that the sandbox still runs.
 func trackBoxes(deps *batch.Deps) *boxTracker {
 	t := &boxTracker{remove: deps.Remove, pause: deps.Pause, live: &fanout.Live{}}
 	deps.Live = t.live
 	st, lc := deps.Store, deps.Lifecycle
+	before := deps.BeforeTeardown
+	if before == nil {
+		before = func(context.Context, *types.Box) {}
+	}
 	tracked := trackedLifecycle{terminateObserver: terminateObserver{lc, t.terminated}, store: st, boxes: t}
 	if t.remove == nil {
-		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error { return boxops.Remove(ctx, b, st, tracked) }
+		t.remove = func(ctx context.Context, b *types.Box, _ io.Writer) error {
+			before(ctx, b)
+			return boxops.Remove(ctx, b, st, tracked)
+		}
 	}
 	if t.pause == nil {
-		t.pause = func(ctx context.Context, b *types.Box) (*types.Box, error) { return boxops.Pause(ctx, b, st, lc) }
+		t.pause = func(ctx context.Context, b *types.Box) (*types.Box, error) {
+			before(ctx, b)
+			return boxops.Pause(ctx, b, st, tracked)
+		}
 	}
 	deps.Lifecycle = tracked
 	deps.Remove, deps.Pause = t.removeOnce, t.pauseToKeep
@@ -492,6 +504,11 @@ func (o terminateObserver) TerminateThen(ctx context.Context, box *types.Box, th
 		o.seen(latest, err)
 		return then(latest, err)
 	})
+}
+
+// PersistsTo implements types.BoxStatePersister.
+func (o terminateObserver) PersistsTo(st types.Store) bool {
+	return types.PersistsTo(o.LifecycleClient, st)
 }
 
 type trackedLifecycle struct {

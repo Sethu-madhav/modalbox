@@ -566,7 +566,11 @@ func (h *runHarness) serve(t *testing.T) *stdioClient {
 	outR, outW := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &stdioClient{in: inW, out: bufio.NewReader(outR), raw: outR, ended: make(chan error, 1), stop: cancel}
-	go func() { c.ended <- h.srv.ServeStdio(ctx, inR, outW) }()
+	go func() {
+		err := h.srv.ServeStdio(ctx, inR, outW)
+		_ = outW.Close() // a test that expects another answer fails at once
+		c.ended <- err
+	}()
 	t.Cleanup(func() { cancel(); _ = inW.Close(); _ = outR.Close() })
 	return c
 }

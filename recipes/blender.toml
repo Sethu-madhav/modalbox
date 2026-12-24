@@ -52,19 +52,21 @@ commands = [
 ]
 
 [batch]
-# Renders every .blend in ~/batch-in and /work/in with its own frame range,
-# resolution and samples into output_dir/<scene>/frame_####.png. With several
-# sandboxes (`modalbox run -n 4`) each renders every 4th frame of every scene;
-# this replaces the scene's own frame step. MODALBOX_ITEM (`--item NAME`)
-# names one scene, which that sandbox then renders completely.
+# Renders every .blend in ~/inputs (MODALBOX_INPUT) and /work/in with its own
+# frame range, resolution and samples into output_dir/<scene>/frame_####.png.
+# With several sandboxes (`modalbox run -n 4`) each renders every 4th frame of
+# every scene; this replaces the scene's own frame step. MODALBOX_ITEM
+# (`--item NAME`) names one scene, which that sandbox then renders completely.
 #
 # -s +N starts N frames after the scene's first frame and -j sets the step
 # (source/creator/creator_args.cc); both must come before -a.
 workdir = "/home/dev"
+input_dir = "/home/dev/inputs"
 output_dir = "/home/dev/batch-out"
 command = '''
 set -euo pipefail
 shopt -s nullglob
+in="${MODALBOX_INPUT:-/home/dev/inputs}"
 out="${MODALBOX_OUTPUT:-/home/dev/batch-out}"
 index="${MODALBOX_RUN_INDEX:-0}"
 count="${MODALBOX_RUN_COUNT:-1}"
@@ -72,17 +74,17 @@ if [ -n "${MODALBOX_ITEM:-}" ]; then
   index=0
   count=1
   scenes=()
-  for f in "$MODALBOX_ITEM" "/home/dev/batch-in/$MODALBOX_ITEM" "/work/in/$MODALBOX_ITEM"; do
+  for f in "$MODALBOX_ITEM" "$in/$MODALBOX_ITEM" "/work/in/$MODALBOX_ITEM"; do
     if [ -f "$f" ]; then scenes=("$f"); break; fi
   done
   if [ "${#scenes[@]}" -eq 0 ]; then
-    echo "scene $MODALBOX_ITEM not found in /home/dev/batch-in or /work/in" >&2
+    echo "scene $MODALBOX_ITEM not found in $in or /work/in" >&2
     exit 1
   fi
 else
-  scenes=(/home/dev/batch-in/*.blend /work/in/*.blend)
+  scenes=("$in"/*.blend /work/in/*.blend)
   if [ "${#scenes[@]}" -eq 0 ]; then
-    echo "no .blend files in /home/dev/batch-in (modalbox run --input scene.blend:/home/dev/batch-in/scene.blend) or /work/in (modal volume put blender-work scene.blend /in/)" >&2
+    echo "no .blend files in $in (modalbox run --recipe blender --input scene.blend --collect ./renders) or /work/in (modal volume put blender-work scene.blend /in/)" >&2
     exit 1
   fi
 fi

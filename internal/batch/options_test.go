@@ -21,6 +21,10 @@ func TestRunOptionsNormalize(t *testing.T) {
 	if err := os.WriteFile(empty, []byte("# nothing\n\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	project := filepath.Join(dir, "project")
+	if err := os.MkdirAll(filepath.Join(project, "out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cmd := []string{"true"}
 	base := func() Options { return Options{Parallel: 4, Command: cmd} }
 
@@ -75,6 +79,10 @@ func TestRunOptionsNormalize(t *testing.T) {
 		{name: "output on volume", mut: func(o *Options) { o.Volumes = []string{"cache:/cache"}; o.OutputPath = "/cache/out" }, wantErr: "Modal Volume"},
 		{name: "output above volume", mut: func(o *Options) { o.Volumes = []string{"cache:/home/dev/outputs/cache"} }, wantErr: "Modal Volume"},
 		{name: "input into output", mut: func(o *Options) { o.Inputs = []string{dir + ":/home/dev/outputs/in"} }, wantErr: "would land in --output"},
+		{name: "input holds output", mut: func(o *Options) { o.Inputs = []string{project + ":/srv/p"}; o.OutputPath = "/srv/p/out" }, wantErr: "would put files into --output"},
+		{name: "output elsewhere in input", mut: func(o *Options) { o.Inputs = []string{project + ":/srv/p"}; o.OutputPath = "/srv/p/new" }},
+		{name: "output is input directory", mut: func(o *Options) { o.OutputPath = DefaultInputDir }, wantErr: "overlaps the input directory"},
+		{name: "output in input directory", mut: func(o *Options) { o.OutputPath = DefaultInputDir + "/out" }, wantErr: "overlaps the input directory"},
 		{name: "long base name", mut: func(o *Options) { o.BaseName = strings.Repeat("b", 57) }, wantErr: "longer than 63"},
 	}
 	for _, tc := range cases {
@@ -106,19 +114,26 @@ func TestParseInput(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	in, err := parseInput(file)
+	parse := func(spec string) (Input, error) {
+		o := Options{Inputs: []string{spec}, Command: []string{"true"}}
+		if err := o.Normalize(); err != nil {
+			return Input{}, err
+		}
+		return o.inputs[0], nil
+	}
+	in, err := parse(file)
 	if err != nil || in.Remote != "/home/dev/inputs/scene.blend" || in.isDir {
 		t.Fatalf("file default = %+v, %v", in, err)
 	}
-	in, err = parseInput(dir + ":/data/assets/")
+	in, err = parse(dir + ":/data/assets/")
 	if err != nil || in.Remote != "/data/assets" || !in.isDir || in.Local != dir {
 		t.Fatalf("dir:remote = %+v, %v", in, err)
 	}
 	// A ':' not followed by an absolute path is part of the local name (C:\data on Windows).
-	if _, err := parseInput(`C:\definitely\missing`); err == nil || !strings.Contains(err.Error(), `C:\definitely\missing`) {
+	if _, err := parse(`C:\definitely\missing`); err == nil || !strings.Contains(err.Error(), `C:\definitely\missing`) {
 		t.Fatalf("windows-style path should be treated as local: %v", err)
 	}
-	if _, err := parseInput(filepath.Join(dir, "missing") + ":/x"); err == nil {
+	if _, err := parse(filepath.Join(dir, "missing") + ":/x"); err == nil {
 		t.Fatal("missing local input must fail")
 	}
 }

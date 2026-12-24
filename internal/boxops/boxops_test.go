@@ -3,6 +3,7 @@ package boxops
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -170,7 +171,7 @@ func TestSaveWokenKeepsASnapshotSavedMeanwhile(t *testing.T) {
 	}
 	active := *box
 	active.LastActiveAt = time.Now().Add(time.Hour)
-	if err := SaveWoken(ctx, st, *box, &active); err != nil {
+	if err := SaveWoken(ctx, st, nil, *box, &active); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := st.GetBox(ctx, "b"); err != nil || got.SnapshotImageID != "im-new" || !got.LastActiveAt.Equal(active.LastActiveAt) {
@@ -178,10 +179,101 @@ func TestSaveWokenKeepsASnapshotSavedMeanwhile(t *testing.T) {
 	}
 	woken := *box
 	woken.SandboxID = "sb-2"
-	if err := SaveWoken(ctx, st, *box, &woken); err != nil {
+	if err := SaveWoken(ctx, st, nil, *box, &woken); !errors.Is(err, types.ErrBoxConflict) {
+		t.Errorf("saving a wake from before the snapshot: %v", err)
+	}
+	woken.Revision = snapshotted.Revision
+	if err := SaveWoken(ctx, st, nil, *box, &woken); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := st.GetBox(ctx, "b"); err != nil || got.SandboxID != "sb-2" {
 		t.Errorf("record = %+v, %v", got, err)
+	}
+}
+
+// savingLifecycle saves to st like core.ModalClient, if saves is set. Before the
+// call returns, another process uses the box.
+type savingLifecycle struct {
+	types.LifecycleClient
+	st    types.Store
+	saves bool
+	then  func()
+}
+
+func (l *savingLifecycle) PersistsTo(st types.Store) bool { return l.saves && l.st == st }
+
+func (l *savingLifecycle) result(ctx context.Context, box types.Box) (*types.Box, error) {
+	if l.saves {
+		if err := l.st.UpdateBox(ctx, &box); err != nil {
+			return nil, err
+		}
+	}
+	if l.then != nil {
+		l.then()
+	}
+	return &box, nil
+}
+
+func (l *savingLifecycle) Pause(ctx context.Context, box *types.Box) (*types.Box, error) {
+	paused := *box
+	paused.Status, paused.SnapshotImageID = types.StatusPaused, "im-pause"
+	return l.result(ctx, paused)
+}
+
+func (l *savingLifecycle) EnsureRunning(ctx context.Context, box *types.Box) (*types.Box, error) {
+	woken := *box
+	woken.Status, woken.SandboxID = types.StatusRunning, "sb-2"
+	return l.result(ctx, woken)
+}
+
+// Once a pause or wake has given up the box's lock, another process can wake the
+// box. Its new sandbox bills, so the record must keep pointing at it.
+func TestNothingIsWrittenOverALaterWake(t *testing.T) {
+	ctx := context.Background()
+	for _, op := range []string{"pause", "wake"} {
+		for _, saves := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, client saves %v", op, saves), func(t *testing.T) {
+				st, err := store.Open(":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				box := &types.Box{Name: "b", SandboxID: "sb-1", AuthToken: "1", Status: types.StatusRunning}
+				if op == "wake" {
+					box.Status, box.SnapshotImageID = types.StatusPaused, "im-0"
+				}
+				if err := st.CreateBox(ctx, box); err != nil {
+					t.Fatal(err)
+				}
+				lc := &savingLifecycle{st: st, saves: saves, then: func() {
+					later, err := st.GetBox(ctx, "b")
+					if err != nil {
+						t.Fatal(err)
+					}
+					later.Status, later.SandboxID = types.StatusRunning, "sb-later"
+					if err := st.UpdateBox(ctx, later); err != nil {
+						t.Fatal(err)
+					}
+				}}
+				if op == "pause" {
+					_, err = Pause(ctx, box, st, lc)
+				} else {
+					before := *box
+					var woken *types.Box
+					if woken, err = lc.EnsureRunning(ctx, box); err == nil {
+						err = SaveWoken(ctx, st, lc, before, woken)
+					}
+				}
+				if saves && err != nil || !saves && !errors.Is(err, types.ErrBoxConflict) {
+					t.Errorf("error = %v", err)
+				}
+				if op == "pause" && !saves && !strings.Contains(err.Error(), "--from im-pause") {
+					t.Errorf("error %q does not lead to the snapshot", err)
+				}
+				if got, err := st.GetBox(ctx, "b"); err != nil || got.SandboxID != "sb-later" || got.Status != types.StatusRunning {
+					t.Errorf("record = %+v, %v", got, err)
+				}
+			})
+		}
 	}
 }

@@ -4,69 +4,11 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+
+	"github.com/Sethu-madhav/modalbox/image"
 )
 
 const defaultBaseRegistryImage = "ubuntu:24.04"
-
-const fallbackInitScript = `#!/usr/bin/env bash
-set -euo pipefail
-
-mkdir -p /home/dev/.ssh /etc/modalbox /run/sshd
-chmod 700 /home/dev/.ssh
-
-if [ -n "${MODALBOX_USER_ENV_B64:-}" ]; then
-  ( umask 077 && printf '%s' "$MODALBOX_USER_ENV_B64" | base64 -d > /home/dev/.modalbox_env )
-  chmod 600 /home/dev/.modalbox_env
-  chown dev:dev /home/dev/.modalbox_env || true
-  unset MODALBOX_USER_ENV_B64
-fi
-
-if [ "${1:-}" = "--bootstrap" ]; then
-  if [ -n "${MODALBOX_SSH_PUBKEY:-}" ]; then
-    printf '%s\n' "$MODALBOX_SSH_PUBKEY" > /home/dev/.ssh/authorized_keys
-    chmod 600 /home/dev/.ssh/authorized_keys
-    chown -R dev:dev /home/dev/.ssh
-  fi
-  umask 077
-  {
-    printf 'MODALBOX_AUTH_TOKEN=%q\n' "${MODALBOX_AUTH_TOKEN:-}"
-    printf 'MODALBOX_SERVICES=%q\n' "${MODALBOX_SERVICES:-}"
-    printf 'MODALBOX_PORT=%q\n' "${MODALBOX_PORT:-3773}"
-  } > /etc/modalbox/config.env
-  chmod 600 /etc/modalbox/config.env
-  exit 0
-fi
-
-if [ -f /etc/modalbox/config.env ]; then
-  # shellcheck disable=SC1091
-  . /etc/modalbox/config.env
-fi
-
-if [ -n "${MODALBOX_SSH_PUBKEY:-}" ] && [ ! -f /home/dev/.ssh/authorized_keys ]; then
-  printf '%s\n' "$MODALBOX_SSH_PUBKEY" > /home/dev/.ssh/authorized_keys
-  chmod 600 /home/dev/.ssh/authorized_keys
-  chown -R dev:dev /home/dev/.ssh
-fi
-
-exec sleep infinity
-`
-
-const fallbackDockerLazyScript = `#!/usr/bin/env bash
-set -euo pipefail
-REAL_DOCKER="/usr/bin/docker"
-if [ ! -x "$REAL_DOCKER" ]; then
-  echo "docker binary not installed" >&2
-  exit 127
-fi
-if [ ! -S /var/run/docker.sock ] && command -v dockerd >/dev/null 2>&1; then
-  nohup sudo dockerd >/var/log/dockerd.log 2>&1 &
-  for _ in $(seq 1 30); do
-    [ -S /var/run/docker.sock ] && break
-    sleep 0.2
-  done
-fi
-exec "$REAL_DOCKER" "$@"
-`
 
 // DefaultImageCommands returns Dockerfile instructions applied on top of
 // ubuntu:24.04 to construct the universal modalbox devbox image directly on Modal.
@@ -84,10 +26,10 @@ func DefaultImageCommands(initScript, dockerLazyScript string) []string {
 // and installs the script RecipeImageEnvCaptureCommand runs.
 func modalboxLayerCommands(initScript, dockerLazyScript string, portable bool) []string {
 	if strings.TrimSpace(initScript) == "" {
-		initScript = fallbackInitScript
+		initScript = image.InitScript
 	}
 	if strings.TrimSpace(dockerLazyScript) == "" {
-		dockerLazyScript = fallbackDockerLazyScript
+		dockerLazyScript = image.DockerLazyScript
 	}
 
 	initB64 := base64.StdEncoding.EncodeToString([]byte(initScript))

@@ -28,10 +28,12 @@ const (
 	probeTimeout          = 30 * time.Second
 )
 
-// prepareScript creates the output directory $1 if needed and empties it.
+// prepareScript creates the output directory $1 and the input directory $2 if
+// needed and empties the first. The second is there without --input too, so that
+// a command can list $MODALBOX_INPUT and find it empty.
 const prepareScript = `set -eu
 out="$1"
-mkdir -p -- "$out"
+mkdir -p -- "$out" "$2"
 find "$out" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`
 
 // uploadScript unpacks a tar stream from stdin into $1 (created if needed).
@@ -64,9 +66,13 @@ type Deps struct {
 	// to, in any stable form. Saved recipe snapshots are kept apart by it,
 	// because an image exists only where it was created.
 	Workspace string
-	// Pause and Remove default to boxops.Pause and boxops.Remove.
+	// Pause and Remove default to boxops.Pause and boxops.Remove on Lifecycle.
+	// Leave them unset outside tests: one that calls another client hides what
+	// it does from a wrapper that the MCP server puts around Lifecycle.
 	Pause  func(ctx context.Context, box *types.Box) (*types.Box, error)
 	Remove func(ctx context.Context, box *types.Box, errOut io.Writer) error
+	// BeforeTeardown, if set, is called by the default Pause and Remove first.
+	BeforeTeardown func(ctx context.Context, box *types.Box)
 	// AfterTimeout bounds teardown of each sandbox (default 5m).
 	AfterTimeout time.Duration
 	// NewRunID generates run ids (default fanout.NewRunID).
@@ -89,11 +95,17 @@ func (d *Deps) fillDefaults() {
 	}
 	if d.Pause == nil {
 		d.Pause = func(ctx context.Context, b *types.Box) (*types.Box, error) {
+			if d.BeforeTeardown != nil {
+				d.BeforeTeardown(ctx, b)
+			}
 			return boxops.Pause(ctx, b, d.Store, d.Lifecycle)
 		}
 	}
 	if d.Remove == nil {
 		d.Remove = func(ctx context.Context, b *types.Box, _ io.Writer) error {
+			if d.BeforeTeardown != nil {
+				d.BeforeTeardown(ctx, b)
+			}
 			return boxops.Remove(ctx, b, d.Store, d.Lifecycle)
 		}
 	}
@@ -190,6 +202,18 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if opts.items != nil {
 		r.queue = fanout.NewQueue(opts.items, opts.Retries)
 	}
+	if opts.CollectDir != "" {
+		// Before anything is billed: the results need a place to go to.
+		r.collectRoot = filepath.Join(opts.CollectDir, runID)
+		if err := os.MkdirAll(r.collectRoot, 0o755); err != nil {
+			return nil, fmt.Errorf("create collect directory: %w", err)
+		}
+		defer func() {
+			if r.res == nil {
+				_ = os.Remove(r.collectRoot) // the run did not start; only if empty
+			}
+		}()
+	}
 	r.printPlan(names, first, hourly)
 
 	var prep *Prepared
@@ -199,7 +223,8 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 			return nil, err
 		}
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("interrupted after preparing recipe %s; no sandbox of the run was created", prep.Name)
+			msg := fmt.Sprintf("interrupted after preparing recipe %s; no sandbox of the run was created", prep.Name)
+			return nil, errors.New(strings.Join(append([]string{msg}, prep.problems()...), "; "))
 		}
 		imageID, imageLabel = prep.ImageID, fmt.Sprintf("from snapshot %s of recipe %s", prep.ImageID, prep.Name)
 	} else if imageID, imageLabel, err = sourceImage(ctx, deps.Store, deps.Lifecycle, opts, first, len(names), console); err != nil {
@@ -226,6 +251,7 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		TimeoutSecs:       int(opts.Timeout / time.Second),
 		Retries:           opts.Retries,
 		OutputPath:        opts.OutputPath,
+		CollectDir:        r.collectRoot,
 		Inputs:            opts.inputs,
 		Tags:              first.Tags,
 		EstHourlyUSD:      hourly,
@@ -234,13 +260,6 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	}
 	if opts.recipe != nil {
 		r.res.Recipe = opts.recipe.Name
-	}
-	if opts.CollectDir != "" {
-		r.collectRoot = filepath.Join(opts.CollectDir, runID)
-		r.res.CollectDir = r.collectRoot
-		if err := os.MkdirAll(r.collectRoot, 0o755); err != nil {
-			return nil, fmt.Errorf("create collect directory: %w", err)
-		}
 	}
 
 	r.fleet = &fanout.Fleet{
@@ -518,7 +537,7 @@ func (r *runner) prepare(ctx context.Context, s *Sandbox) error {
 func (r *runner) cleanOutput(ctx context.Context, s *Sandbox) error {
 	pctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
-	argv := core.DevArgv("/", []string{"/bin/bash", "-c", prepareScript, "modalbox-run-prepare", r.opts.OutputPath})
+	argv := core.DevArgv("/", []string{"/bin/bash", "-c", prepareScript, "modalbox-run-prepare", r.opts.OutputPath, r.opts.inputDir})
 	code, stderr, err := fanout.ExecCapture(pctx, r.deps.Lifecycle, s.Box, argv, nil, prepareTimeout, io.Discard)
 	if err != nil {
 		return fmt.Errorf("prepare output directory %s: %w", r.opts.OutputPath, err)
@@ -565,6 +584,7 @@ func (r *runner) baseEnv(s *Sandbox) map[string]string {
 		"MODALBOX_RUN_INDEX": fmt.Sprint(s.Index),
 		"MODALBOX_RUN_COUNT": fmt.Sprint(r.res.Count),
 		"MODALBOX_RUN_NAME":  s.Name,
+		"MODALBOX_INPUT":     r.opts.inputDir,
 		"MODALBOX_OUTPUT":    r.opts.OutputPath,
 	}
 }

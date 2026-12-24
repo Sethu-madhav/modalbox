@@ -42,7 +42,7 @@ const (
 	maxMaxRuntime     = 24 * time.Hour
 
 	DefaultBaseName = "run"
-	DefaultInputDir = "/home/dev/inputs"
+	DefaultInputDir = fanout.DefaultInputDir
 
 	runIDLen = 6 // fanout.NewRunID
 )
@@ -92,6 +92,7 @@ type Options struct {
 	Items      []string
 	Retries    int
 	Inputs     []string      // LOCAL[:REMOTE]
+	InputFiles []Input       // more inputs, already split
 	CollectDir string        // local directory; "" collects nothing
 	OutputPath string        // default fanout.DefaultOutputDir
 	Workdir    string        // default core.WorkspaceDir
@@ -110,12 +111,14 @@ type Options struct {
 	batchCommand bool     // Command is the recipe's
 	items        []string // nil: per-sandbox mode
 	inputs       []Input
+	inputDir     string           // MODALBOX_INPUT
 	create       types.CreateOpts // the machine, recipe applied
 	countNote    string
 	warnings     []string
 }
 
-// Input is one --input: a local file or directory and where it goes.
+// Input is one --input: a local file or directory and where it goes. In
+// Options, a relative Remote is below the run's input directory.
 type Input struct {
 	Local  string `json:"local"`
 	Remote string `json:"remote"`
@@ -377,8 +380,10 @@ func (o *Options) normalizeItems() error {
 
 func (o *Options) normalizePaths() error {
 	batchWorkdir, batchOutput := "", ""
+	o.inputDir = DefaultInputDir
 	if o.recipe != nil && o.recipe.Batch != nil {
 		batchWorkdir, batchOutput = o.recipe.Batch.Workdir, o.recipe.Batch.OutputDir
+		o.inputDir = o.recipe.Batch.InputDir
 	}
 	o.Workdir = firstNonEmpty(o.Workdir, batchWorkdir, core.WorkspaceDir)
 	if !path.IsAbs(o.Workdir) {
@@ -390,23 +395,38 @@ func (o *Options) normalizePaths() error {
 		return err
 	}
 	o.OutputPath = path.Clean(o.OutputPath)
+	if fanout.Overlap(o.OutputPath, o.inputDir) {
+		return invalid("--output %s overlaps the input directory %s (MODALBOX_INPUT), and modalbox empties the output directory", o.OutputPath, o.inputDir)
+	}
 	o.CollectDir = strings.TrimSpace(o.CollectDir)
 
 	o.inputs = nil
 	seen := map[string]string{}
-	for _, spec := range o.Inputs {
-		in, err := parseInput(spec)
+	add := func(spec string, in Input) error {
+		in, err := o.resolveInput(spec, in)
 		if err != nil {
 			return err
-		}
-		if in.Remote == o.OutputPath || strings.HasPrefix(in.Remote, o.OutputPath+"/") {
-			return invalid("--input %s would land in --output %s, which is emptied before work starts", spec, o.OutputPath)
 		}
 		if prev, dup := seen[in.Remote]; dup {
 			return invalid("--input %s and %s both target %s", prev, spec, in.Remote)
 		}
 		seen[in.Remote] = spec
 		o.inputs = append(o.inputs, in)
+		return nil
+	}
+	for _, spec := range o.Inputs {
+		in, err := splitInput(spec)
+		if err != nil {
+			return err
+		}
+		if err := add(spec, in); err != nil {
+			return err
+		}
+	}
+	for _, in := range o.InputFiles {
+		if err := add(in.Local, in); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -454,37 +474,57 @@ func readItems(file string) ([]string, error) {
 	return items, nil
 }
 
-// parseInput parses LOCAL[:REMOTE]. The remote part is recognized only after
+// splitInput parses LOCAL[:REMOTE]. The remote part is recognized only after
 // the last ':' and only when it is an absolute path, so Windows paths such as
-// C:\data work.
-func parseInput(spec string) (Input, error) {
+// C:\data work. Without it Remote is the local name.
+func splitInput(spec string) (Input, error) {
 	local, remote := spec, ""
 	if i := strings.LastIndex(spec, ":"); i > 0 && strings.HasPrefix(spec[i+1:], "/") {
 		local, remote = spec[:i], spec[i+1:]
 	}
-	local = strings.TrimSpace(local)
-	if local == "" {
+	if local = strings.TrimSpace(local); local == "" {
 		return Input{}, invalid("--input %q has no local path", spec)
 	}
-	fi, err := os.Stat(local)
-	if err != nil {
-		return Input{}, fmt.Errorf("--input %s: %w", spec, err)
-	}
-	if !fi.IsDir() && !fi.Mode().IsRegular() {
-		return Input{}, invalid("--input %s is neither a file nor a directory", local)
-	}
 	if remote == "" {
-		base := filepath.Base(filepath.Clean(local))
-		if base == "." || base == ".." || base == string(filepath.Separator) || base == "" {
+		remote = filepath.Base(filepath.Clean(local))
+		if remote == "." || remote == ".." || remote == string(filepath.Separator) {
 			return Input{}, invalid("--input %s needs an explicit remote path (LOCAL:/abs/remote/path)", spec)
 		}
-		remote = DefaultInputDir + "/" + base
 	}
-	remote = path.Clean(remote)
-	if !path.IsAbs(remote) || remote == "/" || strings.ContainsAny(remote, "\x00\n") {
-		return Input{}, invalid("--input remote path %q must be an absolute path other than /", remote)
+	return Input{Local: local, Remote: remote}, nil
+}
+
+// resolveInput checks in, given as spec, and completes it.
+func (o *Options) resolveInput(spec string, in Input) (Input, error) {
+	fi, err := os.Stat(in.Local)
+	if err != nil {
+		return in, fmt.Errorf("--input %s: %w", spec, err)
 	}
-	return Input{Local: local, Remote: remote, isDir: fi.IsDir()}, nil
+	if !fi.IsDir() && !fi.Mode().IsRegular() {
+		return in, invalid("--input %s is neither a file nor a directory", in.Local)
+	}
+	in.isDir = fi.IsDir()
+	if in.Remote != "" && !path.IsAbs(in.Remote) {
+		in.Remote = o.inputDir + "/" + in.Remote
+	}
+	in.Remote = path.Clean(in.Remote)
+	if !path.IsAbs(in.Remote) || in.Remote == "/" || strings.ContainsAny(in.Remote, "\x00\n") {
+		return in, invalid("--input remote path %q must be an absolute path other than /", in.Remote)
+	}
+	if !fanout.Overlap(in.Remote, o.OutputPath) {
+		return in, nil
+	}
+	inOutput, ok := strings.CutPrefix(o.OutputPath, in.Remote+"/")
+	if !ok {
+		return in, invalid("--input %s would land in --output %s, which is emptied before work starts", spec, o.OutputPath)
+	}
+	// The output directory is below the input. That only does harm if the input
+	// brings something there: it would be taken for output, and deleted before
+	// the next item.
+	if _, err := os.Lstat(filepath.Join(in.Local, filepath.FromSlash(inOutput))); !in.isDir || err == nil {
+		return in, invalid("--input %s would put files into --output %s, which is emptied before each item and collected", spec, o.OutputPath)
+	}
+	return in, nil
 }
 
 func sandboxName(base, runID string, index int) string {

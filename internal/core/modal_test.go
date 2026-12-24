@@ -2063,6 +2063,9 @@ func TestModalClientSnapshotLifecycleAndConcurrency(t *testing.T) {
 	t.Run("stopped GPU sandbox with no snapshot returns ErrSandboxStopped", func(t *testing.T) {
 		fb.sandboxes["sb-nosnap"] = &fakeSandbox{id: "sb-nosnap", terminated: true, exitCode: 0}
 		box := &types.Box{Name: "nosnap", SandboxID: "sb-nosnap", Profile: types.ProfileGPU, Status: types.StatusStopped}
+		if err := st.CreateBox(ctx, box); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := client.Snapshot(ctx, box); !errors.Is(err, types.ErrSandboxStopped) {
 			t.Fatalf("Snapshot(stopped no snapshot) error = %v, want %v", err, types.ErrSandboxStopped)
 		}

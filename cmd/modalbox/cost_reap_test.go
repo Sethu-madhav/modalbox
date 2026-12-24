@@ -368,7 +368,7 @@ func TestRenderBoxListGPUListAndTags(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	cfg := &types.Config{ProxyAddr: types.DefaultProxyAddr}
 	boxes := []*types.Box{
-		{Name: "render", SandboxID: "sb-1", Profile: types.ProfileGPU, GPU: "L4,A10G,A100", Status: types.StatusRunning, LastActiveAt: now.Add(-5 * time.Minute), Tags: map[string]string{"team": "vfx", "run": "r1"}},
+		{Name: "render", SandboxID: "sb-1", Profile: types.ProfileGPU, GPU: "L4,A10G,A100", AuthToken: "secret-render-token", Status: types.StatusRunning, LastActiveAt: now.Add(-5 * time.Minute), Tags: map[string]string{"team": "vfx", "run": "r1"}},
 		{Name: "bake", SandboxID: "sb-2", Profile: types.ProfileGPU, GPU: "L4,A10G", GPUGranted: "A10G", Status: types.StatusRunning, LastActiveAt: now.Add(-5 * time.Minute)},
 		{Name: "solo", SandboxID: "sb-3", Profile: types.ProfileGPU, GPU: "T4", Status: types.StatusPaused},
 	}
@@ -407,10 +407,16 @@ func TestRenderBoxListGPUListAndTags(t *testing.T) {
 	if decoded[0]["gpu"] != "L4,A10G,A100" || decoded[1]["gpu_granted"] != "A10G" || decoded[0]["tags"].(map[string]any)["team"] != "vfx" {
 		t.Fatalf("ls json = %v", decoded)
 	}
-	for _, key := range []string{"name", "sandbox_id", "profile", "runtime", "gpu", "status", "tunnel_url", "auth_token", "services", "created_at", "last_active_at"} {
+	for _, key := range []string{"name", "sandbox_id", "profile", "runtime", "gpu", "status", "tunnel_url", "services", "created_at", "last_active_at"} {
 		if _, ok := decoded[0][key]; !ok {
 			t.Errorf("ls json lost field %q", key)
 		}
+	}
+	if _, leaked := decoded[0]["auth_token"]; leaked {
+		t.Errorf("ls json must not expose auth_token: %v", decoded[0])
+	}
+	if strings.Contains(buf.String(), "secret-render-token") {
+		t.Errorf("ls json leaked plaintext auth token:\n%s", buf.String())
 	}
 }
 

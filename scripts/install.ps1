@@ -53,6 +53,8 @@ if ($fromSource) {
     } catch {}
 
     Write-Host "==> Building modalbox.exe ($buildVersion)..."
+    $hadCgo = Test-Path Env:CGO_ENABLED
+    $prevCgo = $env:CGO_ENABLED
     Push-Location $RepoRoot
     try {
         $env:CGO_ENABLED = "0"
@@ -61,9 +63,18 @@ if ($fromSource) {
             throw "go build failed with exit code $LASTEXITCODE"
         }
     } finally {
+        if ($hadCgo) {
+            $env:CGO_ENABLED = $prevCgo
+        } else {
+            Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+        }
         Pop-Location
     }
 } else {
+    # Windows PowerShell 5.1 defaults to TLS 1.0/1.1, which GitHub rejects.
+    if (-not $PSVersionTable -or $PSVersionTable.PSVersion.Major -lt 6) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
     # A 32-bit PowerShell on 64-bit Windows reports the real CPU in PROCESSOR_ARCHITEW6432.
     $rawArch = $env:PROCESSOR_ARCHITEW6432
     if (-not $rawArch) { $rawArch = $env:PROCESSOR_ARCHITECTURE }
@@ -131,9 +142,10 @@ if ($userPath) {
     $pathEntries = $userPath -split ";" | Where-Object { $_ -ne "" }
 }
 if ($pathEntries -notcontains $InstallDir) {
+    $escapedInstallDir = $InstallDir.Replace("'", "''")
     Write-Host ""
     Write-Host "Note: $InstallDir is not in your User PATH. Add it with:"
-    Write-Host "  [Environment]::SetEnvironmentVariable('Path', `$env:Path + ';$InstallDir', 'User')"
+    Write-Host "  `$p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ((@(`$p -split ';') + '$escapedInstallDir' | Where-Object { `$_ }) -join ';'), 'User')"
 }
 
 if ($Init) {

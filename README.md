@@ -74,17 +74,17 @@ modalbox run --from ml --gpu L4,A10G,A100 -n 3 --items images.txt --retries 1 \
 
 - **Source.** `--from` takes a box, a saved snapshot, or a Modal image ID (`im-...`). A running box is snapshotted once and keeps running. A paused GPU box is used from its pause snapshot without waking it.
 - **GPU.** `--gpu` takes one type or a list in order of preference, which Modal chooses from by availability. Counts work too (`A100:2`). `modalbox run --help` lists the types.
-- **Command.** It runs as user `dev` in `/home/dev/workspace` (`--workdir`). It sees `MODALBOX_RUN_ID`, `_INDEX`, `_COUNT` and `_NAME`, `MODALBOX_OUTPUT`, and with items `MODALBOX_ITEM` and `MODALBOX_ITEM_INDEX`. `--timeout 30m` limits each command, in whole seconds.
+- **Command.** It runs as user `dev` in `/home/dev/workspace` (`--workdir`). It sees `MODALBOX_RUN_ID`, `_INDEX`, `_COUNT` and `_NAME`, `MODALBOX_INPUT`, `MODALBOX_OUTPUT`, and with items `MODALBOX_ITEM` and `MODALBOX_ITEM_INDEX`. `--timeout 30m` limits each command, in whole seconds.
 - **Outputs.** `--collect DIR` copies `/home/dev/outputs` (`--output`) to `DIR/<run id>/<sandbox>/`, or to one directory per item. Failed commands are collected too; interrupted ones are not. modalbox empties the output directory before the work and before each item, so it can't be on a Volume. **Without `--collect`, outputs are deleted with the sandbox.**
 - **Output that can't be copied.** A broken transfer is tried up to three times. If the output still can't be copied, the sandbox is paused instead of removed and takes no more items. The summary lists it with the command that copies its output. That command wakes the sandbox, which is billed until you pause or remove it. The same happens when a run is interrupted: if a command had finished but its output wasn't completely copied, its sandbox is paused. Output of commands that were still running is lost, unless you chose `--after pause` or `keep`.
-- **Inputs.** `--input LOCAL[:REMOTE]` copies a file or directory into every sandbox over the exec channel, which is [slow for large data](#upload-speed). Put model weights and big datasets on a Modal Volume (`--volume NAME:/path`).
+- **Inputs.** `--input LOCAL[:REMOTE]` copies a file or directory into every sandbox over the exec channel, which is [slow for large data](#upload-speed). Without `REMOTE` it goes to `/home/dev/inputs/<name>`, or into the recipe's `batch.input_dir`; the command finds that directory in `MODALBOX_INPUT`. The input and output directories can't overlap, because the output directory is emptied. Put model weights and big datasets on a Modal Volume (`--volume NAME:/path`).
 - **Result.** The exit status is 0 only if everything succeeded. `--json` prints the summary as JSON.
 
 ### How sandboxes get shut down
 
 1. Each sandbox is removed as soon as its own work ends, whether it succeeded, failed or timed out. The exception is one that still [holds output](#batch-runs), which is paused. Ctrl-C, closing the terminal, or ending the program that the output is piped to stops the commands and removes the sandboxes, except those with finished output that isn't copied yet, which are paused. Pausing can take many minutes; press Ctrl-C again to see what is left, and once more to exit without waiting. Start the run with `nohup` if it should survive a closed terminal.
 2. `--max-runtime` (default 1 hour) is set as the sandbox's timeout on Modal, so a sandbox ends even if your machine disappears. On persistent `sx-` sandboxes, which only non-GPU profiles use, modalbox requests this limit but can't confirm that Modal applies it.
-3. If a sandbox can't be terminated, its box stays in `modalbox ls`, and `modalbox rm <box>` tries again. `rm --force` drops the record even if that fails, and warns that the sandbox may still be billed.
+3. If a sandbox can't be terminated, its box stays in `modalbox ls`, and `modalbox rm <box>` tries again. Pass `--yes` (`-y`) to skip the confirmation prompt in scripts while still keeping the local record if termination fails. `rm --force` (`-f`) skips confirmation and drops the record even if termination fails, warning that the sandbox may still be billed.
 4. `modalbox reap` lists running modalbox sandboxes that no local box refers to, and `modalbox reap --yes` terminates those created on this machine. It skips boxes that this machine is still creating or waking. It can't see `sx-` sandboxes, which carry no tags, or creates in progress on other machines, so be careful with `--all-hosts`.
 
 ### What it costs
@@ -105,7 +105,7 @@ A recipe is a TOML file that describes a workload: GPU preferences, image layers
 
 ```bash
 modalbox recipe ls
-modalbox run --recipe blender -n 4 --input ./scene.blend:/home/dev/batch-in/scene.blend --collect ./renders
+modalbox run --recipe blender -n 4 --input ./scene.blend --collect ./renders
 modalbox up studio --recipe comfyui          # the same kind of recipe as an interactive box
 ```
 
@@ -120,7 +120,9 @@ The first `run` of a recipe on a machine creates one extra billed sandbox, runs 
 | `trellis` | A100, H100 | **Treat as non-commercial.** The TRELLIS.2 code and weights are MIT, but it loads nvdiffrast, nvdiffrec and RMBG-2.0, which are non-commercial. Needs a Modal secret `huggingface-secret` with an `HF_TOKEN` that has been granted access to two gated models (DINOv3 and RMBG-2.0). |
 | `hunyuan3d` | A100, H100 | **Tencent's licence does not apply in the EU, the UK or South Korea, so use there is unlicensed.** It also requires a separate licence above 1 million monthly active users and forbids using outputs to improve other AI models. |
 
-`modalbox recipe ls` prints each recipe's `licence` field in full. It is a summary, so read the upstream licences before you rely on it. To write your own recipe, save the output of `modalbox recipe show NAME` as `./name.toml`, edit it, and run `modalbox recipe check ./name.toml`.
+`modalbox recipe ls` prints each recipe's `licence` field in full. It is a summary, so read the upstream licences before you rely on it. To write your own recipe, save the output of `modalbox recipe show NAME` as `./name.toml`, edit it, and run `modalbox recipe check ./name.toml`. Its batch command should read `$MODALBOX_INPUT` and write to `$MODALBOX_OUTPUT`.
+
+Ctrl-C during `recipe prepare` removes the sandbox. During `up --recipe` it pauses the box, as a failed setup does. In both, press Ctrl-C again to see what is left, and once more to exit without waiting.
 
 ## Snapshots
 
@@ -237,8 +239,9 @@ modalbox setup claude-code --allow-dir ~/renders     # or claude-desktop, codex,
 modalbox setup all --dry-run                         # preview; --uninstall removes it
 ```
 
-- **Box tools:** `modalbox_list`, `_create`, `_wake`, `_pause`, `_exec`, `_status`, `_snapshot`, `_rm`.
+- **Box tools:** `modalbox_list`, `_create`, `_wake`, `_pause`, `_exec`, `_status`, `_snapshot`, `_rm`. For `_create`, giving a `gpu` implies the `gpu` profile.
 - **Run tools:** `modalbox_recipes`, `modalbox_run` (with `dry_run` to see the plan first), `modalbox_run_status`, `modalbox_run_cancel`.
+- All tools refuse arguments they don't know, so a misspelled one has no silent effect.
 
 **An agent can upload any file in an allowed directory** to a sandbox with network access, so allow only directories you would share. `--allow-dir` can be repeated, and `setup` writes it into the client's registration. Running `setup` again without it keeps the registered directories; with it, they are replaced. If none are registered, runs may use the directory the server was started in, or no local files at all if that is, or contains, your home directory.
 
@@ -261,7 +264,7 @@ modalbox init --hub https://<hub>.<tailnet>.ts.net --hub-token "<token>"
 modalbox ssh web
 ```
 
-A hub client can list, wake, pause and connect to boxes. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap`, `cost` and `bench` must run on the hub machine.
+A hub client can list, wake, pause and connect to boxes. The hub finishes a pause even if the client disconnects. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap`, `cost` and `bench` must run on the hub machine.
 
 ### Authentication
 

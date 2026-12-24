@@ -62,7 +62,7 @@ func newStatusCmd() *cobra.Command {
 								if liveStatus == types.StatusRunning {
 									lastActive = time.Now().UTC()
 								}
-								_ = st.UpdateBoxStatus(ctx, box.Name, liveStatus, lastActive)
+								_ = st.UpdateBoxStatus(ctx, box, liveStatus, lastActive)
 								box.Status = liveStatus
 								box.LastActiveAt = lastActive
 							}
