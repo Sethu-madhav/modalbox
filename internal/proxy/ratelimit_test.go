@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -271,28 +270,22 @@ func TestClientKey(t *testing.T) {
 // ---- handler-level tests ----
 
 const (
-	clientA = "100.64.0.7" // the address remoteRequest/postLogin forward for
+	clientA = "100.64.0.7" // the address remoteRequest forwards for
 	clientB = "100.64.0.8"
 )
 
-func newLimitedAuthServer(t *testing.T) (*Server, *capturedUpstream, *fakeClock) {
+func newLimitedAuthServer(t *testing.T) (*Server, *fakeClock) {
 	t.Helper()
-	srv, primary, _ := newAuthTestServer(t, testHubToken)
+	srv := newAuthTestServer(t, testHubToken)
 	clock := newFakeClock()
 	srv.authLimiter = newAuthLimiter(authFailureLimit, authFailureWindow, authLimiterMaxEntries, clock.Now)
-	return srv, primary, clock
+	return srv, clock
 }
 
 func remoteFrom(method, target, client string) *http.Request {
 	req := remoteRequest(method, target)
 	req.Header.Set("X-Forwarded-For", client)
 	return req
-}
-
-func loginFrom(srv *Server, client, token string) *httptest.ResponseRecorder {
-	return postLogin(srv, url.Values{"token": {token}, "next": {"/m/app/"}}, func(r *http.Request) {
-		r.Header.Set("X-Forwarded-For", client)
-	})
 }
 
 func withBearer(r *http.Request, token string) *http.Request {
@@ -311,89 +304,15 @@ func assertTooMany(t *testing.T, what string, rr *httptest.ResponseRecorder, wan
 	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("%s: Cache-Control = %q, want no-store", what, got)
 	}
-	if sc := rr.Header().Values("Set-Cookie"); len(sc) != 0 {
-		t.Fatalf("%s: 429 must not set cookies, got %v", what, sc)
-	}
-}
-
-func TestLoginRateLimited(t *testing.T) {
-	srv, _, clock := newLimitedAuthServer(t)
-
-	for i := 1; i <= authFailureLimit; i++ {
-		if rr := loginFrom(srv, clientA, "wrong"); rr.Code != http.StatusUnauthorized {
-			t.Fatalf("wrong login #%d: status=%d, want 401", i, rr.Code)
-		}
-	}
-	rr := loginFrom(srv, clientA, "wrong")
-	assertTooMany(t, "11th wrong login", rr, "60")
-	body := rr.Body.String()
-	if !strings.Contains(body, "Too many failed attempts. Try again in 60 seconds.") ||
-		!strings.Contains(body, `name="token"`) || !strings.Contains(body, `value="/m/app/"`) {
-		t.Fatalf("429 login page missing message/form/next:\n%s", body)
-	}
-
-	// The correct token from the blocked client is not evaluated.
-	rr = loginFrom(srv, clientA, testHubToken)
-	assertTooMany(t, "correct token while blocked", rr, "60")
-
-	// A hostile next is still sanitised on the 429 page.
-	rr = postLogin(srv, url.Values{"token": {"x"}, "next": {"//evil.example/"}}, nil)
-	if rr.Code != http.StatusTooManyRequests || !strings.Contains(rr.Body.String(), `name="next" value="/"`) {
-		t.Fatalf("429 page next not sanitised: status=%d\n%s", rr.Code, rr.Body.String())
-	}
-
-	// Another client is unaffected.
-	rr = loginFrom(srv, clientB, testHubToken)
-	if rr.Code != http.StatusSeeOther || len(rr.Result().Cookies()) != 1 {
-		t.Fatalf("client B login while A blocked: status=%d cookies=%v, want 303 + cookie", rr.Code, rr.Result().Cookies())
-	}
-
-	// 429s do not extend the block: Retry-After counts down from the first failure.
-	clock.Advance(30 * time.Second)
-	assertTooMany(t, "halfway", loginFrom(srv, clientA, "wrong"), "30")
-	clock.Advance(29*time.Second + 500*time.Millisecond)
-	assertTooMany(t, "last half second", loginFrom(srv, clientA, testHubToken), "1")
-
-	clock.Advance(500 * time.Millisecond)
-	rr = loginFrom(srv, clientA, testHubToken)
-	if rr.Code != http.StatusSeeOther || len(rr.Result().Cookies()) != 1 {
-		t.Fatalf("client A after window: status=%d, want 303 + cookie", rr.Code)
-	}
-}
-
-func TestLoginBadFormNotCounted(t *testing.T) {
-	srv, _, _ := newLimitedAuthServer(t)
-	huge := url.Values{"token": {"wrong"}, "pad": {strings.Repeat("a", 64<<10)}}
-	for i := 0; i < 3*authFailureLimit; i++ {
-		if rr := postLogin(srv, huge, nil); rr.Code != http.StatusBadRequest {
-			t.Fatalf("oversized login #%d: status=%d, want 400", i, rr.Code)
-		}
-	}
-	if n := srv.authLimiter.size(); n != 0 {
-		t.Fatalf("unparseable login forms were counted: size=%d", n)
-	}
 }
 
 func TestLocalRequestsNeverRateLimited(t *testing.T) {
-	srv, _, _ := newLimitedAuthServer(t)
-	localLogin := func(token string) *httptest.ResponseRecorder {
-		form := url.Values{"token": {token}}
-		req := httptest.NewRequest(http.MethodPost, "http://localhost:4321"+LoginPath, strings.NewReader(form.Encode()))
-		req.RemoteAddr = "127.0.0.1:40000"
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		return serve(srv, req)
-	}
+	srv, _ := newLimitedAuthServer(t)
 	for i := 0; i < 5*authFailureLimit; i++ {
-		if rr := localLogin("wrong"); rr.Code != http.StatusUnauthorized {
-			t.Fatalf("local wrong login #%d: status=%d, want 401", i, rr.Code)
-		}
 		req := withBearer(newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil), "wrong")
 		if rr := serve(srv, req); rr.Code != http.StatusUnauthorized {
 			t.Fatalf("local wrong bearer #%d: status=%d, want 401", i, rr.Code)
 		}
-	}
-	if rr := localLogin(testHubToken); rr.Code != http.StatusSeeOther {
-		t.Fatalf("local correct login: status=%d, want 303", rr.Code)
 	}
 	req := withBearer(newLocalRequest(http.MethodGet, "http://127.0.0.1:4321/api/v1/boxes", nil), testHubToken)
 	if rr := serve(srv, req); rr.Code != http.StatusOK {
@@ -405,53 +324,36 @@ func TestLocalRequestsNeverRateLimited(t *testing.T) {
 }
 
 func TestHeaderCredentialFailuresShareLimit(t *testing.T) {
-	srv, primary, _ := newLimitedAuthServer(t)
+	srv, clock := newLimitedAuthServer(t)
 	const api = "http://hub.my-tailnet.ts.net/api/v1/boxes"
-	const box = "http://hub.my-tailnet.ts.net/m/app/"
 
-	// 10 failures spread over every channel.
-	for i := 0; i < 4; i++ {
+	// 10 failures spread across Authorization: Bearer and X-Modalbox-Auth.
+	for i := 0; i < 6; i++ {
 		if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, api), "wrong")); rr.Code != http.StatusUnauthorized {
 			t.Fatalf("API wrong bearer: status=%d, want 401", rr.Code)
 		}
 	}
-	for i := 0; i < 2; i++ {
-		req := remoteRequest(http.MethodGet, box)
+	for i := 0; i < 4; i++ {
+		req := remoteRequest(http.MethodGet, api)
 		req.Header.Set("X-Modalbox-Auth", "wrong")
 		if rr := serve(srv, req); rr.Code != http.StatusUnauthorized {
-			t.Fatalf("box wrong X-Modalbox-Auth: status=%d, want 401", rr.Code)
-		}
-	}
-	if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, box), "wrong")); rr.Code != http.StatusUnauthorized {
-		t.Fatalf("box wrong bearer: status=%d, want 401", rr.Code)
-	}
-	for i := 0; i < 3; i++ {
-		if rr := loginFrom(srv, clientA, "wrong"); rr.Code != http.StatusUnauthorized {
-			t.Fatalf("wrong login: status=%d, want 401", rr.Code)
+			t.Fatalf("API wrong X-Modalbox-Auth: status=%d, want 401", rr.Code)
 		}
 	}
 	if got := failuresFor(srv.authLimiter, clientA); got != authFailureLimit {
 		t.Fatalf("failures = %d, want %d", got, authFailureLimit)
 	}
 
-	// Now every channel answers 429, even with the correct credential.
+	// Now requests answer 429, even with the correct credential.
 	rr := serve(srv, withBearer(remoteRequest(http.MethodGet, api), testHubToken))
 	assertTooMany(t, "API correct bearer while blocked", rr, "60")
 	if msg := decodeAPIError(t, rr); !strings.Contains(msg, "too many failed authentication attempts") {
 		t.Fatalf("API 429 error = %q", msg)
 	}
 	assertTooMany(t, "API wrong bearer while blocked", serve(srv, withBearer(remoteRequest(http.MethodGet, api), "wrong")), "60")
-	assertTooMany(t, "box correct bearer while blocked", serve(srv, withBearer(remoteRequest(http.MethodGet, box), testHubToken)), "60")
-	cookieReq := remoteRequest(http.MethodGet, box)
-	cookieReq.AddCookie(&http.Cookie{Name: SessionCookieName, Value: expectedSessionCookie(testHubToken)})
-	assertTooMany(t, "box valid cookie while blocked", serve(srv, cookieReq), "60")
-	assertTooMany(t, "login correct token while blocked", loginFrom(srv, clientA, testHubToken), "60")
 
 	if got := failuresFor(srv.authLimiter, clientA); got != authFailureLimit {
 		t.Fatalf("429s were counted: failures = %d, want %d", got, authFailureLimit)
-	}
-	if _, hits := primary.last(); hits != 0 {
-		t.Fatalf("blocked requests reached the box: hits=%d", hits)
 	}
 
 	// Health stays open; other clients are unaffected.
@@ -461,30 +363,32 @@ func TestHeaderCredentialFailuresShareLimit(t *testing.T) {
 	if rr := serve(srv, withBearer(remoteFrom(http.MethodGet, api, clientB), testHubToken)); rr.Code != http.StatusOK {
 		t.Fatalf("client B API: status=%d, want 200", rr.Code)
 	}
+
+	// 429s do not extend the block: Retry-After counts down from the first failure.
+	clock.Advance(30 * time.Second)
+	assertTooMany(t, "halfway", serve(srv, withBearer(remoteRequest(http.MethodGet, api), "wrong")), "30")
+	clock.Advance(29*time.Second + 500*time.Millisecond)
+	assertTooMany(t, "last half second", serve(srv, withBearer(remoteRequest(http.MethodGet, api), testHubToken)), "1")
+
+	clock.Advance(500 * time.Millisecond)
+	if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, api), testHubToken)); rr.Code != http.StatusOK {
+		t.Fatalf("client A after window: status=%d, want 200", rr.Code)
+	}
 }
 
 func TestNoCredentialNeverCountedOrLimited(t *testing.T) {
-	srv, _, _ := newLimitedAuthServer(t)
+	srv, _ := newLimitedAuthServer(t)
+	const api = "http://hub.my-tailnet.ts.net/api/v1/boxes"
 	for i := 0; i < 3*authFailureLimit; i++ {
-		if rr := serve(srv, remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/api/v1/boxes")); rr.Code != http.StatusUnauthorized {
+		if rr := serve(srv, remoteRequest(http.MethodGet, api)); rr.Code != http.StatusUnauthorized {
 			t.Fatalf("API no credential #%d: status=%d, want 401", i, rr.Code)
 		}
-		req := remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/")
-		req.Header.Set("Accept", "text/html")
-		if rr := serve(srv, req); rr.Code != http.StatusFound {
-			t.Fatalf("box browser no credential #%d: status=%d, want 302", i, rr.Code)
-		} else if sc := rr.Header().Values("Set-Cookie"); len(sc) != 0 {
-			t.Fatalf("302 without a cookie must not set one: %v", sc)
-		}
-		if rr := serve(srv, remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/")); rr.Code != http.StatusUnauthorized {
-			t.Fatalf("box no credential #%d: status=%d, want 401", i, rr.Code)
-		}
 		// Non-hub-token schemes and empty values are not guesses either.
-		req = remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/")
+		req := remoteRequest(http.MethodGet, api)
 		req.SetBasicAuth("x", "y")
 		req.Header.Set("X-Modalbox-Auth", "  ")
 		if rr := serve(srv, req); rr.Code != http.StatusUnauthorized {
-			t.Fatalf("box basic auth #%d: status=%d, want 401", i, rr.Code)
+			t.Fatalf("API basic auth #%d: status=%d, want 401", i, rr.Code)
 		}
 	}
 	if n := srv.authLimiter.size(); n != 0 {
@@ -493,13 +397,10 @@ func TestNoCredentialNeverCountedOrLimited(t *testing.T) {
 }
 
 func TestNoHubTokenBypassesLimiter(t *testing.T) {
-	srv, _, _ := newAuthTestServer(t, "")
+	srv := newAuthTestServer(t, "")
 	for i := 0; i < 3*authFailureLimit; i++ {
-		if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/"), "x")); rr.Code != http.StatusForbidden {
-			t.Fatalf("no hub token box: status=%d, want 403", rr.Code)
-		}
-		if rr := loginFrom(srv, clientA, "x"); rr.Code != http.StatusForbidden {
-			t.Fatalf("no hub token login: status=%d, want 403", rr.Code)
+		if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/api/v1/boxes"), "x")); rr.Code != http.StatusForbidden {
+			t.Fatalf("no hub token API: status=%d, want 403", rr.Code)
 		}
 	}
 	if n := srv.authLimiter.size(); n != 0 {
@@ -507,95 +408,17 @@ func TestNoHubTokenBypassesLimiter(t *testing.T) {
 	}
 }
 
-func TestInvalidSessionCookieCountedAndExpired(t *testing.T) {
-	srv, primary, _ := newLimitedAuthServer(t)
-	stale := &http.Cookie{Name: SessionCookieName, Value: expectedSessionCookie("rotated-old-token")}
-
-	checkExpired := func(what string, rr *httptest.ResponseRecorder, wantSecure bool) {
-		t.Helper()
-		cookies := rr.Result().Cookies()
-		if len(cookies) != 1 {
-			t.Fatalf("%s: cookies = %v, want one expiring cookie", what, cookies)
-		}
-		c := cookies[0]
-		if c.Name != SessionCookieName || c.Value != "" || c.MaxAge >= 0 || c.Path != "/" ||
-			!c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Secure != wantSecure {
-			t.Fatalf("%s: expiring cookie = %+v (raw %q)", what, c, rr.Header().Get("Set-Cookie"))
-		}
-	}
-
-	// Browser navigation: 302 to login plus cookie expiry; counted once.
-	req := remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/page")
-	req.Header.Set("Accept", "text/html")
-	req.AddCookie(stale)
-	rr := serve(srv, req)
-	if rr.Code != http.StatusFound || !strings.HasPrefix(rr.Header().Get("Location"), LoginPath+"?next=") {
-		t.Fatalf("stale cookie navigation: status=%d Location=%q, want 302 to login", rr.Code, rr.Header().Get("Location"))
-	}
-	checkExpired("302", rr, false)
-	if got := failuresFor(srv.authLimiter, clientA); got != 1 {
-		t.Fatalf("failures after one stale-cookie request = %d, want 1", got)
-	}
-
-	// Non-navigation: 401, cookie expired, Secure over HTTPS. Header + cookie
-	// both wrong still counts only once.
-	req = remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/x")
-	req.Header.Set("X-Forwarded-Proto", "https")
-	req.Header.Set("Authorization", "Bearer wrong")
-	req.AddCookie(stale)
-	rr = serve(srv, req)
-	if rr.Code != http.StatusUnauthorized || rr.Header().Get("WWW-Authenticate") == "" {
-		t.Fatalf("stale cookie XHR: status=%d, want 401 with WWW-Authenticate", rr.Code)
-	}
-	checkExpired("401 https", rr, true)
-	if got := failuresFor(srv.authLimiter, clientA); got != 2 {
-		t.Fatalf("failures = %d, want 2", got)
-	}
-
-	// A wrong header without a cookie does not emit a cookie (third failure).
-	rr = serve(srv, withBearer(remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/"), "wrong"))
-	if sc := rr.Header().Values("Set-Cookie"); rr.Code != http.StatusUnauthorized || len(sc) != 0 {
-		t.Fatalf("wrong bearer only: status=%d Set-Cookie=%v, want 401 and no cookie", rr.Code, sc)
-	}
-
-	for i := 4; i <= authFailureLimit; i++ {
-		req := remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/")
-		req.AddCookie(stale)
-		if rr := serve(srv, req); rr.Code != http.StatusUnauthorized {
-			t.Fatalf("stale cookie #%d: status=%d, want 401", i, rr.Code)
-		}
-	}
-
-	// Blocked: 429, and the stale cookie is NOT cleared (that would reveal it is invalid).
-	req = remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/")
-	req.Header.Set("Accept", "text/html")
-	req.AddCookie(stale)
-	assertTooMany(t, "stale cookie while blocked", serve(srv, req), "60")
-
-	if _, hits := primary.last(); hits != 0 {
-		t.Fatalf("invalid cookies reached the box: hits=%d", hits)
-	}
-}
-
 func TestValidCredentialsAddNoFailures(t *testing.T) {
-	srv, _, _ := newLimitedAuthServer(t)
-	cookie := &http.Cookie{Name: SessionCookieName, Value: expectedSessionCookie(testHubToken)}
+	srv, _ := newLimitedAuthServer(t)
+	const api = "http://hub.my-tailnet.ts.net/api/v1/boxes"
 	for i := 0; i < 3*authFailureLimit; i++ {
-		if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/api/v1/boxes"), testHubToken)); rr.Code != http.StatusOK {
+		if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, api), testHubToken)); rr.Code != http.StatusOK {
 			t.Fatalf("API valid bearer: status=%d", rr.Code)
 		}
-		req := remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/")
-		req.AddCookie(cookie)
-		if rr := serve(srv, req); rr.Code != http.StatusOK {
-			t.Fatalf("box valid cookie: status=%d", rr.Code)
-		}
-		if sc := serve(srv, req.Clone(req.Context())).Header().Values("Set-Cookie"); len(sc) != 0 {
-			t.Fatalf("valid cookie must not be expired: %v", sc)
-		}
-		req = remoteRequest(http.MethodGet, "http://hub.my-tailnet.ts.net/m/app/")
+		req := remoteRequest(http.MethodGet, api)
 		req.Header.Set("X-Modalbox-Auth", testHubToken)
 		if rr := serve(srv, req); rr.Code != http.StatusOK {
-			t.Fatalf("box valid X-Modalbox-Auth: status=%d", rr.Code)
+			t.Fatalf("API valid X-Modalbox-Auth: status=%d", rr.Code)
 		}
 	}
 	if n := srv.authLimiter.size(); n != 0 {
@@ -604,40 +427,21 @@ func TestValidCredentialsAddNoFailures(t *testing.T) {
 
 	// A success does not reset earlier failures.
 	for i := 0; i < authFailureLimit-1; i++ {
-		loginFrom(srv, clientA, "wrong")
+		serve(srv, withBearer(remoteRequest(http.MethodGet, api), "wrong"))
 	}
-	if rr := loginFrom(srv, clientA, testHubToken); rr.Code != http.StatusSeeOther {
-		t.Fatalf("correct login below the limit: status=%d, want 303", rr.Code)
+	if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, api), testHubToken)); rr.Code != http.StatusOK {
+		t.Fatalf("correct bearer below the limit: status=%d, want 200", rr.Code)
 	}
-	if rr := loginFrom(srv, clientA, "wrong"); rr.Code != http.StatusUnauthorized {
+	if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, api), "wrong")); rr.Code != http.StatusUnauthorized {
 		t.Fatalf("10th failure: status=%d, want 401", rr.Code)
 	}
-	if rr := loginFrom(srv, clientA, testHubToken); rr.Code != http.StatusTooManyRequests {
+	if rr := serve(srv, withBearer(remoteRequest(http.MethodGet, api), testHubToken)); rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("after 10 failures with a success in between: status=%d, want 429", rr.Code)
 	}
 }
 
-func TestLoginPageRendersForBlockedClient(t *testing.T) {
-	srv, _, _ := newLimitedAuthServer(t)
-	for i := 0; i < authFailureLimit; i++ {
-		loginFrom(srv, clientA, "wrong")
-	}
-	if d := srv.authLimiter.blockedFor(clientA); d <= 0 {
-		t.Fatal("client A should be blocked")
-	}
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		rr := serve(srv, remoteRequest(method, "http://hub.my-tailnet.ts.net"+LoginPath+"?next=%2Fm%2Fapp%2F"))
-		if rr.Code != http.StatusOK || rr.Header().Get("Retry-After") != "" {
-			t.Fatalf("%s login page while blocked: status=%d Retry-After=%q, want 200", method, rr.Code, rr.Header().Get("Retry-After"))
-		}
-		if method == http.MethodGet && !strings.Contains(rr.Body.String(), `name="token"`) {
-			t.Fatalf("login page missing form:\n%s", rr.Body.String())
-		}
-	}
-}
-
 func TestDirectRemoteClientCannotForgeFreshBuckets(t *testing.T) {
-	srv, _, _ := newLimitedAuthServer(t)
+	srv, _ := newLimitedAuthServer(t)
 	for i := 0; i < authFailureLimit; i++ {
 		req := withBearer(httptest.NewRequest(http.MethodGet, "http://hub.example/api/v1/boxes", nil), "wrong")
 		req.RemoteAddr = "203.0.113.5:" + strconv.Itoa(40000+i)

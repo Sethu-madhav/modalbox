@@ -43,10 +43,9 @@ Each platform statement has one of these sources:
 - A resumed sandbox gets the same command again (observed 2026-12-24).
 - `init.sh` is part of the snapshot, so a clone runs its source's version. Versions without `--box-id` have already started what was on record when the bootstrap arrives. The one in v0.1.0 also leaves a running auth proxy alone, so the clone keeps accepting the source's token and rejects its own.
 
-**Ports.** A box asks for tunnels only for the ports in `ExtraPorts`, and a tunnel URL is public: modalbox sets no `InboundCIDRAllowlist`, and an empty list allows every address (SDK). Versions up to v0.2.0 also gave every box port 3773 (`Box.EncryptedPort`), where the auth proxy in `init.sh` answered if the `t3` service was enabled. Such boxes keep the port:
+**Ports.** A box asks for tunnels only for the ports in `ExtraPorts`, and a tunnel URL is public: modalbox sets no `InboundCIDRAllowlist`, and an empty list allows every address (SDK). For private access without exposing a port, users forward over SSH with `modalbox tunnel` or `modalbox ssh -L`. Versions up to v0.2.0 also gave every box port 3773 (`Box.EncryptedPort`), where the auth proxy in `init.sh` answered if the `t3` service was enabled. Such boxes keep the port:
 
 - A wake requests it again and sends `MODALBOX_PORT` and the box's token, which the older `init.sh` in their snapshot or on their disk needs. Without a primary port, `MODALBOX_PORT` is left out.
-- The hub adds the token only to requests for that port. Never send it to a port in `ExtraPorts`, where the user's own program would read it.
 - `EncryptedPort` is 0 for new boxes. Older binaries read 0 as 3773, so don't go back to one with the same `state.db`.
 
 **`MODALBOX_SERVICES`** has three meanings for `image/init.sh`, on every kind of sandbox:
@@ -116,7 +115,7 @@ Several modalbox processes often run at once; desktop clients start one `ssh-pro
 - The age of a sandbox doesn't tell `reap` whether its create is over, because the creation tag is set before the image build and the wait for a GPU. Call `BoxInProgress` first and read local state after it, not the other way round. Neither covers other machines.
 - **Removing.** `boxops.Remove` and `ForceRemove` delete the record while `<box>` is still locked, through the optional interface `types.BoxRemover`. A wake that gets the lock afterwards finds no record and fails, instead of starting a sandbox that nothing points at.
 - **Who saves a box.** `core.ModalClient` saves a wake, pause or snapshot itself, while it holds `<box>`, or returns an error. Callers must not write the record again, because by then another process may have woken the box, and its new sandbox would drop out of the record. Use `boxops.SaveWoken` after `EnsureRunning` and `boxops.SavePaused` after `Pause`. They ask `types.PersistsTo` and write the whole record only for clients that don't save, such as the fakes in tests. `internal/ssh/proxy.go` does the same by hand, because `boxops` imports `ssh`.
-- **The hub** finishes a pause when the client that asked for it disconnects. On shutdown it cancels pauses that still wait for their snapshot, which leaves those boxes running, and waits for the others to end their sandbox and save the box (`pauseTracker`). launchd may kill it before that.
+- **The hub** finishes a pause when the client that asked for it disconnects. On shutdown it cancels pauses that still wait for their snapshot, which leaves those boxes running, and waits for the others to end their sandbox and save the box (`pauseTracker`). A service manager that sends `SIGKILL` before the timeout can cut that short.
 - **Wrapping a client.** A struct that embeds `types.LifecycleClient` hides the optional interfaces of the client inside, such as `BoxRemover` and `BoxStatePersister`, and callers silently take the fallback. Implement them on the wrapper and pass the call on, as `terminateObserver` in `internal/mcp/runs.go` does. A function that holds on to the client inside goes past the wrapper as well. That is why `newBatchDeps` leaves `batch.Deps.Pause` and `Remove` unset and closes the SSH connection in `BeforeTeardown`: otherwise the MCP server would report a sandbox as billed that was terminated but whose record could not be deleted.
 
 ### Revisions
@@ -228,3 +227,10 @@ A recipe image is built in this order:
 - A new box under an old name has a new key, and `accept-new` refuses a changed one. `boxops.PersistCreated` and `Forget` therefore drop the name from `known_hosts`. That reaches only this machine: a hub client that connected to the earlier box has to remove the entry itself.
 
 **Older versions of `init.sh`** are in snapshots and on the disks of persistent boxes, and never get replaced. `image/testdata/init-v0.2.0.sh` is the last one with the auth proxy. `image/compat_test.go` runs it with what this version sends, and runs the current script on a filesystem that it left behind.
+
+## 10. Client setup (`internal/setup`)
+
+- **Codex CLI (`codex mcp add` / `remove`).** When `codex` is on `PATH` and `--config` is not set, `setup codex` delegates to `codex mcp add modalbox -- <bin> mcp ...` and `codex mcp remove modalbox` rather than patching `config.toml` directly.
+  - **Config path (Docs):** `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows), or `$CODEX_HOME/config.toml` when `CODEX_HOME` is set.
+  - **Overwrite behaviour (Docs / upstream issues, not observed locally):** `codex mcp add` parses and rewrites `[mcp_servers.*]` in `config.toml`; re-adding an existing name replaces `[mcp_servers.modalbox]` and drops extra fields such as `env`, `startup_timeout_sec`, `tool_timeout_sec`, or `enabled_tools`, as well as surrounding TOML comments/unknown keys. `setup` therefore inspects `config.toml` read-only first, skips the command when the entry already matches, and warns via `Warn` before replacing custom fields (never printing values). It also falls back to `codex mcp remove` + `add` if a Codex version rejects duplicate names.
+  - **Without `codex` on `PATH` (or with `--config`):** `setup codex` updates `~/.ssh/config` and returns `skipped` with a copy-pasteable TOML snippet so `setup all` succeeds cleanly.

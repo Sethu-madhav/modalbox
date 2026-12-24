@@ -11,14 +11,12 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/internal/core"
-	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 type boxStatusOutput struct {
-	Box      *types.Box `json:"box"`
-	SSHHost  string     `json:"ssh_host"`
-	ProxyURL string     `json:"proxy_url,omitempty"`
+	Box     *types.Box `json:"box"`
+	SSHHost string     `json:"ssh_host"`
 	// Ports lists the ports the box exposes. It is left out if there are none.
 	Ports  []statusPortEntry `json:"ports,omitempty"`
 	Events []*types.Event    `json:"events"`
@@ -30,8 +28,8 @@ func newStatusCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status <name>",
 		Short: "Show live status, metadata, and recent events for a devbox",
-		Long: "Shows the live status of a devbox, how to connect to it, the ports it exposes with their proxy and tunnel URLs, and its recent events.\n\n" +
-			publicTunnelNote + " " + proxyURLNote,
+		Long: "Shows the live status of a devbox, how to connect to it, the ports it exposes with their tunnel URLs, and its recent events.\n\n" +
+			publicTunnelNote + " " + privateTunnelNote,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -96,22 +94,20 @@ func newStatusCmd() *cobra.Command {
 	return cmd
 }
 
-func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *types.Config, asJSON bool, now time.Time) error {
+func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, _ *types.Config, asJSON bool, now time.Time) error {
 	if events == nil {
 		events = []*types.Event{}
 	}
-	proxyURL := proxy.MainProxyURL(box, cfg)
-	ports := portEntries(box, cfg)
+	ports := portEntries(box)
 
 	if asJSON {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(boxStatusOutput{
-			Box:      box,
-			SSHHost:  box.SSHHost(),
-			ProxyURL: proxyURL,
-			Ports:    ports,
-			Events:   events,
+			Box:     box,
+			SSHHost: box.SSHHost(),
+			Ports:   ports,
+			Events:  events,
 		})
 	}
 
@@ -156,9 +152,6 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	}
 	fmt.Fprintf(w, "SSH Host:     %s\n", box.SSHHost())
 	fmt.Fprintf(w, "Connect:      modalbox ssh %s  (or: ssh %s)\n", box.Name, box.SSHHost())
-	if proxyURL != "" {
-		fmt.Fprintf(w, "Proxy URL:    %s\n", proxyURL)
-	}
 	if box.TunnelURL != "" {
 		fmt.Fprintf(w, "Tunnel URL:   %s\n", box.TunnelURL)
 	}
@@ -168,13 +161,13 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	if len(ports) > 0 {
 		fmt.Fprintf(w, "\nPorts:\n")
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "PORT\tPROXY URL\tTUNNEL URL\tTUNNEL ACCESS")
+		fmt.Fprintln(tw, "PORT\tTUNNEL URL\tTUNNEL ACCESS")
 		for _, p := range ports {
 			tunnel := p.TunnelURL
 			if tunnel == "" {
 				tunnel = "-"
 			}
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", p.Port, p.ProxyURL, tunnel, p.TunnelAccess)
+			fmt.Fprintf(tw, "%d\t%s\t%s\n", p.Port, tunnel, p.TunnelAccess)
 		}
 		if err := tw.Flush(); err != nil {
 			return err

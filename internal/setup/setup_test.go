@@ -641,239 +641,386 @@ func TestClaudeCodeCLIAndFallback(t *testing.T) {
 	})
 }
 
-func TestCodexSetupTOMLPreservationAndSSHConfig(t *testing.T) {
-	home := t.TempDir()
-	sshCfg := filepath.Join(home, ".ssh", "config")
-	codexCfg := filepath.Join(home, ".codex", "config.toml")
+func TestCodexSetupCLIAndSnippetFallback(t *testing.T) {
+	t.Run("CLI install, dry-run, idempotent skip, already-exists retry, and uninstall with SSH config", func(t *testing.T) {
+		home := t.TempDir()
+		sshCfg := filepath.Join(home, ".ssh", "config")
+		codexCfg := filepath.Join(home, ".codex", "config.toml")
 
-	// Seed existing SSH config and Codex TOML config.
-	if err := os.MkdirAll(filepath.Dir(sshCfg), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	initialSSH := "Host prod\n  HostName 10.0.0.1\n  User ops\n"
-	if err := os.WriteFile(sshCfg, []byte(initialSSH), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(codexCfg), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	initialTOML := `model = "o3"
-approval_policy = "on-request"
-
-[features]
-shell_snapshot = true
-
-[mcp_servers.github]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
-
-[mcp_servers.github.env]
-GITHUB_TOKEN = "ghp_secret"
-`
-	if err := os.WriteFile(codexCfg, []byte(initialTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	baseOpts := Options{
-		BinaryPath:     "/opt/homebrew/bin/modalbox",
-		HomeDir:        home,
-		IdentityFile:   filepath.Join(home, ".modalbox", "id_ed25519"),
-		KnownHostsPath: filepath.Join(home, ".modalbox", "known_hosts"),
-		ForwardAgent:   true,
-	}
-
-	// Dry-run must not modify SSH config or TOML config.
-	dryOpts := baseOpts
-	dryOpts.DryRun = true
-	res, err := Run(context.Background(), ClientCodex, dryOpts)
-	if err != nil {
-		t.Fatalf("codex dry-run failed: %v", err)
-	}
-	if len(res) != 2 || res[0].Status != "dry-run" || res[1].Status != "dry-run" {
-		t.Fatalf("unexpected codex dry-run results: %+v", res)
-	}
-	if got, _ := os.ReadFile(sshCfg); string(got) != initialSSH {
-		t.Fatal("codex dry-run modified ssh config")
-	}
-	if got, _ := os.ReadFile(codexCfg); string(got) != initialTOML {
-		t.Fatal("codex dry-run modified config.toml")
-	}
-
-	// Real install updates SSH config and preserves TOML config.
-	res, err = Run(context.Background(), ClientCodex, baseOpts)
-	if err != nil {
-		t.Fatalf("codex install failed: %v", err)
-	}
-	if len(res) != 2 {
-		t.Fatalf("expected 2 results for codex install, got %+v", res)
-	}
-	if res[0].Client != ClientCodex || res[0].Status != "configured" || res[0].Target != sshCfg {
-		t.Errorf("unexpected ssh result: %+v", res[0])
-	}
-	if res[1].Client != ClientCodex || res[1].Status != "configured" || res[1].Target != codexCfg {
-		t.Errorf("unexpected toml result: %+v", res[1])
-	}
-
-	sshAfter, err := os.ReadFile(sshCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshText := string(sshAfter)
-	for _, want := range []string{
-		"Host prod\n  HostName 10.0.0.1\n  User ops\n",
-		ssh.SSHConfigBeginMarker,
-		"Host modalbox-*",
-		"ProxyCommand /opt/homebrew/bin/modalbox ssh-proxy %h",
-		"  ForwardAgent yes\n",
-		ssh.SSHConfigEndMarker,
-	} {
-		if !strings.Contains(sshText, want) {
-			t.Errorf("ssh config missing %q:\n%s", want, sshText)
+		if err := os.MkdirAll(filepath.Dir(sshCfg), 0o700); err != nil {
+			t.Fatal(err)
 		}
-	}
+		initialSSH := "Host prod\n  HostName 10.0.0.1\n  User ops\n"
+		if err := os.WriteFile(sshCfg, []byte(initialSSH), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
-	tomlInfo, err := os.Stat(codexCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := tomlInfo.Mode().Perm(); perm != 0o600 {
-		t.Errorf("codex config.toml perm = %o; want 0600", perm)
-	}
+		type call struct {
+			name string
+			args []string
+		}
+		var calls []call
+		lookFound := func(file string) (string, error) {
+			if file != "codex" {
+				t.Errorf("unexpected LookPath(%q)", file)
+			}
+			return "/usr/local/bin/codex", nil
+		}
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, call{name: name, args: append([]string(nil), args...)})
+			return []byte("Added global MCP server 'modalbox'.\n"), nil
+		}
 
-	firstTOML, err := os.ReadFile(codexCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(firstTOML), "[mcp_servers.modalbox]") {
-		t.Errorf("expected [mcp_servers.modalbox] table in config.toml:\n%s", string(firstTOML))
-	}
-	var parsed map[string]any
-	if err := toml.Unmarshal(firstTOML, &parsed); err != nil {
-		t.Fatalf("unmarshal written config.toml: %v\ncontent:\n%s", err, string(firstTOML))
-	}
-	if parsed["model"] != "o3" || parsed["approval_policy"] != "on-request" {
-		t.Errorf("top-level TOML keys not preserved: %+v", parsed)
-	}
-	features := parsed["features"].(map[string]any)
-	if features["shell_snapshot"] != true {
-		t.Errorf("features table not preserved: %+v", features)
-	}
-	mcpServers := parsed["mcp_servers"].(map[string]any)
-	gh := mcpServers["github"].(map[string]any)
-	if gh["command"] != "npx" || gh["env"].(map[string]any)["GITHUB_TOKEN"] != "ghp_secret" {
-		t.Errorf("existing github MCP server not preserved: %+v", gh)
-	}
-	mb := mcpServers["modalbox"].(map[string]any)
-	if mb["command"] != "/opt/homebrew/bin/modalbox" || !reflect.DeepEqual(mb["args"], []any{"mcp"}) {
-		t.Errorf("unexpected modalbox TOML entry: %+v", mb)
-	}
+		baseOpts := Options{
+			BinaryPath:     "/opt/homebrew/bin/modalbox",
+			HomeDir:        home,
+			IdentityFile:   filepath.Join(home, ".modalbox", "id_ed25519"),
+			KnownHostsPath: filepath.Join(home, ".modalbox", "known_hosts"),
+			ForwardAgent:   true,
+			LookPath:       lookFound,
+			CommandRunner:  runner,
+		}
 
-	// Idempotent re-run produces identical files.
-	if _, err := Run(context.Background(), ClientCodex, baseOpts); err != nil {
-		t.Fatalf("second codex install failed: %v", err)
-	}
-	secondTOML, _ := os.ReadFile(codexCfg)
-	if !bytes.Equal(firstTOML, secondTOML) {
-		t.Fatalf("codex config.toml drifted on re-run:\nfirst:\n%s\nsecond:\n%s", firstTOML, secondTOML)
-	}
-	secondSSH, _ := os.ReadFile(sshCfg)
-	if !bytes.Equal(sshAfter, secondSSH) {
-		t.Fatalf("ssh config drifted on re-run")
-	}
+		wantAddCmd := "codex mcp add modalbox -- /opt/homebrew/bin/modalbox mcp"
+		wantAddArgs := []string{"mcp", "add", "modalbox", "--", "/opt/homebrew/bin/modalbox", "mcp"}
+		wantRemoveCmd := "codex mcp remove modalbox"
+		wantRemoveArgs := []string{"mcp", "remove", "modalbox"}
 
-	// Uninstall removes ONLY mcp_servers.modalbox and leaves SSH config untouched.
-	past := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
-	if err := os.Chtimes(sshCfg, past, past); err != nil {
-		t.Fatal(err)
-	}
-	uninstallOpts := baseOpts
-	uninstallOpts.Uninstall = true
-	res, err = Run(context.Background(), ClientCodex, uninstallOpts)
-	if err != nil {
-		t.Fatalf("codex uninstall failed: %v", err)
-	}
-	if len(res) != 1 || res[0].Status != "removed" || res[0].Target != codexCfg {
-		t.Fatalf("unexpected codex uninstall result: %+v", res)
-	}
+		// Dry-run must not modify SSH config or invoke codex CLI.
+		dryOpts := baseOpts
+		dryOpts.DryRun = true
+		res, err := Run(context.Background(), ClientCodex, dryOpts)
+		if err != nil {
+			t.Fatalf("codex dry-run failed: %v", err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("dry-run invoked CommandRunner: %+v", calls)
+		}
+		if len(res) != 2 || res[0].Status != "dry-run" || res[0].Target != sshCfg || res[1].Status != "dry-run" || res[1].Target != wantAddCmd {
+			t.Fatalf("unexpected codex dry-run results: %+v", res)
+		}
+		if got, _ := os.ReadFile(sshCfg); string(got) != initialSSH {
+			t.Fatal("codex dry-run modified ssh config")
+		}
 
-	sshStat, _ := os.Stat(sshCfg)
-	if !sshStat.ModTime().Equal(past) {
-		t.Errorf("codex uninstall modified SSH config unexpectedly")
-	}
-	sshAfterUninstall, _ := os.ReadFile(sshCfg)
-	if !bytes.Equal(sshAfter, sshAfterUninstall) {
-		t.Errorf("codex uninstall changed SSH config content")
-	}
+		// Real install updates SSH config and invokes codex mcp add.
+		res, err = Run(context.Background(), ClientCodex, baseOpts)
+		if err != nil {
+			t.Fatalf("codex install failed: %v", err)
+		}
+		if len(res) != 2 {
+			t.Fatalf("expected 2 results for codex install, got %+v", res)
+		}
+		if res[0].Client != ClientCodex || res[0].Status != "configured" || res[0].Target != sshCfg {
+			t.Errorf("unexpected ssh result: %+v", res[0])
+		}
+		if res[1].Client != ClientCodex || res[1].Status != "configured" || res[1].Target != wantAddCmd || !res[1].Registered {
+			t.Errorf("unexpected cli result: %+v", res[1])
+		}
+		if len(calls) != 1 || calls[0].name != "/usr/local/bin/codex" || !reflect.DeepEqual(calls[0].args, wantAddArgs) {
+			t.Fatalf("unexpected CommandRunner calls: %+v", calls)
+		}
 
-	tomlAfterUninstall, _ := os.ReadFile(codexCfg)
-	var parsedAfter map[string]any
-	if err := toml.Unmarshal(tomlAfterUninstall, &parsedAfter); err != nil {
-		t.Fatalf("unmarshal after uninstall: %v", err)
-	}
-	if parsedAfter["model"] != "o3" {
-		t.Errorf("model lost after uninstall: %+v", parsedAfter)
-	}
-	afterServers := parsedAfter["mcp_servers"].(map[string]any)
-	if _, exists := afterServers["modalbox"]; exists {
-		t.Errorf("modalbox not removed from config.toml: %+v", afterServers)
-	}
-	if _, exists := afterServers["github"]; !exists {
-		t.Errorf("github MCP server lost on uninstall: %+v", afterServers)
-	}
+		sshAfter, err := os.ReadFile(sshCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sshText := string(sshAfter)
+		for _, want := range []string{
+			"Host prod\n  HostName 10.0.0.1\n  User ops\n",
+			ssh.SSHConfigBeginMarker,
+			"Host modalbox-*",
+			"ProxyCommand /opt/homebrew/bin/modalbox ssh-proxy %h",
+			"  ForwardAgent yes\n",
+			ssh.SSHConfigEndMarker,
+		} {
+			if !strings.Contains(sshText, want) {
+				t.Errorf("ssh config missing %q:\n%s", want, sshText)
+			}
+		}
 
-	// Uninstall when modalbox is the sole MCP server removes mcp_servers cleanly and preserves top-level keys.
-	soleHome := t.TempDir()
-	soleTOML := filepath.Join(soleHome, ".codex", "config.toml")
-	if err := os.MkdirAll(filepath.Dir(soleTOML), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(soleTOML, []byte("model = \"o3\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Run(context.Background(), ClientCodex, Options{BinaryPath: "/usr/local/bin/modalbox", HomeDir: soleHome}); err != nil {
-		t.Fatal(err)
-	}
-	if res, err := Run(context.Background(), ClientCodex, Options{BinaryPath: "/usr/local/bin/modalbox", HomeDir: soleHome, Uninstall: true, DryRun: true}); err != nil || len(res) != 1 || res[0].Status != "dry-run" {
-		t.Fatalf("sole codex dry-run uninstall = (%+v, %v); want dry-run", res, err)
-	}
-	if res, err := Run(context.Background(), ClientCodex, Options{BinaryPath: "/usr/local/bin/modalbox", HomeDir: soleHome, Uninstall: true}); err != nil || len(res) != 1 || res[0].Status != "removed" {
-		t.Fatalf("sole codex uninstall = (%+v, %v); want removed", res, err)
-	}
-	soleAfter, _ := os.ReadFile(soleTOML)
-	var soleParsed map[string]any
-	if err := toml.Unmarshal(soleAfter, &soleParsed); err != nil {
-		t.Fatal(err)
-	}
-	if soleParsed["model"] != "o3" {
-		t.Errorf("sole model lost: %+v", soleParsed)
-	}
-	if _, hasServers := soleParsed["mcp_servers"]; hasServers {
-		t.Errorf("empty mcp_servers table should be pruned: %s", string(soleAfter))
-	}
-	if res, err := Run(context.Background(), ClientCodex, Options{BinaryPath: "/usr/local/bin/modalbox", HomeDir: soleHome, Uninstall: true}); err != nil || len(res) != 1 || res[0].Status != "skipped" {
-		t.Fatalf("repeat sole codex uninstall = (%+v, %v); want skipped", res, err)
-	}
+		// When config.toml already has the identical entry, re-run skips `codex mcp add`.
+		if err := os.MkdirAll(filepath.Dir(codexCfg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(codexCfg, []byte("[mcp_servers.modalbox]\ncommand = \"/opt/homebrew/bin/modalbox\"\nargs = [\"mcp\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls = nil
+		res, err = Run(context.Background(), ClientCodex, baseOpts)
+		if err != nil {
+			t.Fatalf("idempotent codex install failed: %v", err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("expected no CLI call when already identically registered, got %+v", calls)
+		}
+		if len(res) != 2 || res[1].Status != "configured" || !strings.HasPrefix(res[1].Detail, "already registered") {
+			t.Fatalf("unexpected idempotent result: %+v", res)
+		}
 
-	// Malformed TOML must fail without touching SSH config.
-	badHome := t.TempDir()
-	badTOML := filepath.Join(badHome, ".codex", "config.toml")
-	badSSH := filepath.Join(badHome, ".ssh", "config")
-	if err := os.MkdirAll(filepath.Dir(badTOML), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(badTOML, []byte("[[broken toml\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Run(context.Background(), ClientCodex, Options{
-		BinaryPath: "/usr/local/bin/modalbox",
-		HomeDir:    badHome,
-	}); err == nil {
-		t.Fatal("expected error for malformed config.toml, got nil")
-	}
-	if _, err := os.Stat(badSSH); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("SSH config must not be created when config.toml fails to parse; stat err = %v", err)
-	}
+		// Dry-run uninstall must not invoke CommandRunner or touch SSH config.
+		calls = nil
+		past := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+		if err := os.Chtimes(sshCfg, past, past); err != nil {
+			t.Fatal(err)
+		}
+		dryUninstall := baseOpts
+		dryUninstall.Uninstall = true
+		dryUninstall.DryRun = true
+		res, err = Run(context.Background(), ClientCodex, dryUninstall)
+		if err != nil {
+			t.Fatalf("codex dry-run uninstall failed: %v", err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("dry-run uninstall invoked CommandRunner: %+v", calls)
+		}
+		if len(res) != 1 || res[0].Status != "dry-run" || res[0].Target != wantRemoveCmd {
+			t.Fatalf("unexpected dry-run uninstall result: %+v", res)
+		}
+
+		// Real uninstall runs `codex mcp remove modalbox` and leaves SSH config untouched.
+		uninstallOpts := baseOpts
+		uninstallOpts.Uninstall = true
+		res, err = Run(context.Background(), ClientCodex, uninstallOpts)
+		if err != nil {
+			t.Fatalf("codex uninstall failed: %v", err)
+		}
+		if len(res) != 1 || res[0].Status != "removed" || res[0].Target != wantRemoveCmd {
+			t.Fatalf("unexpected codex uninstall result: %+v", res)
+		}
+		if len(calls) != 1 || !reflect.DeepEqual(calls[0].args, wantRemoveArgs) {
+			t.Fatalf("unexpected uninstall args: %+v", calls)
+		}
+		sshStat, _ := os.Stat(sshCfg)
+		if !sshStat.ModTime().Equal(past) {
+			t.Errorf("codex uninstall modified SSH config unexpectedly")
+		}
+		sshAfterUninstall, _ := os.ReadFile(sshCfg)
+		if !bytes.Equal(sshAfter, sshAfterUninstall) {
+			t.Errorf("codex uninstall changed SSH config content")
+		}
+
+		// Already-exists error on add triggers remove then retry add.
+		if err := os.Remove(codexCfg); err != nil {
+			t.Fatal(err)
+		}
+		calls = nil
+		attempt := 0
+		retryOpts := baseOpts
+		retryOpts.CommandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			calls = append(calls, call{name: name, args: append([]string(nil), args...)})
+			attempt++
+			if attempt == 1 {
+				return []byte("MCP server modalbox already exists"), errors.New("exit status 1")
+			}
+			return []byte("ok"), nil
+		}
+		res, err = Run(context.Background(), ClientCodex, retryOpts)
+		if err != nil || len(res) != 2 || res[1].Status != "configured" {
+			t.Fatalf("already-exists retry = (%+v, %v); want configured", res, err)
+		}
+		if len(calls) != 3 || calls[0].args[1] != "add" || calls[1].args[1] != "remove" || calls[2].args[1] != "add" {
+			t.Fatalf("expected 3 calls (add, remove, add), got %+v", calls)
+		}
+
+		// Not-found on remove (non-zero exit) yields skipped.
+		notFoundOpts := baseOpts
+		notFoundOpts.Uninstall = true
+		notFoundOpts.CommandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte("No MCP server named 'modalbox' found."), errors.New("exit status 1")
+		}
+		res, err = Run(context.Background(), ClientCodex, notFoundOpts)
+		if err != nil || len(res) != 1 || res[0].Status != "skipped" {
+			t.Fatalf("not-found (err) uninstall = (%+v, %v); want skipped", res, err)
+		}
+
+		// Not-found on remove (exit 0 with message) also yields skipped.
+		notFoundOpts.CommandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte("No MCP server named 'modalbox' found.\n"), nil
+		}
+		res, err = Run(context.Background(), ClientCodex, notFoundOpts)
+		if err != nil || len(res) != 1 || res[0].Status != "skipped" {
+			t.Fatalf("not-found (exit 0) uninstall = (%+v, %v); want skipped", res, err)
+		}
+	})
+
+	t.Run("missing codex binary updates SSH config and prints TOML snippet", func(t *testing.T) {
+		home := t.TempDir()
+		sshCfg := filepath.Join(home, ".ssh", "config")
+		codexCfg := filepath.Join(home, ".codex", "config.toml")
+		workDir := filepath.Join(home, "work")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		lookMissing := func(file string) (string, error) { return "", exec.ErrNotFound }
+		runnerCalled := false
+		runner := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			runnerCalled = true
+			return nil, nil
+		}
+
+		// Dry-run does not create SSH config or config.toml, still returns snippet.
+		res, err := Run(context.Background(), ClientCodex, Options{
+			BinaryPath:    "/opt/homebrew/bin/modalbox",
+			HomeDir:       home,
+			AllowDirs:     []string{workDir},
+			DryRun:        true,
+			LookPath:      lookMissing,
+			CommandRunner: runner,
+		})
+		if err != nil {
+			t.Fatalf("missing-codex dry-run failed: %v", err)
+		}
+		if runnerCalled {
+			t.Fatal("CommandRunner must not be invoked when codex is missing")
+		}
+		if len(res) != 2 || res[0].Status != "dry-run" || res[1].Status != "skipped" || res[1].Target != codexCfg {
+			t.Fatalf("unexpected dry-run results: %+v", res)
+		}
+		if _, err := os.Stat(sshCfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dry-run should not create ssh config, stat err = %v", err)
+		}
+		if _, err := os.Stat(codexCfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("setup must not create config.toml, stat err = %v", err)
+		}
+
+		// Real run updates SSH config and emits valid TOML snippet without creating config.toml.
+		res, err = Run(context.Background(), ClientCodex, Options{
+			BinaryPath:    "/opt/homebrew/bin/modalbox",
+			HomeDir:       home,
+			AllowDirs:     []string{workDir},
+			LookPath:      lookMissing,
+			CommandRunner: runner,
+		})
+		if err != nil {
+			t.Fatalf("missing-codex install failed: %v", err)
+		}
+		if len(res) != 2 || res[0].Status != "configured" || res[0].Target != sshCfg || res[1].Status != "skipped" || res[1].Target != codexCfg {
+			t.Fatalf("unexpected missing-codex results: %+v", res)
+		}
+		if _, err := os.Stat(sshCfg); err != nil {
+			t.Fatalf("expected SSH config at %s: %v", sshCfg, err)
+		}
+		if _, err := os.Stat(codexCfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("setup must not write config.toml directly, stat err = %v", err)
+		}
+		var snippetDoc map[string]any
+		if err := toml.Unmarshal([]byte(res[1].Snippet), &snippetDoc); err != nil {
+			t.Fatalf("snippet is not valid TOML: %v\n%s", err, res[1].Snippet)
+		}
+		mb := snippetDoc["mcp_servers"].(map[string]any)["modalbox"].(map[string]any)
+		if mb["command"] != "/opt/homebrew/bin/modalbox" || !reflect.DeepEqual(mb["args"], []any{"mcp", "--allow-dir", workDir}) {
+			t.Errorf("unexpected snippet entry: %+v\nsnippet:\n%s", mb, res[1].Snippet)
+		}
+
+		// Uninstall when codex is missing returns skipped cleanly.
+		res, err = Run(context.Background(), ClientCodex, Options{
+			BinaryPath:    "/opt/homebrew/bin/modalbox",
+			HomeDir:       home,
+			Uninstall:     true,
+			LookPath:      lookMissing,
+			CommandRunner: runner,
+		})
+		if err != nil || len(res) != 1 || res[0].Status != "skipped" || res[0].Target != codexCfg {
+			t.Fatalf("missing-codex uninstall = (%+v, %v); want skipped", res, err)
+		}
+	})
+
+	t.Run("explicit ConfigPath bypasses codex CLI and returns snippet", func(t *testing.T) {
+		home := t.TempDir()
+		sshCfg := filepath.Join(home, ".ssh", "config")
+		customCfg := filepath.Join(home, "custom-codex.toml")
+		cliCalled := false
+
+		res, err := Run(context.Background(), ClientCodex, Options{
+			BinaryPath: "/usr/local/bin/modalbox",
+			ConfigPath: customCfg,
+			HomeDir:    home,
+			LookPath:   func(string) (string, error) { return "/usr/local/bin/codex", nil },
+			CommandRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				cliCalled = true
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("ConfigPath override failed: %v", err)
+		}
+		if cliCalled {
+			t.Fatal("CLI must not be called when ConfigPath is explicitly set")
+		}
+		if len(res) != 2 || res[0].Status != "configured" || res[0].Target != sshCfg || res[1].Status != "skipped" || res[1].Target != customCfg || !strings.Contains(res[1].Snippet, "[mcp_servers.modalbox]") {
+			t.Fatalf("unexpected ConfigPath results: %+v", res)
+		}
+		if _, err := os.Stat(customCfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ConfigPath file must not be written directly, stat err = %v", err)
+		}
+
+		// Uninstall with explicit ConfigPath returns skipped without invoking CLI.
+		res, err = Run(context.Background(), ClientCodex, Options{
+			BinaryPath: "/usr/local/bin/modalbox",
+			ConfigPath: customCfg,
+			HomeDir:    home,
+			Uninstall:  true,
+			LookPath:   func(string) (string, error) { return "/usr/local/bin/codex", nil },
+			CommandRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				cliCalled = true
+				return nil, nil
+			},
+		})
+		if err != nil || cliCalled || len(res) != 1 || res[0].Status != "skipped" || res[0].Target != customCfg {
+			t.Fatalf("ConfigPath uninstall = (%+v, %v), cliCalled=%v; want skipped", res, err, cliCalled)
+		}
+	})
+
+	t.Run("CODEX_HOME is honored when reading existing config.toml", func(t *testing.T) {
+		codexHome := t.TempDir()
+		sshCfg := filepath.Join(t.TempDir(), "ssh_config")
+		workDir := filepath.Join(codexHome, "proj")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CODEX_HOME", codexHome)
+
+		cfgContent := "[mcp_servers.modalbox]\ncommand = \"/opt/homebrew/bin/modalbox\"\nargs = [\"mcp\", \"--allow-dir\", " + `"` + filepath.ToSlash(workDir) + `"` + "]\n"
+		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(cfgContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cliCalled := false
+		res, err := Run(context.Background(), ClientCodex, Options{
+			BinaryPath:    "/opt/homebrew/bin/modalbox",
+			SSHConfigPath: sshCfg,
+			LookPath:      func(string) (string, error) { return "/usr/local/bin/codex", nil },
+			CommandRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				cliCalled = true
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("CODEX_HOME run failed: %v", err)
+		}
+		if cliCalled {
+			t.Fatal("expected idempotent skip using CODEX_HOME/config.toml")
+		}
+		if len(res) != 2 || !strings.HasPrefix(res[1].Detail, "already registered") || !strings.Contains(res[1].Note, "kept --allow-dir") {
+			t.Fatalf("unexpected CODEX_HOME result: %+v", res)
+		}
+
+		// Missing codex binary also targets $CODEX_HOME/config.toml.
+		res, err = Run(context.Background(), ClientCodex, Options{
+			BinaryPath:    "/opt/homebrew/bin/modalbox",
+			SSHConfigPath: sshCfg,
+			LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
+		})
+		if err != nil {
+			t.Fatalf("CODEX_HOME missing-codex failed: %v", err)
+		}
+		wantTarget := filepath.Join(codexHome, "config.toml")
+		if len(res) != 2 || res[1].Target != wantTarget || res[1].Status != "skipped" {
+			t.Fatalf("unexpected CODEX_HOME snippet result: %+v; want target %q", res, wantTarget)
+		}
+	})
 }
 
 func TestCursorSetupJSONAndSSHConfig(t *testing.T) {
@@ -1025,7 +1172,7 @@ func TestRunAllOrchestrationAndIdempotency(t *testing.T) {
 		HomeDir:      home,
 		GOOS:         "darwin",
 		ForwardAgent: true,
-		LookPath:     func(file string) (string, error) { return "/usr/local/bin/claude", nil },
+		LookPath:     func(file string) (string, error) { return "/usr/local/bin/" + file, nil },
 		CommandRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			cliCalls = append(cliCalls, append([]string{name}, args...))
 			return []byte("ok"), nil
@@ -1072,13 +1219,12 @@ func TestRunAllOrchestrationAndIdempotency(t *testing.T) {
 			t.Errorf("res1[%d] = %+v; want client=%s status=configured", i, r, wantOrder[i])
 		}
 	}
-	if len(cliCalls) != 1 {
-		t.Fatalf("expected 1 claude CLI call, got %d", len(cliCalls))
+	if len(cliCalls) != 2 {
+		t.Fatalf("expected 2 CLI calls (claude + codex), got %d: %+v", len(cliCalls), cliCalls)
 	}
 
 	paths := []string{
 		DefaultClaudeDesktopConfigPath("darwin", home, ""),
-		filepath.Join(home, ".codex", "config.toml"),
 		filepath.Join(home, ".cursor", "mcp.json"),
 		filepath.Join(home, ".ssh", "config"),
 	}
@@ -1133,6 +1279,24 @@ func TestRunAllOrchestrationAndIdempotency(t *testing.T) {
 	sshAfter, _ := os.ReadFile(filepath.Join(home, ".ssh", "config"))
 	if !bytes.Equal(snapshots[filepath.Join(home, ".ssh", "config")], sshAfter) {
 		t.Errorf("all uninstall should leave SSH config intact")
+	}
+
+	// Setup all succeeds cleanly when `codex` is not on PATH (returns skipped + snippet for Codex MCP).
+	missingHome := t.TempDir()
+	missingRes, err := Run(context.Background(), ClientAll, Options{
+		BinaryPath: "/opt/homebrew/bin/modalbox",
+		HomeDir:    missingHome,
+		GOOS:       "darwin",
+		LookPath:   func(file string) (string, error) { return "", exec.ErrNotFound },
+	})
+	if err != nil {
+		t.Fatalf("all install without CLIs failed: %v", err)
+	}
+	if len(missingRes) != len(wantOrder) {
+		t.Fatalf("all install without CLIs len = %d; want %d (%+v)", len(missingRes), len(wantOrder), missingRes)
+	}
+	if missingRes[3].Client != ClientCodex || missingRes[3].Status != "skipped" || !strings.Contains(missingRes[3].Snippet, "[mcp_servers.modalbox]") {
+		t.Errorf("expected skipped Codex snippet in setup all without codex CLI, got %+v", missingRes[3])
 	}
 
 	// Cancelled context returns context.Canceled immediately.

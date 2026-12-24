@@ -44,11 +44,10 @@ func TestConfigRoundTripAndEnvOverride(t *testing.T) {
 	path := filepath.Join(dir, "config.toml")
 
 	in := &Config{
-		HubURL:          "https://mini.tailnet.ts.net",
-		HubToken:        "tok123",
-		TailscaleDomain: "tailnet.ts.net",
-		ProxyAddr:       "127.0.0.1:4321",
-		AppName:         "modalbox-custom",
+		HubURL:    "https://mini.tailnet.ts.net",
+		HubToken:  "tok123",
+		ProxyAddr: "127.0.0.1:4321",
+		AppName:   "modalbox-custom",
 	}
 	if err := SaveConfigToPath(path, in); err != nil {
 		t.Fatalf("SaveConfigToPath: %v", err)
@@ -71,6 +70,33 @@ func TestConfigRoundTripAndEnvOverride(t *testing.T) {
 	}
 	if got.HubURL != "https://override.ts.net" {
 		t.Fatalf("env override failed: got %q", got.HubURL)
+	}
+}
+
+func TestLoadConfigIgnoresLegacyTailscaleDomain(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	raw := `
+hub_url = "https://hub.example.com"
+hub_token = "secret-tok"
+tailscale_domain = "mac.tail1234.ts.net"
+app_name = "modalbox-legacy"
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	t.Setenv("MODALBOX_HUB", "")
+	t.Setenv("MODALBOX_HUB_TOKEN", "")
+	t.Setenv("MODALBOX_PROXY_ADDR", "")
+	t.Setenv("MODALBOX_APP", "")
+	t.Setenv("MODALBOX_IMAGE", "")
+
+	got, err := LoadConfigFromPath(path)
+	if err != nil {
+		t.Fatalf("LoadConfigFromPath with legacy tailscale_domain: %v", err)
+	}
+	if got.HubURL != "https://hub.example.com" || got.HubToken != "secret-tok" || got.AppName != "modalbox-legacy" {
+		t.Fatalf("loaded legacy config mismatch: %+v", got)
 	}
 }
 

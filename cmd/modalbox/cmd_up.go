@@ -13,7 +13,6 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/fanout"
-	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -316,7 +315,7 @@ func runUp(ctx context.Context, d upDeps, r upRequest) error {
 	return nil
 }
 
-func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
+func renderUpSummary(out io.Writer, box *types.Box, _ *types.Config) {
 	fmt.Fprintf(out, "Box %q is ready!\n\n", box.Name)
 	fmt.Fprintf(out, "  Name:        %s\n", box.Name)
 	fmt.Fprintf(out, "  Sandbox ID:  %s\n", box.SandboxID)
@@ -339,17 +338,16 @@ func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
 	}
 	fmt.Fprintf(out, "  SSH host:    %s\n", box.SSHHost())
 	if box.TunnelURL != "" {
-		fmt.Fprintf(out, "  HTTPS/WSS:   %s\n", proxy.MainProxyURL(box, cfg))
 		fmt.Fprintf(out, "  Tunnel URL:  %s\n", box.TunnelURL)
 	}
 	if len(box.ExtraPorts) > 0 {
-		fmt.Fprintf(out, "  Previews:\n")
+		fmt.Fprintf(out, "  Ports:\n")
 		for _, p := range box.ExtraPorts {
-			fmt.Fprintf(out, "    :%d -> %s", p, proxy.BoxPortProxyURL(box.Name, p, cfg))
 			if u := box.TunnelURLForPort(p); u != "" {
-				fmt.Fprintf(out, " (tunnel: %s)", u)
+				fmt.Fprintf(out, "    :%d -> %s (private: modalbox tunnel %s %d)\n", p, u, box.Name, p)
+			} else {
+				fmt.Fprintf(out, "    :%d (private: modalbox tunnel %s %d)\n", p, box.Name, p)
 			}
-			fmt.Fprintln(out)
 		}
 	}
 	for _, note := range portNotes(box) {

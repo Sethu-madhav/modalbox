@@ -144,7 +144,7 @@ func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store,
 	}
 }
 
-func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bool, now time.Time) error {
+func renderBoxList(w io.Writer, boxes []*types.Box, _ *types.Config, asJSON bool, now time.Time) error {
 	if boxes == nil {
 		boxes = []*types.Box{}
 	}
@@ -160,7 +160,7 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 
 	showTags := anyBoxHasTags(boxes)
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	header := "NAME\tPROFILE\tGPU\tSTATUS\tEST. RATE\tSSH HOST\tPROXY URL\tLAST ACTIVE"
+	header := "NAME\tPROFILE\tGPU\tSTATUS\tEST. RATE\tSSH HOST\tLAST ACTIVE"
 	if showTags {
 		header += "\tTAGS"
 	}
@@ -168,14 +168,13 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 	for _, b := range boxes {
 		fmt.Fprintf(
 			tw,
-			"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
+			"%s\t%s\t%s\t%s\t%s\t%s\t%s",
 			b.Name,
 			b.Profile,
 			formatGPUCell(b),
 			b.Status,
 			types.FormatBurnEstimate(b, now),
 			b.SSHHost(),
-			listProxyURL(b, cfg),
 			formatRelativeTime(b.LastActiveAt, now),
 		)
 		if showTags {

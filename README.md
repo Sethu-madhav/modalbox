@@ -116,7 +116,7 @@ The first `run` of a recipe on a machine creates one extra billed sandbox, runs 
 | Recipe | GPU preference | Before you use it |
 | :--- | :--- | :--- |
 | `blender` | L4, T4 | Blender 5.2.5 LTS, Cycles on CUDA. With `-n N`, each sandbox renders every Nth frame. |
-| `comfyui` | L4, A100 | **The web UI has no authentication. Anyone with the preview URL for port 8188 can use it**, so don't share the URL. Setup downloads about 17 GB of FLUX.1 [schnell] weights to a Volume. |
+| `comfyui` | L4, A100 | **The web UI has no authentication. Anyone with the Modal tunnel URL for port 8188 can use it**, so don't share the URL (use `modalbox tunnel` for private access without exposing a port). Setup downloads about 17 GB of FLUX.1 [schnell] weights to a Volume. |
 | `trellis` | A100, H100 | **Treat as non-commercial.** The TRELLIS.2 code and weights are MIT, but it loads nvdiffrast, nvdiffrec and RMBG-2.0, which are non-commercial. Needs a Modal secret `huggingface-secret` with an `HF_TOKEN` that has been granted access to two gated models (DINOv3 and RMBG-2.0). |
 | `hunyuan3d` | A100, H100 | **Tencent's licence does not apply in the EU, the UK or South Korea, so use there is unlicensed.** It also requires a separate licence above 1 million monthly active users and forbids using outputs to improve other AI models. |
 
@@ -191,7 +191,8 @@ The same boxes work as longer-lived development machines. A box pauses when it i
 ```bash
 modalbox up dev1 --volume hf-cache:/cache --port 3000,8000 \
   --repo https://github.com/org/app.git --env-file ./.env.local
-modalbox ssh dev1 -- claude                  # -A forwards your SSH agent
+modalbox ssh dev1 -- claude                  # -A forwards your SSH agent; -L forwards ports
+modalbox tunnel dev1 3000                    # private localhost forwarding over SSH
 sftp modalbox-dev1
 modalbox ls --refresh                        # status and estimated hourly rate
 modalbox pause --all
@@ -199,7 +200,7 @@ modalbox pause --all
 
 SSH and SFTP run over Modal's exec stream into an on-demand `sshd -i`, so no SSH port is open. A box has no open ports at all unless you ask for them with `--port` or use a recipe that lists some.
 
-**A port you expose is public.** `--port 3000` gives the box a Modal tunnel URL for that port, and anyone who has the URL can use whatever listens there. modalbox puts no login in front of it. To reach a port privately, leave out `--port` and forward it over SSH: `ssh -L 3000:localhost:3000 modalbox-dev1`. `modalbox status <box>` lists the exposed ports and who can reach them.
+**A port you expose is public.** `--port 3000` gives the box a Modal tunnel URL for that port, and anyone who has the URL can use whatever listens there. modalbox puts no login in front of it. To reach a port privately, leave out `--port` and forward it over SSH: `modalbox tunnel dev1 3000` (binds `127.0.0.1` by default; `<local>:<remote>` and multiple ports work too, or pass `-L` to `modalbox ssh`). `modalbox status <box>` lists the exposed ports and who can reach them.
 
 Every box has Ubuntu 24.04, Python 3 and `git`. `dev` boxes also have `claude`, `codex`, Go, Node.js 22, `gh`, a C compiler, `ripgrep`, `fd` and `tmux`, and Docker, which starts on first use. `lite` and `gpu` boxes leave these out so that their image stays small; install what a job needs with `sudo apt-get install` (`build-essential python3-dev` for Python packages that compile), and Python packages in a virtual environment (`python3 -m venv`).
 
@@ -251,46 +252,42 @@ modalbox setup all --dry-run                         # preview; --uninstall remo
 
 **An agent can upload any file in an allowed directory** to a sandbox with network access, so allow only directories you would share. `--allow-dir` can be repeated, and `setup` writes it into the client's registration. Running `setup` again without it keeps the registered directories; with it, they are replaced. If none are registered, runs may use the directory the server was started in, or no local files at all if that is, or contains, your home directory.
 
-`setup` changes only modalbox's own entry in a client's config and keeps an `env` block and arguments you added to it. In Codex's `config.toml`, comments and layout stay as they are. The exception is Claude Code with the `claude` command installed: if the entry has to be replaced, `env` and other settings in it are lost. `setup` names them first, and `--dry-run` shows this without changing anything. Config files are written with mode 0600, and symlinks, including `~/.ssh/config`, are followed rather than replaced.
+`setup` changes only modalbox's own entry in a client's config and keeps an `env` block and arguments you added to it. The exceptions are Claude Code (with `claude` installed) and Codex (with `codex` installed), which register through the client's own `mcp add` command: if an existing entry has to be replaced, `env` and other settings in it are lost. `setup` names them first, and `--dry-run` shows this without changing anything. When `codex` is not on `PATH` (or `--config` is given), `setup codex` still updates `~/.ssh/config` and prints a copy-pasteable TOML snippet for `config.toml` instead of editing it directly. Config files are written with mode 0600, and symlinks, including `~/.ssh/config`, are followed rather than replaced.
 
 One server allows 3 active runs and 16 sandboxes at a time. Its runs end when the client disconnects: their sandboxes are removed, or paused if they hold finished output that isn't copied yet. If the client kills the server before such a pause is done, the sandbox stays in `modalbox ls` and is billed until its [maximum runtime](#how-sandboxes-get-shut-down) unless you pause or remove it. Use `modalbox run` for work that must outlive the client. Tools report problems such as an expiring snapshot in `warnings`, and `modalbox_run_status` shows output that couldn't be copied as `unsaved_output`.
 
-## HTTP proxy and hub
+## Hub server
 
-`modalbox serve` listens on `127.0.0.1:4321` and forwards `<box>-<port>.localhost:4321` and `/m/<box>:<port>/` to the exposed ports of your boxes, including WebSockets. A request to a paused box wakes it. The hub's own login does not protect a port's tunnel URL, which works without the hub.
+`modalbox serve` runs the hub control REST API (`/api/v1/*`) and SSH WebSocket bridge (`/api/v1/boxes/{name}/ssh`) so other machines can list, wake, pause and connect to your boxes without holding Modal credentials. By default it listens on `127.0.0.1:4321`; pass `--addr` to bind another address, or put a reverse proxy (such as Tailscale Serve, Caddy or nginx) in front of it.
 
 ```bash
 # On the machine that holds the Modal credentials
-modalbox up web --port 3000                  # then http://web-3000.localhost:4321 on this machine
-modalbox serve --tailscale                   # creates and prints a hub token the first time
-modalbox serve --tailscale --install-launchd # start at login (macOS)
+modalbox serve --addr 0.0.0.0:4321           # creates and prints a hub token the first time
 
 # On another machine, without Modal credentials
-modalbox init --hub https://<hub>.<tailnet>.ts.net --hub-token "<token>"
+modalbox init --hub http://<hub-host>:4321 --hub-token "<token>"
 modalbox ssh web
+modalbox tunnel web 3000                     # private port forwarding works through the hub too
 ```
 
-A hub client can list, wake, pause and connect to boxes. The hub finishes a pause even if the client disconnects. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap` and `cost` must run on the hub machine, and so must the benchmark.
+A hub client can list, wake, pause, SSH into and tunnel ports to boxes. The hub finishes a pause even if the client disconnects. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap` and `cost` must run on the hub machine, and so must the benchmark.
 
 ### Authentication
 
-Whoever can reach the proxy can use the exposed ports of your boxes. It tells requests apart as follows.
+Whoever can reach the hub API can inspect, wake, pause and open SSH sessions to your boxes. It tells requests apart as follows.
 
-| Request | Box URLs | `/api/v1/*` |
+| Request | `GET /api/v1/health` | Other `/api/v1/*` |
 | :--- | :--- | :--- |
-| Local | No credentials | Hub token, if one is configured |
-| Remote | Hub token | Hub token (`GET /api/v1/health` is open) |
-| Remote, no hub token configured | `403` | `403` |
+| Local | Open | Hub token, if one is configured |
+| Remote | Open | Hub token |
+| Remote, no hub token configured | Open | `403` |
 
-A request is local only if it comes from a loopback address, has no forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-Ip`, `Tailscale-*`), and its `Host` is `localhost`, `*.localhost` or a loopback IP. Traffic through Tailscale Serve is therefore remote, and so are web pages that use DNS rebinding.
+A request is local only if it comes from a loopback address, has no forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-Ip`, `Tailscale-*`), and its `Host` is `localhost`, `*.localhost` or a loopback IP. Traffic through reverse proxies such as Tailscale Serve, Caddy or nginx is therefore remote, and so are web pages that use DNS rebinding.
 
-**Boxes created with v0.2.0 or older** also have a main port, 3773, which `<box>.localhost:4321` and `/m/<box>/` go to. It keeps working after an update. With T3 Code enabled (`up --t3`, which no longer exists), it asks for the box's own token, which the proxy adds; otherwise modalbox runs nothing there. A persistent (`sx-`) clone of a T3 box from v0.1.0 accepts the source's token instead of its own, so don't share access to one.
+> **Don't forward the serve port at the TCP level without a hub token.** `ssh -L`, `socat` and `tailscale serve --tcp` deliver connections from loopback without forwarding headers, so they look local and skip the token check if no `hub_token` is configured. Set `--hub-token` / `hub_token` or use an HTTP reverse proxy or non-loopback `--addr`.
 
-> **Don't forward the serve port at the TCP level.** `ssh -L`, `socat` and `tailscale serve --tcp` deliver connections from loopback without forwarding headers, so they look local and skip the token check. Use `--tailscale` or `--addr`.
-
-- **Token.** `serve` creates one when it is reachable from other machines and none is set, and saves it as `hub_token` in `~/.modalbox/config.toml`. `--hub-token` or `MODALBOX_HUB_TOKEN` sets your own. To rotate it, change it and restart `serve`.
-- **Browsers** get a login page and then a 30-day `modalbox_session` cookie, which is valid for box URLs but not for the API.
-- **Scripts and apps** send `Authorization: Bearer <token>`, or `X-Modalbox-Auth: <token>` when the app on a preview port needs its own `Authorization` header. The hub credential is never forwarded to a box.
+- **Token.** `serve` creates one automatically when `--addr` is non-loopback and none is set, and saves it as `hub_token` in `~/.modalbox/config.toml`. `--hub-token` or `MODALBOX_HUB_TOKEN` sets your own (also required if you expose loopback `serve` behind an HTTP reverse proxy). To rotate it, change it and restart `serve`.
+- **Clients** send `Authorization: Bearer <token>` (or `X-Modalbox-Auth: <token>`).
 - **Failed attempts** are limited to 10 per minute for each remote client. After that, every request with a credential gets `429` until the minute is over, even with the right token.
 
 ## Command reference
@@ -306,8 +303,9 @@ A request is local only if it comes from a loopback address, has no forwarding h
 | `up <box>`, `wake`, `pause`, `rm` | Create a box and manage its lifecycle |
 | `fork <box> [-- cmd...]` | Clone a box N times, optionally run a command in each |
 | `ls`, `status <box>` | Inspect boxes, their ports and how to connect |
-| `ssh <box> [-- cmd...]` | Open a shell or run a command |
-| `serve`, `mcp`, `setup <client>` | HTTP proxy and hub, MCP server, client registration |
+| `ssh [flags] <box> [-- cmd...]` | Open a shell, forward ports (`-L`), or run a command |
+| `tunnel <box> <port...>` | Forward local ports to a box over SSH (loopback by default) |
+| `serve`, `mcp`, `setup <client>` | Hub control API and SSH bridge, MCP server, client registration |
 | `init`, `doctor` | Set up and check |
 
 State is in `~/.modalbox` (`MODALBOX_DIR` changes this) and belongs to one machine: another machine does not see your boxes, snapshots or prepared recipes unless it connects through the hub.

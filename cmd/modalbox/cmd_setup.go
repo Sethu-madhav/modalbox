@@ -39,8 +39,8 @@ func newSetupCmd() *cobra.Command {
 			"Batch runs a client starts through MCP can use local files (inputs, env files, recipe files, collected outputs) only in directories the server allows: those given with " +
 			"--allow-dir, otherwise the directory the client starts the server in, and none if that is or contains your home directory, as with some desktop clients. " +
 			"Running setup again without --allow-dir keeps the directories registered before; with it, they are replaced; --uninstall removes the whole registration. " +
-			"An env block, other settings and arguments you added to the registration are kept. The exception is Claude Code when its `claude` command is installed: that cannot carry over an env block and " +
-			"other settings, so setup warns before it replaces a registration that has them (--dry-run shows it without changing anything).",
+			"An env block, other settings and arguments you added to the registration are kept. The exceptions are Claude Code (when `claude` is installed) and Codex (which uses `codex mcp add`): those CLIs cannot carry over an env block and " +
+			"other settings, so setup warns before it replaces a registration that has them (--dry-run shows it without changing anything). When `codex` is not on PATH or --config is given for Codex, setup prints a TOML snippet instead of editing config.toml.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -154,6 +154,9 @@ func renderSetupResults(w io.Writer, results []setup.Result) error {
 	for _, r := range results {
 		if r.Note != "" {
 			fmt.Fprintf(w, "Note: %s: %s.\n", r.Client, r.Note)
+		}
+		if r.Snippet != "" {
+			fmt.Fprintf(w, "\nSnippet for %s (%s):\n%s\n", r.Client, r.Target, r.Snippet)
 		}
 		hint = hint || r.Registered && len(r.AllowDirs) == 0
 	}

@@ -56,7 +56,11 @@ func checkText(t *testing.T, out string, want, not []string) {
 
 func TestStatusAndUpShowPortsAndWhoCanReachThem(t *testing.T) {
 	local := &types.Config{ProxyAddr: "127.0.0.1:4321"}
-	const public, guarded = "Public tunnel URLs: anyone who has one can reach that port", "The tunnel of port 3773 asks for the box's token"
+	const (
+		public      = "Public tunnel URLs: anyone who has one can reach that port"
+		guarded     = "The tunnel of port 3773 asks for the box's token"
+		privateHint = "modalbox tunnel api <port>"
+	)
 
 	for name, tc := range map[string]struct {
 		edit            func(*types.Box)
@@ -67,23 +71,22 @@ func TestStatusAndUpShowPortsAndWhoCanReachThem(t *testing.T) {
 			not:  []string{"Proxy URL:", "Tunnel URL:", "HTTPS/WSS:", "Ports:", "Previews:", public, guarded, "localhost:4321"},
 		},
 		"preview ports": {
-			edit: previewPorts,
-			status: []string{"Ports:", "PORT", "PROXY URL", "TUNNEL URL", "http://api-3000.localhost:4321", "https://p3000.modal.host",
-				"http://api-8000.localhost:4321", "public", public, proxyURLNote},
-			up:  []string{"Previews:", ":3000 -> http://api-3000.localhost:4321 (tunnel: https://p3000.modal.host)", ":8000 -> http://api-8000.localhost:4321\n", public},
-			not: []string{"Proxy URL:", "Tunnel URL:", "HTTPS/WSS:", guarded, "http://api.localhost:4321"},
+			edit:   previewPorts,
+			status: []string{"Ports:", "PORT", "TUNNEL URL", "TUNNEL ACCESS", "3000", "https://p3000.modal.host", "8000", "public", public, privateHint},
+			up:     []string{"Ports:", ":3000 -> https://p3000.modal.host (private: modalbox tunnel api 3000)", ":8000 (private: modalbox tunnel api 8000)", public, privateHint},
+			not:    []string{"Proxy URL:", "PROXY URL", "Tunnel URL:", "HTTPS/WSS:", guarded, "localhost:4321"},
 		},
 		"older box with t3": {
 			edit:   legacyT3,
-			status: []string{"Proxy URL:    http://api.localhost:4321", "Tunnel URL:   https://primary.modal.host", "http://api-3773.localhost:4321", "box token", guarded},
-			up:     []string{"HTTPS/WSS:   http://api.localhost:4321", "Tunnel URL:  https://primary.modal.host", guarded},
-			not:    []string{public},
+			status: []string{"Tunnel URL:   https://primary.modal.host", "3773", "box token", guarded, privateHint},
+			up:     []string{"Tunnel URL:  https://primary.modal.host", guarded, privateHint},
+			not:    []string{"Proxy URL:", "PROXY URL", "HTTPS/WSS:", public, "localhost:4321"},
 		},
 		"older box without t3": {
 			edit:   legacyPlain,
-			status: []string{"Proxy URL:    http://api.localhost:4321", "public", public},
-			up:     []string{public},
-			not:    []string{guarded, "box token"},
+			status: []string{"Tunnel URL:   https://primary.modal.host", "public", public, privateHint},
+			up:     []string{"Tunnel URL:  https://primary.modal.host", public, privateHint},
+			not:    []string{"Proxy URL:", "PROXY URL", "HTTPS/WSS:", guarded, "box token", "localhost:4321"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -101,7 +104,7 @@ func TestStatusAndUpShowPortsAndWhoCanReachThem(t *testing.T) {
 }
 
 func TestStatusJSONPorts(t *testing.T) {
-	cfg := &types.Config{TailscaleDomain: "mac-mini.tail1234.ts.net"}
+	cfg := &types.Config{}
 	render := func(edit func(*types.Box)) (map[string]json.RawMessage, []statusPortEntry) {
 		t.Helper()
 		var buf bytes.Buffer
@@ -129,15 +132,15 @@ func TestStatusJSONPorts(t *testing.T) {
 
 	raw, ports := render(previewPorts)
 	want := []statusPortEntry{
-		{Port: 3000, ProxyURL: "https://api-3000.mac-mini.tail1234.ts.net", TunnelURL: "https://p3000.modal.host", TunnelAccess: accessPublic},
-		{Port: 8000, ProxyURL: "https://api-8000.mac-mini.tail1234.ts.net", TunnelAccess: accessPublic},
+		{Port: 3000, TunnelURL: "https://p3000.modal.host", TunnelAccess: accessPublic},
+		{Port: 8000, TunnelAccess: accessPublic},
 	}
 	if raw["proxy_url"] != nil || len(ports) != 2 || ports[0] != want[0] || ports[1] != want[1] {
 		t.Errorf("preview ports: proxy_url %s, ports %+v", raw["proxy_url"], ports)
 	}
 
 	raw, ports = render(legacyT3)
-	if string(raw["proxy_url"]) != `"https://api.mac-mini.tail1234.ts.net"` || len(ports) != 1 || ports[0].Port != 3773 ||
+	if raw["proxy_url"] != nil || len(ports) != 1 || ports[0].Port != 3773 ||
 		ports[0].TunnelURL != "https://primary.modal.host" || ports[0].TunnelAccess != accessBoxToken {
 		t.Errorf("older box: proxy_url %s, ports %+v", raw["proxy_url"], ports)
 	}
@@ -167,20 +170,7 @@ func TestStatusCommandShowsPorts(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	checkText(t, out.String(), []string{"http://api-3000.localhost:4321", "https://p3000.modal.host"}, nil)
-}
-
-func TestListProxyURL(t *testing.T) {
-	cfg := &types.Config{ProxyAddr: "127.0.0.1:4321"}
-	for want, edit := range map[string]func(*types.Box){
-		"-": noPorts,
-		"http://api-3000.localhost:4321 (+1 more)": previewPorts,
-		"http://api.localhost:4321":                legacyT3,
-	} {
-		if got := listProxyURL(portTestBox(edit), cfg); got != want {
-			t.Errorf("listProxyURL = %q, want %q", got, want)
-		}
-	}
+	checkText(t, out.String(), []string{"3000", "https://p3000.modal.host", "modalbox tunnel api <port>"}, []string{"PROXY URL", "localhost:4321"})
 }
 
 func TestPortHelpSaysTunnelsArePublic(t *testing.T) {

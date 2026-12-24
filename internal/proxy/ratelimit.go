@@ -215,7 +215,7 @@ func normalizeClientAddr(a netip.Addr) string {
 	return unknownClientKey
 }
 
-// writeTooManyAuthFailures writes the 429 JSON response for API and box routes.
+// writeTooManyAuthFailures writes the 429 JSON response for API routes.
 func writeTooManyAuthFailures(w http.ResponseWriter, retryAfter time.Duration) {
 	secs := retryAfterSeconds(retryAfter)
 	w.Header().Set("Retry-After", strconv.Itoa(secs))

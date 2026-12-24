@@ -36,7 +36,7 @@ type doctorCheck struct {
 func newDoctorCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
-		Short: "Check Modal auth, SSH/SFTP binaries, Tailscale, SSH config, and local state",
+		Short: "Check Modal auth, SSH/SFTP binaries, SSH config, and local state",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -153,26 +153,7 @@ func runDoctorChecks(ctx context.Context, cfg *types.Config) []doctorCheck {
 		})
 	}
 
-	// 3. tailscale binary on PATH (optional).
-	if tsPath, tsErr := exec.LookPath("tailscale"); tsErr == nil {
-		detail := tsPath
-		if cfg != nil && strings.TrimSpace(cfg.TailscaleDomain) != "" {
-			detail += fmt.Sprintf(" (domain: %s)", cfg.TailscaleDomain)
-		}
-		checks = append(checks, doctorCheck{
-			Name:   "Tailscale (optional)",
-			Status: severityPass,
-			Detail: detail,
-		})
-	} else {
-		checks = append(checks, doctorCheck{
-			Name:   "Tailscale (optional)",
-			Status: severityWarn,
-			Detail: "not found on PATH (optional; needed only for cross-device HTTPS/hub)",
-		})
-	}
-
-	// 4. ~/.ssh/config contains # BEGIN modalbox block.
+	// 3. ~/.ssh/config contains # BEGIN modalbox block.
 	sshCfgPath, pathErr := defaultSSHConfigPath()
 	if pathErr != nil {
 		checks = append(checks, doctorCheck{
