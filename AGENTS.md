@@ -17,13 +17,14 @@ go test -race -count=1 -run TestName ./internal/core
 
 Before you push, run `make check`, `make build-all` and the Windows vet. CI runs the same, with tests on Linux and macOS.
 
-**These use a real Modal account and cost money. Ask first, every time:** `make smoke`, `make bench`, and any `modalbox` command that creates or wakes a sandbox (`up`, `wake`, `run`, `fork`, `recipe prepare`, `ssh`). `make smoke` also exits 0 when it finds no credentials, so read its output before you call it a pass.
+**These use a real Modal account and cost money. Ask first, every time:** `make smoke`, `make bench`, `modalbox-bench`, and any `modalbox` command that creates or wakes a sandbox (`up`, `wake`, `run`, `fork`, `recipe prepare`, `ssh`). `make smoke` also exits 0 when it finds no credentials, so read its output before you call it a pass.
 
 ## Where things are
 
 | Path | Contents |
 | :--- | :--- |
 | `cmd/modalbox` | Cobra commands, flags, output, signal handling |
+| `cmd/modalbox-bench`, `internal/bench` | The benchmark, a developer tool that is not released |
 | `internal/core` | The only package that should call the Modal SDK: create, wake, pause, snapshot, exec, tags, cost |
 | `internal/batch`, `internal/fanout` | `run`, `fork` and recipe preparation; parallel sandboxes and copying results |
 | `internal/boxops` | Operations that combine a Modal call with the saved record |

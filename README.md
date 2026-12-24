@@ -141,16 +141,16 @@ modalbox snapshot prune                      # lists images nothing here uses; -
 
 In Modal's Go SDK v0.12.0, each write to an exec's stdin is one unary RPC that the caller waits for (`cpStdin.Write` calls `TaskExecStdinWrite`). SFTP hands modalbox 32 KiB at a time. At about 35 ms per round trip that allows roughly 0.9 MiB/s, and the benchmark below measured 0.79 MiB/s up against 7.06 MiB/s down.
 
-modalbox now keeps one write in flight and sends whatever arrived meanwhile as the next one, up to 256 KiB. A single keystroke is still sent at once. **The effect has not been measured on Modal.** To compare:
+modalbox now keeps one write in flight and sends whatever arrived meanwhile as the next one, up to 256 KiB. A single keystroke is still sent at once. **The effect has not been measured on Modal.** To compare, in a checkout:
 
 ```bash
-MODALBOX_EXEC_STDIN_CHUNK=off modalbox bench    # one RPC per read, as before
-modalbox bench                                  # batched; the variable also takes a size, such as 1M
+MODALBOX_EXEC_STDIN_CHUNK=off make bench    # one RPC per read, as before
+make bench                                  # batched; the variable also takes a size, such as 1M
 ```
 
 ## Benchmark
 
-`modalbox bench` times what a user waits for, on real, billed `bench-<hex>` boxes that it removes afterwards. If you interrupt it while a box is waking, it lets the wake finish first (up to 30 seconds), so that the new sandbox can be removed too. The defaults are 3 runs, the `lite` profile and an 8 MiB payload. This is an excerpt from one such run, on one machine on one day, in a workspace without persistent sandboxes. **It predates the upload batching described above.**
+`make bench`, in a checkout, builds and runs `cmd/modalbox-bench`, a separate program that is not part of the release. It times what a user waits for, on real, billed `bench-<hex>` boxes that it removes afterwards. If you interrupt it while a box is waking, it lets the wake finish first (up to 30 seconds), so that the new sandbox can be removed too. The defaults are 3 runs, the `lite` profile and an 8 MiB payload. This is an excerpt from one such run, on one machine on one day, in a workspace without persistent sandboxes. **It predates the upload batching described above.**
 
 ```text
 PHASE                         N   MEDIAN  P90    MIN    MAX    MIB/S
@@ -170,7 +170,7 @@ terminate                     3   984ms   1.09s  647ms  1.12s
 
 `ssh.connect` is a new connection to a running box, `ssh.exec` is a command over an open one, and `wake.ssh` is a connection to a paused box, including the wake. `create.persistent_rejected` is the time until Modal refused a persistent sandbox and modalbox fell back to an ordinary one. No GPU sandbox was measured.
 
-Use `--profile`, `--gpu`, `--runs` and `--size` to change the setup, `--warmup` to keep a cold image build out of the first create, and `--json` for the full report. With `MODALBOX_TIMINGS_FILE=/path/trace.jsonl`, every SSH connection through modalbox appends its own phase timings to that file.
+For other settings, run `./bin/modalbox-bench` yourself: `--profile`, `--gpu`, `--runs` and `--size` change the setup, `--warmup` keeps a cold image build out of the first create, and `--json` prints the full report. With `MODALBOX_TIMINGS_FILE=/path/trace.jsonl`, every SSH connection through modalbox appends its own phase timings to that file.
 
 ## What is unverified
 
@@ -261,7 +261,7 @@ modalbox init --hub https://<hub>.<tailnet>.ts.net --hub-token "<token>"
 modalbox ssh web
 ```
 
-A hub client can list, wake, pause and connect to boxes. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap`, `cost` and `bench` must run on the hub machine.
+A hub client can list, wake, pause and connect to boxes. `up`, `run`, `recipe prepare`, `fork`, `rm`, `snapshot`, `reap` and `cost` must run on the hub machine, and so must the benchmark.
 
 ### Authentication
 
@@ -299,7 +299,7 @@ A request is local only if it comes from a loopback address, has no forwarding h
 | `ls`, `status <box>`, `ports <box>`, `pair <box>` | Inspect boxes and print connection details |
 | `ssh <box> [-- cmd...]` | Open a shell or run a command |
 | `serve`, `mcp`, `setup <client>` | HTTP proxy and hub, MCP server, client registration |
-| `init`, `doctor`, `bench` | Set up, check and measure |
+| `init`, `doctor` | Set up and check |
 
 State is in `~/.modalbox` (`MODALBOX_DIR` changes this) and belongs to one machine: another machine does not see your boxes, snapshots or prepared recipes unless it connects through the hub.
 
@@ -310,7 +310,7 @@ make check       # gofmt, go vet, go test -race, bash -n on the scripts
 make build       # ./bin/modalbox
 make build-all   # macOS, Linux and Windows on arm64 and amd64, into ./dist
 make smoke       # end-to-end test on Modal; creates billed sandboxes
-make bench       # modalbox bench; creates billed sandboxes
+make bench       # cmd/modalbox-bench on Modal; creates billed sandboxes
 ```
 
 [CI](.github/workflows/ci.yml) runs `make check` on Linux and macOS and cross-compiles all targets. Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml), which publishes the binaries and `checksums.txt`. [NOTES.md](NOTES.md) records what we learned about the Modal Go SDK and how the code is organised.
