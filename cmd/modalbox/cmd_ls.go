@@ -12,7 +12,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/internal/core"
-	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -169,7 +168,7 @@ func renderBoxList(w io.Writer, boxes []*types.Box, cfg *types.Config, asJSON bo
 			b.Status,
 			types.FormatBurnEstimate(b, now),
 			b.SSHHost(),
-			proxy.BoxProxyURL(b.Name, cfg),
+			listProxyURL(b, cfg),
 			formatRelativeTime(b.LastActiveAt, now),
 		)
 		if showTags {

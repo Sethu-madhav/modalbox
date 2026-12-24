@@ -538,7 +538,7 @@ func toolDefinitions() []toolDefinition {
 					"services": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "Optional services to enable inside the box (e.g. [\"t3\"]).",
+						"description": "Optional services to enable inside the box (e.g. [\"comfyui\"]).",
 					},
 					"secrets": map[string]any{
 						"type":        "array",
@@ -892,9 +892,6 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 		for _, p := range args.Ports {
 			if p < 1 || p > 65535 {
 				return toolErrorResult(fmt.Sprintf("%v: port %d must be between 1 and 65535", types.ErrInvalidConfig, p))
-			}
-			if p == types.DefaultEncryptedPort {
-				continue
 			}
 			if _, dup := seenPorts[p]; dup {
 				continue

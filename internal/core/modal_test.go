@@ -53,6 +53,7 @@ type fakeSandbox struct {
 	termCalls           atomic.Int32
 	snapCalls           atomic.Int32
 	exitSnapCalls       atomic.Int32
+	tunnelsCalls        atomic.Int32
 	lastDrainDur        time.Duration
 	lastExitSnapTimeout time.Duration
 	lastSnapTTL         time.Duration
@@ -132,6 +133,7 @@ func (f *fakeSandbox) Terminate(_ context.Context, _ bool) (int, error) {
 }
 
 func (f *fakeSandbox) Tunnels(_ context.Context, _ time.Duration) (map[int]string, error) {
+	f.tunnelsCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.tunnelsErr != nil {
@@ -310,9 +312,6 @@ func (b *fakeBackend) CreateSandbox(ctx context.Context, req sandboxCreateReques
 	}
 	id := fmt.Sprintf("%s%03d", prefix, b.createSeq)
 	ports := req.Params.EncryptedPorts
-	if len(ports) == 0 {
-		ports = []int{types.DefaultEncryptedPort}
-	}
 
 	tunnelsErr := b.nextTunnelsErr
 	b.nextTunnelsErr = nil
@@ -415,11 +414,12 @@ func TestModalClientPersistentLifecycleAndFallback(t *testing.T) {
 	}
 
 	box, err := client.Create(ctx, types.CreateOpts{
-		Name:      "api",
-		Profile:   types.ProfileDev,
-		Services:  []string{"t3"},
-		Secrets:   []string{"anthropic-key"},
-		SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test@mac",
+		Name:          "api",
+		Profile:       types.ProfileDev,
+		EncryptedPort: 3773,
+		Services:      []string{"t3"},
+		Secrets:       []string{"anthropic-key"},
+		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test@mac",
 	})
 	if err != nil {
 		t.Fatalf("Create(dev) error = %v", err)
@@ -905,9 +905,10 @@ func TestModalClientGPURecreateOrphanCleanupOnTunnelFailure(t *testing.T) {
 	}
 
 	box, err := client.Create(ctx, types.CreateOpts{
-		Name:    "gpu-orphan",
-		Profile: types.ProfileGPU,
-		GPU:     "L4",
+		Name:       "gpu-orphan",
+		Profile:    types.ProfileGPU,
+		GPU:        "L4",
+		ExtraPorts: []int{3000},
 	})
 	if err != nil {
 		t.Fatalf("Create(gpu) error = %v", err)
@@ -1162,7 +1163,7 @@ func TestModalClientEnsurePersistentRespectsDeadlineExceeded(t *testing.T) {
 		id:         "sx-deadline",
 		persistent: true,
 		paused:     true,
-		tunnels:    map[int]string{types.DefaultEncryptedPort: "https://sx-deadline.modal.host"},
+		tunnels:    map[int]string{3773: "https://sx-deadline.modal.host"},
 	}
 	fb.sandboxes[sb.id] = sb
 
@@ -1176,7 +1177,7 @@ func TestModalClientEnsurePersistentRespectsDeadlineExceeded(t *testing.T) {
 		SandboxID:     sb.id,
 		Profile:       types.ProfileDev,
 		Runtime:       types.RuntimeVM,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		TunnelURL:     "https://sx-deadline.modal.host",
 		Status:        types.StatusPaused,
 	}
@@ -1251,7 +1252,7 @@ func TestModalClientCrossProcessFlockSerialization(t *testing.T) {
 		GPU:             "A100",
 		IdleSecs:        types.DefaultGPUIdleSecs,
 		SessionSecs:     types.DefaultSessionSecs,
-		EncryptedPort:   types.DefaultEncryptedPort,
+		EncryptedPort:   3773,
 		AuthToken:       "tok-shared",
 		Services:        []string{"t3"},
 		Secrets:         []string{"hf-token"},
@@ -1324,7 +1325,7 @@ func TestModalClientLockDirDefaultsAndFallbacks(t *testing.T) {
 		fb.sandboxes["sx-def"] = &fakeSandbox{
 			id:         "sx-def",
 			persistent: true,
-			tunnels:    map[int]string{types.DefaultEncryptedPort: "https://sx-def.modal.host"},
+			tunnels:    map[int]string{3773: "https://sx-def.modal.host"},
 		}
 		client, err := NewModalClient(&types.Config{}, withBackend(fb))
 		if err != nil {
@@ -1335,7 +1336,7 @@ func TestModalClientLockDirDefaultsAndFallbacks(t *testing.T) {
 			SandboxID:     "sx-def",
 			Profile:       types.ProfileDev,
 			Runtime:       types.RuntimeVM,
-			EncryptedPort: types.DefaultEncryptedPort,
+			EncryptedPort: 3773,
 			TunnelURL:     "https://sx-def.modal.host",
 			Status:        types.StatusRunning,
 		}
@@ -1356,7 +1357,7 @@ func TestModalClientLockDirDefaultsAndFallbacks(t *testing.T) {
 		fb.sandboxes["sx-nolock"] = &fakeSandbox{
 			id:         "sx-nolock",
 			persistent: true,
-			tunnels:    map[int]string{types.DefaultEncryptedPort: "https://sx-nolock.modal.host"},
+			tunnels:    map[int]string{3773: "https://sx-nolock.modal.host"},
 		}
 		client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(fb))
 		if err != nil {
@@ -1367,7 +1368,7 @@ func TestModalClientLockDirDefaultsAndFallbacks(t *testing.T) {
 			SandboxID:     "sx-nolock",
 			Profile:       types.ProfileDev,
 			Runtime:       types.RuntimeVM,
-			EncryptedPort: types.DefaultEncryptedPort,
+			EncryptedPort: 3773,
 			TunnelURL:     "https://sx-nolock.modal.host",
 			Status:        types.StatusRunning,
 		}
@@ -1389,7 +1390,7 @@ func TestModalClientLockDirDefaultsAndFallbacks(t *testing.T) {
 		fb.sandboxes["sx-fb"] = &fakeSandbox{
 			id:         "sx-fb",
 			persistent: true,
-			tunnels:    map[int]string{types.DefaultEncryptedPort: "https://sx-fb.modal.host"},
+			tunnels:    map[int]string{3773: "https://sx-fb.modal.host"},
 		}
 		client, err := NewModalClient(&types.Config{}, WithLockDir(filepath.Join(blockerFile, "locks")), withBackend(fb))
 		if err != nil {
@@ -1400,7 +1401,7 @@ func TestModalClientLockDirDefaultsAndFallbacks(t *testing.T) {
 			SandboxID:     "sx-fb",
 			Profile:       types.ProfileDev,
 			Runtime:       types.RuntimeVM,
-			EncryptedPort: types.DefaultEncryptedPort,
+			EncryptedPort: 3773,
 			TunnelURL:     "https://sx-fb.modal.host",
 			Status:        types.StatusRunning,
 		}
@@ -1475,7 +1476,7 @@ func TestGPUEnsureRunningTerminatesOrphanOnPersistBoxFailure(t *testing.T) {
 		GPU:             "A10G",
 		IdleSecs:        types.DefaultGPUIdleSecs,
 		SessionSecs:     types.DefaultSessionSecs,
-		EncryptedPort:   types.DefaultEncryptedPort,
+		EncryptedPort:   3773,
 		AuthToken:       "tok-persist",
 		Status:          types.StatusPaused,
 		SnapshotImageID: "im-snap-old",
@@ -1637,13 +1638,14 @@ func TestModalClientVolumesMultiPortsEnvAndRepoOnCreate(t *testing.T) {
 		{Name: "datasets", MountPath: "/mnt/datasets"},
 	}
 
-	// 1. Persistent sandbox (dev) with volumes, extra ports, .env vars, and repo URL.
+	// 1. Persistent sandbox (dev) with volumes, primary+extra ports, .env vars, and repo URL.
 	devBox, err := client.Create(ctx, types.CreateOpts{
-		Name:       "fullstack",
-		Profile:    types.ProfileDev,
-		ExtraPorts: []int{8000, 3000, 3773},
-		Volumes:    vols,
-		RepoURL:    "https://github.com/acme/webapp.git",
+		Name:          "fullstack",
+		Profile:       types.ProfileDev,
+		EncryptedPort: 3773,
+		ExtraPorts:    []int{8000, 3000, 3773},
+		Volumes:       vols,
+		RepoURL:       "https://github.com/acme/webapp.git",
 		EnvVars: map[string]string{
 			"Z_VAR":  "last",
 			"A_VAR":  "it's ok",
@@ -1739,8 +1741,11 @@ func TestModalClientVolumesMultiPortsEnvAndRepoOnCreate(t *testing.T) {
 	if !reflect.DeepEqual(gpuReq.Volumes, wantVols) {
 		t.Fatalf("gpu create req Volumes = %+v, want %+v", gpuReq.Volumes, wantVols)
 	}
-	if !reflect.DeepEqual(gpuReq.Params.EncryptedPorts, []int{3773, 6006, 8888}) {
-		t.Fatalf("gpu create req EncryptedPorts = %v, want [3773 6006 8888]", gpuReq.Params.EncryptedPorts)
+	if !reflect.DeepEqual(gpuReq.Params.EncryptedPorts, []int{6006, 8888}) {
+		t.Fatalf("gpu create req EncryptedPorts = %v, want [6006 8888]", gpuReq.Params.EncryptedPorts)
+	}
+	if gpuBox.TunnelURL != "" {
+		t.Fatalf("gpuBox.TunnelURL = %q, want empty when EncryptedPort=0", gpuBox.TunnelURL)
 	}
 	if gpuReq.Params.Env["MODALBOX_USER_ENV_B64"] == "" {
 		t.Fatalf("gpu V1 create req missing MODALBOX_USER_ENV_B64")
@@ -1764,16 +1769,15 @@ func TestModalClientVolumesMultiPortsEnvAndRepoOnCreate(t *testing.T) {
 	if !reflect.DeepEqual(recreateReq.Volumes, wantVols) {
 		t.Fatalf("recreate req Volumes = %+v, want %+v", recreateReq.Volumes, wantVols)
 	}
-	if !reflect.DeepEqual(recreateReq.Params.EncryptedPorts, []int{3773, 6006, 8888}) {
-		t.Fatalf("recreate req EncryptedPorts = %v, want [3773 6006 8888]", recreateReq.Params.EncryptedPorts)
+	if !reflect.DeepEqual(recreateReq.Params.EncryptedPorts, []int{6006, 8888}) {
+		t.Fatalf("recreate req EncryptedPorts = %v, want [6006 8888]", recreateReq.Params.EncryptedPorts)
 	}
 	wantWokenTunnels := map[int]string{
-		3773: fmt.Sprintf("https://%s.modal.host", wokenGPU.SandboxID),
-		6006: fmt.Sprintf("https://%s-p6006.modal.host", wokenGPU.SandboxID),
+		6006: fmt.Sprintf("https://%s.modal.host", wokenGPU.SandboxID),
 		8888: fmt.Sprintf("https://%s-p8888.modal.host", wokenGPU.SandboxID),
 	}
-	if !reflect.DeepEqual(wokenGPU.TunnelURLs, wantWokenTunnels) || wokenGPU.TunnelURL != wantWokenTunnels[3773] {
-		t.Fatalf("wokenGPU tunnels = (%q, %+v), want %+v", wokenGPU.TunnelURL, wokenGPU.TunnelURLs, wantWokenTunnels)
+	if !reflect.DeepEqual(wokenGPU.TunnelURLs, wantWokenTunnels) || wokenGPU.TunnelURL != "" {
+		t.Fatalf("wokenGPU tunnels = (%q, %+v), want (\"\", %+v)", wokenGPU.TunnelURL, wokenGPU.TunnelURLs, wantWokenTunnels)
 	}
 	if !reflect.DeepEqual(wokenGPU.Volumes, wantVols) || !reflect.DeepEqual(wokenGPU.ExtraPorts, []int{6006, 8888}) {
 		t.Fatalf("wokenGPU metadata lost: vols=%+v ports=%v", wokenGPU.Volumes, wokenGPU.ExtraPorts)
@@ -1912,9 +1916,10 @@ func TestModalClientMultiPortTunnelRefreshOnEnsureRunning(t *testing.T) {
 		3000: "https://only-extra.modal.host",
 	}
 	_, err = client.Create(ctx, types.CreateOpts{
-		Name:       "missing-primary",
-		Profile:    types.ProfileLite,
-		ExtraPorts: []int{3000},
+		Name:          "missing-primary",
+		Profile:       types.ProfileLite,
+		EncryptedPort: 3773,
+		ExtraPorts:    []int{3000},
 	})
 	if err == nil || !strings.Contains(err.Error(), "3773") {
 		t.Fatalf("expected error for missing primary port 3773 tunnel, got %v", err)
@@ -1922,6 +1927,137 @@ func TestModalClientMultiPortTunnelRefreshOnEnsureRunning(t *testing.T) {
 	orphan := fb.sandboxes["sx-001"]
 	if orphan == nil || orphan.termCalls.Load() != 1 {
 		t.Fatalf("orphan sandbox was not terminated on missing primary tunnel")
+	}
+}
+
+func TestModalClientNoPortsAndExtraPortsOnly(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open error = %v", err)
+	}
+	defer st.Close()
+
+	fb := newFakeBackend()
+	client, err := NewModalClient(&types.Config{}, WithStore(st), WithDisableFileLock(), withBackend(fb))
+	if err != nil {
+		t.Fatalf("NewModalClient error = %v", err)
+	}
+	defer client.Close()
+
+	// 1. Box with NO ports (persistent dev): empty EncryptedPorts, no Tunnels RPC, no MODALBOX_PORT.
+	plainDev, err := client.Create(ctx, types.CreateOpts{
+		Name:    "plain-dev",
+		Profile: types.ProfileDev,
+	})
+	if err != nil {
+		t.Fatalf("Create(plain-dev) error = %v", err)
+	}
+	if err := st.CreateBox(ctx, plainDev); err != nil {
+		t.Fatalf("store.CreateBox(plain-dev) error = %v", err)
+	}
+	if len(fb.createReqs[0].Params.EncryptedPorts) != 0 {
+		t.Fatalf("plain-dev EncryptedPorts = %v, want empty", fb.createReqs[0].Params.EncryptedPorts)
+	}
+	if plainDev.EncryptedPort != 0 || plainDev.TunnelURL != "" || len(plainDev.TunnelURLs) != 0 {
+		t.Fatalf("plain-dev unexpected port/tunnel state: port=%d url=%q urls=%+v", plainDev.EncryptedPort, plainDev.TunnelURL, plainDev.TunnelURLs)
+	}
+	devSB := fb.sandboxes[plainDev.SandboxID]
+	if devSB.tunnelsCalls.Load() != 0 {
+		t.Fatalf("plain-dev called sb.Tunnels %d times on create, want 0", devSB.tunnelsCalls.Load())
+	}
+	if _, hasPort := devSB.execCalls[0].params.Env["MODALBOX_PORT"]; hasPort {
+		t.Fatalf("plain-dev bootstrap env must omit MODALBOX_PORT, got %+v", devSB.execCalls[0].params.Env)
+	}
+
+	// Pause and wake plain-dev: still must NOT call sb.Tunnels.
+	pausedDev, err := client.Pause(ctx, plainDev)
+	if err != nil {
+		t.Fatalf("Pause(plain-dev) error = %v", err)
+	}
+	if _, err := client.EnsureRunning(ctx, pausedDev); err != nil {
+		t.Fatalf("EnsureRunning(plain-dev) error = %v", err)
+	}
+	if devSB.tunnelsCalls.Load() != 0 {
+		t.Fatalf("plain-dev called sb.Tunnels %d times after wake, want 0", devSB.tunnelsCalls.Load())
+	}
+	if got, err := client.TunnelURL(ctx, plainDev); err != nil || got != "" {
+		t.Fatalf("TunnelURL(plain-dev) = (%q, %v), want (\"\", nil)", got, err)
+	}
+
+	// 2. Box with NO ports (GPU snapshot-backed): create, pause, wake without panic or Tunnels RPC.
+	plainGPU, err := client.Create(ctx, types.CreateOpts{
+		Name:    "plain-gpu",
+		Profile: types.ProfileGPU,
+		GPU:     "L4",
+	})
+	if err != nil {
+		t.Fatalf("Create(plain-gpu) error = %v", err)
+	}
+	if err := st.CreateBox(ctx, plainGPU); err != nil {
+		t.Fatalf("store.CreateBox(plain-gpu) error = %v", err)
+	}
+	if len(fb.createReqs[1].Params.EncryptedPorts) != 0 {
+		t.Fatalf("plain-gpu EncryptedPorts = %v, want empty", fb.createReqs[1].Params.EncryptedPorts)
+	}
+	if fb.sandboxes[plainGPU.SandboxID].tunnelsCalls.Load() != 0 {
+		t.Fatalf("plain-gpu called sb.Tunnels on create, want 0")
+	}
+	pausedGPU, err := client.Pause(ctx, plainGPU)
+	if err != nil {
+		t.Fatalf("Pause(plain-gpu) error = %v", err)
+	}
+	wokenGPU, err := client.EnsureRunning(ctx, pausedGPU)
+	if err != nil {
+		t.Fatalf("EnsureRunning(plain-gpu) error = %v", err)
+	}
+	if len(fb.createReqs[2].Params.EncryptedPorts) != 0 {
+		t.Fatalf("woken plain-gpu EncryptedPorts = %v, want empty", fb.createReqs[2].Params.EncryptedPorts)
+	}
+	if fb.sandboxes[wokenGPU.SandboxID].tunnelsCalls.Load() != 0 {
+		t.Fatalf("woken plain-gpu called sb.Tunnels, want 0")
+	}
+	if wokenGPU.TunnelURL != "" || len(wokenGPU.TunnelURLs) != 0 {
+		t.Fatalf("woken plain-gpu unexpected tunnels: url=%q urls=%+v", wokenGPU.TunnelURL, wokenGPU.TunnelURLs)
+	}
+
+	// 3. Box with ExtraPorts only: requests [3000, 8000], populates TunnelURLs, keeps TunnelURL empty.
+	previewBox, err := client.Create(ctx, types.CreateOpts{
+		Name:       "preview-only",
+		Profile:    types.ProfileLite,
+		ExtraPorts: []int{8000, 3000},
+	})
+	if err != nil {
+		t.Fatalf("Create(preview-only) error = %v", err)
+	}
+	if err := st.CreateBox(ctx, previewBox); err != nil {
+		t.Fatalf("store.CreateBox(preview-only) error = %v", err)
+	}
+	if !reflect.DeepEqual(fb.createReqs[3].Params.EncryptedPorts, []int{3000, 8000}) {
+		t.Fatalf("preview-only EncryptedPorts = %v, want [3000 8000]", fb.createReqs[3].Params.EncryptedPorts)
+	}
+	if previewBox.EncryptedPort != 0 || previewBox.TunnelURL != "" {
+		t.Fatalf("preview-only port=%d TunnelURL=%q, want 0 and empty", previewBox.EncryptedPort, previewBox.TunnelURL)
+	}
+	if previewBox.TunnelURLs[3000] == "" || previewBox.TunnelURLs[8000] == "" || len(previewBox.TunnelURLs) != 2 {
+		t.Fatalf("preview-only TunnelURLs = %+v, want entries for 3000 and 8000", previewBox.TunnelURLs)
+	}
+	previewSB := fb.sandboxes[previewBox.SandboxID]
+	if previewSB.tunnelsCalls.Load() != 1 {
+		t.Fatalf("preview-only tunnelsCalls = %d, want 1", previewSB.tunnelsCalls.Load())
+	}
+
+	// Missing all requested ExtraPorts tunnels must fail and discard orphan sandbox.
+	fb.nextTunnels = map[int]string{}
+	if _, err := client.Create(ctx, types.CreateOpts{
+		Name:       "preview-empty-tunnels",
+		Profile:    types.ProfileLite,
+		ExtraPorts: []int{3000},
+	}); err == nil {
+		t.Fatalf("expected error when no tunnels are returned for requested extra ports")
+	}
+	if orphan := fb.sandboxes[fmt.Sprintf("sx-%03d", fb.createSeq)]; orphan == nil || !orphan.terminated {
+		t.Fatalf("the sandbox without tunnels was not removed: %+v", orphan)
 	}
 }
 

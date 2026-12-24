@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	wsSSHPath        = "/__modalbox/ssh"
 	hubSSHPathPrefix = "/api/v1/boxes/"
 )
 
@@ -77,85 +76,9 @@ func BuildHubSSHWebSocketURL(hubURL, boxName string) (string, error) {
 	return u.String(), nil
 }
 
-// BuildSSHWebSocketURL converts a box tunnel URL (https:// or http://) into
-// the corresponding WebSocket SSH bridge endpoint (wss:// or ws:// with /__modalbox/ssh).
-func BuildSSHWebSocketURL(tunnelURL string) (string, error) {
-	raw := strings.TrimSpace(tunnelURL)
-	if raw == "" {
-		return "", fmt.Errorf("%w: tunnel URL is empty", types.ErrInvalidConfig)
-	}
-
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("%w: parse tunnel URL %q: %v", types.ErrInvalidConfig, raw, err)
-	}
-
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		u.Scheme = "wss"
-	case "http":
-		u.Scheme = "ws"
-	case "wss", "ws":
-		u.Scheme = strings.ToLower(u.Scheme)
-	default:
-		return "", fmt.Errorf("%w: unsupported tunnel URL scheme %q", types.ErrInvalidConfig, u.Scheme)
-	}
-
-	if u.Host == "" {
-		return "", fmt.Errorf("%w: tunnel URL %q has empty host", types.ErrInvalidConfig, raw)
-	}
-
-	trimmedPath := strings.TrimRight(u.Path, "/")
-	if !strings.HasSuffix(trimmedPath, wsSSHPath) {
-		u.Path = trimmedPath + wsSSHPath
-	} else {
-		u.Path = trimmedPath
-	}
-	u.Fragment = ""
-
-	return u.String(), nil
-}
-
-// RunWSBridge connects to the sandbox's WebSocket-to-TCP SSH endpoint
-// (`wss://<tunnel-host>/__modalbox/ssh`) using Bearer authentication and
-// streams raw binary WebSocket frames bidirectionally between stdin and stdout.
-//
-// ABSOLUTE INVARIANT: stdout carries ONLY raw binary SSH frames from the
-// WebSocket connection. Never write logs or errors to stdout.
-func RunWSBridge(
-	ctx context.Context,
-	tunnelURL string,
-	authToken string,
-	stdin io.Reader,
-	stdout io.Writer,
-	stderr io.Writer,
-) error {
-	return runWSBridge(ctx, tunnelURL, authToken, stdin, stdout, stderr, nil)
-}
-
-func runWSBridge(
-	ctx context.Context,
-	tunnelURL string,
-	authToken string,
-	stdin io.Reader,
-	stdout io.Writer,
-	stderr io.Writer,
-	onConnected func(),
-) error {
-	if stdin == nil || stdout == nil {
-		return fmt.Errorf("%w: stdin and stdout must not be nil", types.ErrInvalidConfig)
-	}
-	wsURL, err := BuildSSHWebSocketURL(tunnelURL)
-	if err != nil {
-		return err
-	}
-	return runWSBridgeURL(ctx, wsURL, authToken, stdin, stdout, stderr, onConnected)
-}
-
 // RunWSBridgeURL connects to a pre-built WebSocket SSH endpoint (such as the
-// hub `/api/v1/boxes/<name>/ssh` endpoint or a direct tunnel `/__modalbox/ssh`
-// endpoint) using optional Bearer authentication and streams raw binary
-// WebSocket frames bidirectionally between stdin and stdout.
+// hub `/api/v1/boxes/<name>/ssh` endpoint) using optional Bearer authentication
+// and streams raw binary WebSocket frames bidirectionally between stdin and stdout.
 //
 // ABSOLUTE INVARIANT: stdout carries ONLY raw binary SSH frames from the
 // WebSocket connection. Never write logs or errors to stdout.

@@ -54,6 +54,7 @@ func newForkCmd() *cobra.Command {
 			"finished, but whose changes were not completely copied to --collect, is paused even with --after rm, and the summary shows " +
 			"how to copy or discard them. Pausing can take many minutes: press Ctrl-C again to see what is still going on, and once more to exit " +
 			"without waiting. Start the fork with nohup if it is to go on after the terminal is closed.\n\n" +
+			"Clones inherit the ports of <box>, and each clone's ports get public tunnel URLs of their own (see `modalbox up --help`).\n\n" +
 			"Every clone is tagged modalbox_run=<run id> and inherits the source box's own tags. The summary has a list-price cost " +
 			"estimate and the `modalbox cost` command that shows what Modal billed for the clones (persistent sx- sandboxes cannot " +
 			"carry tags and are missing there).",
@@ -537,7 +538,7 @@ func forkCreateOpts(src *types.Box, base types.CreateOpts, name string) types.Cr
 		GPU:              src.GPU,
 		IdleSecs:         src.IdleSecs,
 		SessionSecs:      src.SessionSecs,
-		EncryptedPort:    src.EncryptedPort,
+		EncryptedPort:    forkPrimaryPort(src),
 		ExtraPorts:       append([]int(nil), src.ExtraPorts...),
 		Services:         append([]string(nil), src.Services...),
 		Secrets:          append([]string(nil), src.Secrets...),
@@ -549,6 +550,17 @@ func forkCreateOpts(src *types.Box, base types.CreateOpts, name string) types.Cr
 		InitScript:       base.InitScript,
 		DockerLazyScript: base.DockerLazyScript,
 	}
+}
+
+// forkPrimaryPort is the primary port a clone of src gets. Older versions gave
+// every box port 3773, whether or not anything used it. The auth proxy behind it
+// only runs with the t3 service, so a clone without that service would get a
+// tunnel that nobody asked for and that no token protects.
+func forkPrimaryPort(src *types.Box) int {
+	if !src.HasService("t3") {
+		return 0
+	}
+	return src.EncryptedPort
 }
 
 // forkSourceImage takes the single snapshot every clone starts from, using

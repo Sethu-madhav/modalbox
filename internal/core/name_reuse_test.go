@@ -93,7 +93,7 @@ func TestCreateSaysWhenItsCleanupFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.Create(context.Background(), types.CreateOpts{Name: "x", Profile: types.ProfileGPU, GPU: "L4"})
+	_, err = client.Create(context.Background(), types.CreateOpts{Name: "x", Profile: types.ProfileGPU, GPU: "L4", ExtraPorts: []int{3000}})
 	if !errors.Is(err, types.ErrSandboxLeftRunning) || !strings.Contains(err.Error(), "no tunnels") || !strings.Contains(err.Error(), "sb-001") {
 		t.Fatalf("Create error = %v", err)
 	}

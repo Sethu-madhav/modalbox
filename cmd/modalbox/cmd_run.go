@@ -149,7 +149,7 @@ func newRunCmd() *cobra.Command {
 	f.StringArrayVar(&opts.Secrets, "secret", nil, "Modal named secret to attach (repeatable)")
 	f.StringArrayVar(&opts.Volumes, "volume", nil, "Mount a Modal Volume as <name>:</abs/path> (repeatable); the place for large inputs such as model weights")
 	f.StringVar(&opts.EnvFile, "env-file", "", "Path to a .env file whose variables are injected into every sandbox")
-	f.StringSliceVar(&opts.Ports, "port", nil, "Expose extra encrypted preview port(s) (repeatable or comma-separated)")
+	f.StringSliceVar(&opts.Ports, "port", nil, "Expose port(s) of each sandbox (repeatable or comma-separated). "+publicPortHelp)
 	f.StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp+". modalbox_run=<run id> is always set")
 	f.IntVar(&opts.Parallel, "parallel", batch.DefaultParallel, "Maximum concurrent sandbox creates")
 	f.StringVar(&opts.ItemsFile, "items", "", "File with one work item per line (blank lines and # comments skipped); sandboxes pull items from one queue")

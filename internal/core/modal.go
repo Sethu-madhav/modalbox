@@ -626,7 +626,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (create
 
 	ports := resolved.AllPorts()
 	stopTunnels := timing.Start(ctx, "create.tunnels")
-	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports)
+	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports, resolved.EncryptedPort)
 	stopTunnels()
 	if err != nil {
 		return nil, discardSandbox(ctx, sb, fmt.Errorf("fetch tunnel url for box %q: %w", resolved.Name, err))
@@ -1120,13 +1120,13 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 	if needsTunnelRefresh(cur) {
 		ports := cur.AllPorts()
 		stop = timing.Start(ctx, "ensure.tunnels")
-		urls, err := fetchTunnelURLs(ctx, sb, ports)
+		urls, err := fetchTunnelURLs(ctx, sb, ports, cur.EncryptedPort)
 		stop()
 		if err != nil {
 			return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, err)
 		}
 		cur.TunnelURLs = urls
-		cur.TunnelURL = urls[ports[0]]
+		cur.TunnelURL = urls[cur.EncryptedPort]
 	}
 
 	cur.Status = types.StatusRunning
@@ -1165,13 +1165,13 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 				if needsTunnelRefresh(cur) {
 					ports := cur.AllPorts()
 					stop = timing.Start(ctx, "ensure.tunnels")
-					urls, tErr := fetchTunnelURLs(ctx, sb, ports)
+					urls, tErr := fetchTunnelURLs(ctx, sb, ports, cur.EncryptedPort)
 					stop()
 					if tErr != nil {
 						return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, tErr)
 					}
 					cur.TunnelURLs = urls
-					cur.TunnelURL = urls[ports[0]]
+					cur.TunnelURL = urls[cur.EncryptedPort]
 				}
 				cur.Status = types.StatusRunning
 				cur.LastActiveAt = time.Now().UTC()
@@ -1260,8 +1260,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	ports := cur.AllPorts()
-	port := ports[0]
-	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, port, rt, nil)
+	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, cur.EncryptedPort, rt, nil)
 	gpu, gpus := gpuParams(cur.GPU)
 	req := sandboxCreateRequest{
 		AppName: appName,
@@ -1333,7 +1332,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	stop = timing.Start(ctx, "ensure.tunnels")
-	tunnelURLs, err := fetchTunnelURLs(ctx, newSB, ports)
+	tunnelURLs, err := fetchTunnelURLs(ctx, newSB, ports, cur.EncryptedPort)
 	stop()
 	if err != nil {
 		return nil, discardSandbox(ctx, newSB, fmt.Errorf("fetch tunnel url for recreated gpu sandbox %s: %w", newSB.ID(), err))
@@ -1346,7 +1345,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 
 	cur.SandboxID = newSB.ID()
 	cur.SourceImageID = cur.SnapshotImageID
-	cur.TunnelURL = tunnelURLs[port]
+	cur.TunnelURL = tunnelURLs[cur.EncryptedPort]
 	cur.TunnelURLs = tunnelURLs
 	cur.Status = types.StatusRunning
 	cur.LastActiveAt = time.Now().UTC()
@@ -1876,6 +1875,9 @@ func (c *ModalClient) TunnelURL(ctx context.Context, box *types.Box) (string, er
 	if box == nil || box.SandboxID == "" {
 		return "", fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
 	}
+	if box.EncryptedPort <= 0 {
+		return "", nil
+	}
 
 	backend, err := c.ensureBackend()
 	if err != nil {
@@ -1887,11 +1889,7 @@ func (c *ModalClient) TunnelURL(ctx context.Context, box *types.Box) (string, er
 		return "", fmt.Errorf("load sandbox %s: %w", box.SandboxID, err)
 	}
 
-	port := box.EncryptedPort
-	if port == 0 {
-		port = types.DefaultEncryptedPort
-	}
-	return fetchTunnelURL(ctx, sb, port)
+	return fetchTunnelURL(ctx, sb, box.EncryptedPort)
 }
 
 // refreshLatestBox returns the latest known state of box, which another request
@@ -1966,42 +1964,46 @@ func (c *ModalClient) persistBox(ctx context.Context, box *types.Box) error {
 	return err
 }
 
-func fetchTunnelURLs(ctx context.Context, sb sandboxHandle, ports []int) (map[int]string, error) {
+// fetchTunnelURLs returns the tunnel URLs of ports, without asking Modal when
+// there are none. primaryPort is 0 except for boxes from modalbox versions that
+// ran an auth proxy on port 3773; its tunnel must exist.
+func fetchTunnelURLs(ctx context.Context, sb sandboxHandle, ports []int, primaryPort int) (map[int]string, error) {
 	if len(ports) == 0 {
-		ports = []int{types.DefaultEncryptedPort}
-	}
-	primaryPort := ports[0]
-	if primaryPort <= 0 {
-		primaryPort = types.DefaultEncryptedPort
+		return nil, nil
 	}
 
 	tunnels, err := sb.Tunnels(ctx, tunnelsFetchTimeout)
 	if err != nil {
 		return nil, err
 	}
-	primaryURL := strings.TrimSpace(tunnels[primaryPort])
-	if primaryURL == "" {
-		return nil, fmt.Errorf("no tunnel found for encrypted port %d", primaryPort)
-	}
 
 	out := make(map[int]string, len(ports))
-	out[primaryPort] = primaryURL
-	for _, p := range ports[1:] {
-		if p < 1 || p > 65535 {
+	if primaryPort > 0 {
+		primaryURL := strings.TrimSpace(tunnels[primaryPort])
+		if primaryURL == "" {
+			return nil, fmt.Errorf("no tunnel found for encrypted port %d", primaryPort)
+		}
+		out[primaryPort] = primaryURL
+	}
+	for _, p := range ports {
+		if p < 1 || p > 65535 || p == primaryPort {
 			continue
 		}
 		if u := strings.TrimSpace(tunnels[p]); u != "" {
 			out[p] = u
 		}
 	}
+	if primaryPort <= 0 && len(out) == 0 {
+		return nil, fmt.Errorf("no tunnels found for requested ports %v", ports)
+	}
 	return out, nil
 }
 
 func fetchTunnelURL(ctx context.Context, sb sandboxHandle, port int) (string, error) {
 	if port <= 0 {
-		port = types.DefaultEncryptedPort
+		return "", nil
 	}
-	urls, err := fetchTunnelURLs(ctx, sb, []int{port})
+	urls, err := fetchTunnelURLs(ctx, sb, []int{port}, port)
 	if err != nil {
 		return "", err
 	}
@@ -2010,12 +2012,15 @@ func fetchTunnelURL(ctx context.Context, sb sandboxHandle, port int) (string, er
 
 func needsTunnelRefresh(box *types.Box) bool {
 	if box == nil {
-		return true
-	}
-	if strings.TrimSpace(box.TunnelURL) == "" {
-		return true
+		return false
 	}
 	ports := box.AllPorts()
+	if len(ports) == 0 {
+		return false
+	}
+	if box.EncryptedPort > 0 && strings.TrimSpace(box.TunnelURL) == "" {
+		return true
+	}
 	if len(box.TunnelURLs) < len(ports) {
 		return true
 	}
@@ -2066,8 +2071,10 @@ const noServices = ","
 func buildBootstrapEnv(sshPubKey, authToken string, services []string, port int, rt types.Runtime, envVars map[string]string) map[string]string {
 	env := map[string]string{
 		"MODALBOX_AUTH_TOKEN": authToken,
-		"MODALBOX_PORT":       strconv.Itoa(port),
 		"MODALBOX_RUNTIME":    string(rt),
+	}
+	if port > 0 {
+		env["MODALBOX_PORT"] = strconv.Itoa(port)
 	}
 	if len(services) > 0 {
 		env["MODALBOX_SERVICES"] = strings.Join(services, ",")

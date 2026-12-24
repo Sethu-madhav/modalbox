@@ -39,16 +39,12 @@ var shutdownWaitTimeout = execWaitTimeout
 type ProxyOptions struct {
 	// Verbose forwards remote `sshd -e` stderr output to local stderr.
 	Verbose bool
-	// FallbackWS falls back to the WebSocket bridge if ExecStream fails
-	// and either HubURL or the box's TunnelURL is configured.
-	FallbackWS bool
-	// ForceWS skips ExecStream and connects directly via the WebSocket bridge.
-	ForceWS bool
 	// SSHDBinary overrides the remote sshd binary path (defaults to DefaultSSHDBinary).
 	SSHDBinary string
 	// HubURL is the remote modalbox serve hub base URL (e.g. "https://hub.ts.net").
-	// When configured alongside a hub client, WebSocket SSH connects directly to
-	// the hub's `/api/v1/boxes/<name>/ssh` endpoint.
+	// With a hub client, SSH connects through the hub's `/api/v1/boxes/<name>/ssh`
+	// endpoint when there is no local Modal client, or when that client cannot start
+	// the exec stream, for example because its credentials are for another workspace.
 	HubURL string
 	// HubToken is the optional Bearer token for authenticating against HubURL.
 	HubToken string
@@ -70,8 +66,6 @@ func ParseHost(host string) (string, error) {
 // RunProxy implements the universal SSH ProxyCommand transport using default
 // options configured from environment variables:
 //   - MODALBOX_VERBOSE=1 enables verbose remote sshd stderr forwarding.
-//   - MODALBOX_SSH_TRANSPORT=ws forces the WebSocket bridge.
-//   - MODALBOX_SSH_TRANSPORT=fallback enables WebSocket fallback when ExecStream fails.
 //
 // All human-readable status messages are written exclusively to stderr; stdout
 // carries only raw SSH protocol bytes.
@@ -90,20 +84,10 @@ func RunProxy(
 }
 
 func defaultProxyOptionsFromEnv() ProxyOptions {
-	opts := ProxyOptions{
+	return ProxyOptions{
 		Verbose:    isTruthyEnv("MODALBOX_VERBOSE"),
 		SSHDBinary: DefaultSSHDBinary,
 	}
-
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("MODALBOX_SSH_TRANSPORT"))) {
-	case "ws":
-		opts.ForceWS = true
-		opts.FallbackWS = true
-	case "fallback":
-		opts.FallbackWS = true
-	}
-
-	return opts
 }
 
 func isTruthyEnv(key string) bool {
@@ -145,7 +129,8 @@ func RunProxyWithOptions(
 	}
 
 	hubURL := strings.TrimSpace(opts.HubURL)
-	if hub != nil && hubURL != "" && (lifecycle == nil || opts.ForceWS) {
+	hasHub := hub != nil && hubURL != ""
+	connectViaHub := func() error {
 		wsURL, err := BuildHubSSHWebSocketURL(hubURL, boxName)
 		if err != nil {
 			return err
@@ -156,29 +141,18 @@ func RunProxyWithOptions(
 		})
 	}
 
+	if lifecycle == nil {
+		if hasHub {
+			return connectViaHub()
+		}
+		return fmt.Errorf("cannot connect to %q: no usable Modal credentials on this machine and no hub configured (run `modalbox doctor`)", boxName)
+	}
+
 	stop := timing.Start(ctx, "proxy.wake")
 	box, err := resolveAndWakeBox(ctx, boxName, store, lifecycle, hub, safeStderr)
 	stop()
 	if err != nil {
 		return err
-	}
-
-	if opts.ForceWS {
-		if strings.TrimSpace(box.TunnelURL) == "" {
-			return fmt.Errorf("websocket transport requested for %q, but box has no tunnel URL", box.Name)
-		}
-		return runWSBridge(ctx, box.TunnelURL, box.AuthToken, stdin, stdout, safeStderr, func() {
-			logConnected(safeStderr, box, "websocket")
-		})
-	}
-
-	if lifecycle == nil {
-		if strings.TrimSpace(box.TunnelURL) != "" {
-			return runWSBridge(ctx, box.TunnelURL, box.AuthToken, stdin, stdout, safeStderr, func() {
-				logConnected(safeStderr, box, "websocket")
-			})
-		}
-		return fmt.Errorf("cannot connect to %q: no lifecycle client available and box has no tunnel URL", box.Name)
 	}
 
 	sshdBin := strings.TrimSpace(opts.SSHDBinary)
@@ -191,23 +165,9 @@ func RunProxyWithOptions(
 	pipes, err := lifecycle.ExecStream(ctx, box, cmd, nil)
 	stop()
 	if err != nil {
-		if opts.FallbackWS {
-			if hub != nil && hubURL != "" {
-				wsURL, urlErr := BuildHubSSHWebSocketURL(hubURL, box.Name)
-				if urlErr != nil {
-					return fmt.Errorf("start sshd stream on %q: %w (build hub websocket URL: %v)", box.Name, err, urlErr)
-				}
-				_, _ = fmt.Fprintf(safeStderr, "[modalbox] exec transport failed (%v), falling back to hub websocket...\n", err)
-				return runWSBridgeURL(ctx, wsURL, opts.HubToken, stdin, stdout, safeStderr, func() {
-					logConnected(safeStderr, box, "hub")
-				})
-			}
-			if strings.TrimSpace(box.TunnelURL) != "" {
-				_, _ = fmt.Fprintf(safeStderr, "[modalbox] exec transport failed (%v), falling back to websocket...\n", err)
-				return runWSBridge(ctx, box.TunnelURL, box.AuthToken, stdin, stdout, safeStderr, func() {
-					logConnected(safeStderr, box, "websocket")
-				})
-			}
+		if hasHub && ctx.Err() == nil {
+			_, _ = fmt.Fprintf(safeStderr, "[modalbox] exec transport failed (%v), falling back to the hub...\n", err)
+			return connectViaHub()
 		}
 		return fmt.Errorf("start sshd stream on %q: %w", box.Name, err)
 	}
@@ -226,7 +186,7 @@ func RunProxyWithOptions(
 		}
 	}
 
-	logConnected(safeStderr, box, "")
+	logConnected(safeStderr, box)
 	return streamExecPipes(ctx, pipes, stdin, stdout, safeStderr, opts.Verbose, onFirstByte)
 }
 
@@ -266,10 +226,6 @@ func resolveAndWakeBox(
 	}
 	if box == nil {
 		return nil, fmt.Errorf("lookup box %q: %w", boxName, types.ErrBoxNotFound)
-	}
-
-	if lifecycle == nil {
-		return box, nil
 	}
 
 	prevStatus := box.Status
@@ -326,16 +282,12 @@ func resolveAndWakeBox(
 	return updated, nil
 }
 
-func logConnected(stderr io.Writer, box *types.Box, via string) {
+func logConnected(stderr io.Writer, box *types.Box) {
 	idPart := ""
 	if box.SandboxID != "" {
 		idPart = fmt.Sprintf(" (%s)", box.SandboxID)
 	}
-	viaPart := ""
-	if via != "" {
-		viaPart = " via " + via
-	}
-	_, _ = fmt.Fprintf(stderr, "[modalbox] connected to %s%s%s\n", box.Name, idPart, viaPart)
+	_, _ = fmt.Fprintf(stderr, "[modalbox] connected to %s%s\n", box.Name, idPart)
 }
 
 func streamExecPipes(

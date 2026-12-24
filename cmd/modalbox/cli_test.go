@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/setup"
@@ -30,19 +31,17 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 
 	expectedSubcommands := map[string][]string{
 		"init":      {"hub", "hub-token", "ssh-config", "forward-agent"},
-		"up":        {"profile", "gpu", "idle", "t3", "secret", "image", "runtime", "volume", "port", "from", "repo", "env-file"},
+		"up":        {"profile", "gpu", "idle", "secret", "image", "runtime", "volume", "port", "from", "repo", "env-file"},
 		"ls":        {"json", "refresh"},
 		"status":    {"json"},
 		"ssh":       {"forward-agent"},
-		"ssh-proxy": {"verbose", "ws"},
+		"ssh-proxy": {"verbose"},
 		"wake":      nil,
 		"pause":     {"all"},
 		"rm":        {"force"},
 		"snapshot":  {"name", "note"},
-		"ports":     {"json"},
 		"setup":     {"uninstall", "dry-run", "config", "ssh-config"},
 		"serve":     {"addr", "tailscale", "install-launchd", "hub-token"},
-		"pair":      nil,
 		"mcp":       nil,
 		"doctor":    nil,
 		"bench":     {"profile", "gpu", "runtime", "image", "runs", "size", "idle", "warmup", "json"},
@@ -66,6 +65,15 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 		if !found[name] {
 			t.Errorf("root command missing expected subcommand %q", name)
 		}
+	}
+
+	for _, gone := range []string{"ports", "pair"} {
+		if found[gone] {
+			t.Errorf("command %q was folded into status and must be gone", gone)
+		}
+	}
+	if up, _, err := root.Find([]string{"up"}); err != nil || up.Flags().Lookup("t3") != nil {
+		t.Errorf("up must not have --t3 any more (err=%v)", err)
 	}
 
 	// Verify shorthand flags for ssh -A and pause -a.
@@ -165,76 +173,6 @@ func TestFormatRelativeTimeAndDuration(t *testing.T) {
 	}
 }
 
-func TestFormatPairOutputLocalAndTailscale(t *testing.T) {
-	box := &types.Box{
-		Name:       "api",
-		SandboxID:  "sx-12345",
-		Profile:    types.ProfileDev,
-		Runtime:    types.RuntimeVM,
-		ExtraPorts: []int{3000, 8000},
-		TunnelURL:  "https://tunnel.modal.host",
-		TunnelURLs: map[int]string{
-			3773: "https://tunnel.modal.host",
-			3000: "https://preview-3000.modal.host",
-		},
-		AuthToken: "secret-token-abc",
-		Services:  []string{"t3"},
-		Status:    types.StatusRunning,
-	}
-
-	localCfg := &types.Config{
-		ProxyAddr: "127.0.0.1:4321",
-	}
-	localOut := formatPairOutput(box, localCfg)
-	for _, want := range []string{
-		"Claude Desktop (Code tab — SSH + SFTP)",
-		"Host:      modalbox-api",
-		"User:      dev",
-		"/home/dev/workspace",
-		"Codex Desktop",
-		"ssh modalbox-api -- codex app-server",
-		"T3 Code (HTTPS / WSS)",
-		"http://api.localhost:4321",
-		"ws://api.localhost:4321",
-		"secret-token-abc",
-		"https://tunnel.modal.host",
-		"Preview Ports:",
-		":3000 -> http://api-3000.localhost:4321 (tunnel: https://preview-3000.modal.host)",
-		":8000 -> http://api-8000.localhost:4321",
-		"modalbox ports api",
-		"cursor --remote ssh-remote+modalbox-api /home/dev/workspace",
-		"code --remote ssh-remote+modalbox-api /home/dev/workspace",
-		"modalbox ssh api -- claude",
-		"modalbox ssh api -- codex",
-		"modalbox setup claude-desktop",
-		"modalbox setup claude-code",
-	} {
-		if !strings.Contains(localOut, want) {
-			t.Errorf("local pair output missing %q\nOutput:\n%s", want, localOut)
-		}
-	}
-	if strings.Contains(localOut, "t3 service was not enabled") {
-		t.Errorf("pair output should not warn about t3 when t3 service is enabled")
-	}
-
-	tsCfg := &types.Config{
-		ProxyAddr:       "127.0.0.1:4321",
-		TailscaleDomain: "mac-mini.tail1234.ts.net",
-	}
-	boxNoT3 := *box
-	boxNoT3.Services = nil
-	tsOut := formatPairOutput(&boxNoT3, tsCfg)
-	for _, want := range []string{
-		"https://api.mac-mini.tail1234.ts.net",
-		"wss://api.mac-mini.tail1234.ts.net",
-		"modalbox up api --t3",
-	} {
-		if !strings.Contains(tsOut, want) {
-			t.Errorf("tailscale pair output missing %q\nOutput:\n%s", want, tsOut)
-		}
-	}
-}
-
 func TestRenderBoxListTableAndJSON(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	cfg := &types.Config{ProxyAddr: "127.0.0.1:4321"}
@@ -250,12 +188,13 @@ func TestRenderBoxListTableAndJSON(t *testing.T) {
 
 	boxes := []*types.Box{
 		{
-			Name:         "api",
-			SandboxID:    "sx-1",
-			Profile:      types.ProfileDev,
-			Runtime:      types.RuntimeVM,
-			Status:       types.StatusRunning,
-			LastActiveAt: now.Add(-10 * time.Minute),
+			Name:          "api",
+			SandboxID:     "sx-1",
+			EncryptedPort: 3773,
+			Profile:       types.ProfileDev,
+			Runtime:       types.RuntimeVM,
+			Status:        types.StatusRunning,
+			LastActiveAt:  now.Add(-10 * time.Minute),
 		},
 		{
 			Name:         "train",
@@ -340,7 +279,7 @@ func TestRenderBoxStatusAndDoctorTable(t *testing.T) {
 	for _, want := range []string{
 		"Box:", "web", "sx-web", "modalbox-web",
 		"Volumes:      hf-cache:/cache",
-		"Extra Ports:  3000, 8000",
+		"Ports:", "http://web-3000.localhost:4321", "http://web-8000.localhost:4321",
 		"Repo:         https://github.com/example/repo.git",
 		"Recent Events:", "created", "profile=lite",
 	} {
@@ -676,7 +615,7 @@ func TestEndToEndHubSSHProxyOverWebSocket(t *testing.T) {
 		SessionSecs:   86400,
 		EncryptedPort: 3773,
 		AuthToken:     "box-token",
-		Status:        types.StatusPaused, // paused box without --t3!
+		Status:        types.StatusPaused,
 		CreatedAt:     now,
 		LastActiveAt:  now,
 	}); err != nil {
@@ -720,9 +659,8 @@ func TestEndToEndHubSSHProxyOverWebSocket(t *testing.T) {
 			outW,
 			&stderr,
 			ssh.ProxyOptions{
-				HubURL:     hubSrv.URL,
-				HubToken:   "hub-secret-token",
-				FallbackWS: true,
+				HubURL:   hubSrv.URL,
+				HubToken: "hub-secret-token",
 			},
 		)
 		_ = outW.Close()
@@ -889,18 +827,18 @@ func TestParsePortSpecs(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parsePortSpecs(tc.specs)
+			got, err := boxops.ParsePorts(tc.specs)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("parsePortSpecs(%v) expected error, got %v", tc.specs, got)
+					t.Fatalf("boxops.ParsePorts(%v) expected error, got %v", tc.specs, got)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("parsePortSpecs(%v) unexpected error: %v", tc.specs, err)
+				t.Fatalf("boxops.ParsePorts(%v) unexpected error: %v", tc.specs, err)
 			}
 			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("parsePortSpecs(%v) = %v, want %v", tc.specs, got, tc.want)
+				t.Errorf("boxops.ParsePorts(%v) = %v, want %v", tc.specs, got, tc.want)
 			}
 		})
 	}
@@ -971,40 +909,40 @@ func TestResolveFromSourceAndUpFlags(t *testing.T) {
 	}
 
 	// Direct im-...
-	img, boxToSnap, err := resolveFromSource(ctx, "im-direct-999", st)
+	img, boxToSnap, err := boxops.ResolveSource(ctx, "im-direct-999", st)
 	if err != nil || img != "im-direct-999" || boxToSnap != nil {
 		t.Fatalf("direct im-... = (%q, %v, %v)", img, boxToSnap, err)
 	}
-	if _, _, err := resolveFromSource(ctx, "im-", st); err == nil {
+	if _, _, err := boxops.ResolveSource(ctx, "im-", st); err == nil {
 		t.Errorf("expected error for bare 'im-'")
 	}
 
 	// Saved snapshot label
-	img, boxToSnap, err = resolveFromSource(ctx, "base-py", st)
+	img, boxToSnap, err = boxops.ResolveSource(ctx, "base-py", st)
 	if err != nil || img != "im-snap-111" || boxToSnap != nil {
 		t.Fatalf("snapshot label = (%q, %v, %v)", img, boxToSnap, err)
 	}
 
 	// Paused box with SnapshotImageID reuses SnapshotImageID without live snapshot
-	img, boxToSnap, err = resolveFromSource(ctx, "gpu-paused", st)
+	img, boxToSnap, err = boxops.ResolveSource(ctx, "gpu-paused", st)
 	if err != nil || img != "im-gpu-paused-222" || boxToSnap != nil {
 		t.Fatalf("paused box with snap = (%q, %v, %v)", img, boxToSnap, err)
 	}
 
 	// Running box requires live snapshot
-	img, boxToSnap, err = resolveFromSource(ctx, "modalbox-dev-running", st)
+	img, boxToSnap, err = boxops.ResolveSource(ctx, "modalbox-dev-running", st)
 	if err != nil || img != "" || boxToSnap == nil || boxToSnap.Name != "dev-running" {
 		t.Fatalf("running box = (%q, %v, %v)", img, boxToSnap, err)
 	}
 
 	// Paused box without SnapshotImageID requires live snapshot
-	img, boxToSnap, err = resolveFromSource(ctx, "dev-paused-nosnap", st)
+	img, boxToSnap, err = boxops.ResolveSource(ctx, "dev-paused-nosnap", st)
 	if err != nil || img != "" || boxToSnap == nil || boxToSnap.Name != "dev-paused-nosnap" {
 		t.Fatalf("paused box without snap = (%q, %v, %v)", img, boxToSnap, err)
 	}
 
 	// Unknown source returns error
-	if _, _, err := resolveFromSource(ctx, "does-not-exist", st); err == nil {
+	if _, _, err := boxops.ResolveSource(ctx, "does-not-exist", st); err == nil {
 		t.Errorf("expected error for missing source")
 	}
 
@@ -1387,94 +1325,6 @@ func TestSnapshotLifecycleAndCommands(t *testing.T) {
 		if err := c.Execute(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "hub") {
 			t.Errorf("expected hub fail-fast error for %v, got %v", argv, err)
 		}
-	}
-}
-
-func TestRenderPortsTableAndPortsCmd(t *testing.T) {
-	box := &types.Box{
-		Name:          "api",
-		SandboxID:     "sx-api",
-		Profile:       types.ProfileDev,
-		Runtime:       types.RuntimeVM,
-		EncryptedPort: 3773,
-		ExtraPorts:    []int{3000, 8000},
-		TunnelURL:     "https://primary.modal.host",
-		TunnelURLs: map[int]string{
-			3773: "https://primary.modal.host",
-			3000: "https://p3000.modal.host",
-		},
-		Status: types.StatusRunning,
-	}
-
-	localCfg := &types.Config{ProxyAddr: "127.0.0.1:4321"}
-	var tableBuf bytes.Buffer
-	if err := renderPortsTable(&tableBuf, box, localCfg, false); err != nil {
-		t.Fatalf("renderPortsTable table: %v", err)
-	}
-	for _, want := range []string{
-		"PORT", "ROLE", "PROXY URL", "TUNNEL URL",
-		"3773", "primary (t3/ssh)", "http://api.localhost:4321", "https://primary.modal.host",
-		"3000", "preview", "http://api-3000.localhost:4321", "https://p3000.modal.host",
-		"8000", "http://api-8000.localhost:4321",
-	} {
-		if !strings.Contains(tableBuf.String(), want) {
-			t.Errorf("ports table missing %q\nOutput:\n%s", want, tableBuf.String())
-		}
-	}
-
-	tsCfg := &types.Config{
-		ProxyAddr:       "127.0.0.1:4321",
-		TailscaleDomain: "mac-mini.tail1234.ts.net",
-	}
-	var jsonBuf bytes.Buffer
-	if err := renderPortsTable(&jsonBuf, box, tsCfg, true); err != nil {
-		t.Fatalf("renderPortsTable json: %v", err)
-	}
-	var entries []portEntry
-	if err := json.Unmarshal(jsonBuf.Bytes(), &entries); err != nil {
-		t.Fatalf("unmarshal ports json: %v", err)
-	}
-	if len(entries) != 3 {
-		t.Fatalf("len(entries) = %d, want 3", len(entries))
-	}
-	if entries[0].Port != 3773 || entries[0].Role != "primary (t3/ssh)" || entries[0].ProxyURL != "https://api.mac-mini.tail1234.ts.net" {
-		t.Errorf("unexpected primary entry: %+v", entries[0])
-	}
-	if entries[1].Port != 3000 || entries[1].Role != "preview" || entries[1].ProxyURL != "https://api-3000.mac-mini.tail1234.ts.net" || entries[1].TunnelURL != "https://p3000.modal.host" {
-		t.Errorf("unexpected port 3000 entry: %+v", entries[1])
-	}
-	if entries[2].Port != 8000 || entries[2].TunnelURL != "" {
-		t.Errorf("unexpected port 8000 entry: %+v", entries[2])
-	}
-
-	// End-to-end `modalbox ports api` against isolated SQLite store.
-	tmpDir := t.TempDir()
-	stateDir := filepath.Join(tmpDir, "modalbox-state")
-	t.Setenv("MODALBOX_DIR", stateDir)
-	t.Setenv("MODALBOX_HUB", "")
-	st, err := store.Open(filepath.Join(stateDir, "state.db"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	box.IdleSecs = 1800
-	box.SessionSecs = 86400
-	box.CreatedAt = time.Now().UTC()
-	box.LastActiveAt = box.CreatedAt
-	if err := st.CreateBox(context.Background(), box); err != nil {
-		t.Fatalf("CreateBox: %v", err)
-	}
-	_ = st.Close()
-
-	portsCmd := newRootCmd()
-	var cmdOut bytes.Buffer
-	portsCmd.SetOut(&cmdOut)
-	portsCmd.SetErr(&cmdOut)
-	portsCmd.SetArgs([]string{"ports", "api"})
-	if err := portsCmd.Execute(); err != nil {
-		t.Fatalf("modalbox ports api failed: %v", err)
-	}
-	if !strings.Contains(cmdOut.String(), "http://api-3000.localhost:4321") {
-		t.Errorf("modalbox ports api output missing preview URL:\n%s", cmdOut.String())
 	}
 }
 
