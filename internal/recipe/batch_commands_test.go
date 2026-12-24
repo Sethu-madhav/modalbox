@@ -236,7 +236,7 @@ func comfySandbox(t *testing.T) *batchSandbox {
 	}
 	b.replace = append(b.replace, "8188", ports[0], "8189", ports[1])
 	b.file(t, "home/ComfyUI/.venv/bin/python", "#!/bin/bash\nexec python3 \"$@\"\n", 0o755)
-	b.file(t, "home/ComfyUI/main.py", `import json, os, signal, sys, time
+	b.file(t, "home/ComfyUI/main.py", `import json, os, signal, socketserver, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 def stop(*_):
     time.sleep(0.5) # unloading takes a moment
@@ -259,7 +259,13 @@ class H(BaseHTTPRequestHandler):
             self.send(json.dumps({i: {"status": st, "outputs": {"9": {"images": [{"filename": "o.png", "subfolder": "", "type": "output"}]}}}}).encode())
         else:
             self.send(b"png")
-HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
+class Server(HTTPServer):
+    # HTTPServer also looks up the host name of its address, which can take many
+    # seconds per start where DNS does not answer, as on GitHub's macOS runners.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+Server(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
 `, 0o644)
 	return b
 }
