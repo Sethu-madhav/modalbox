@@ -136,7 +136,7 @@ func RenderTable(w io.Writer, r *Report) error {
 	}
 
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "modalbox bench  %s  (modalbox %s)\n", r.StartedAt.UTC().Format(time.RFC3339), r.ModalboxVersion)
+	fmt.Fprintf(&b, "modalbox-bench  %s  (modalbox %s)\n", r.StartedAt.UTC().Format(time.RFC3339), r.ModalboxVersion)
 	fmt.Fprintf(&b, "  profile:      %s\n", profile)
 	fmt.Fprintf(&b, "  runtime:      %s\n", r.Options.Runtime)
 	fmt.Fprintf(&b, "  sandbox:      %s\n", sandbox)

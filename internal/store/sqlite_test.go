@@ -25,7 +25,7 @@ func sampleBox(name string) *types.Box {
 		GPU:             "",
 		IdleSecs:        types.DefaultDevIdleSecs,
 		SessionSecs:     types.DefaultSessionSecs,
-		EncryptedPort:   types.DefaultEncryptedPort,
+		EncryptedPort:   3773,
 		TunnelURL:       "https://" + name + ".modal.host",
 		AuthToken:       "tok-" + name,
 		Services:        []string{"t3", "code"},

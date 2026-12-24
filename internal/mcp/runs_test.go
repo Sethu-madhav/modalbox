@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -736,15 +734,12 @@ func TestStopRunsIsBounded(t *testing.T) {
 // before the run does.
 func TestRunOutlivesItsRequest(t *testing.T) {
 	h := newRunHarness(t)
-	ts := httptest.NewServer(h.srv)
-	defer ts.Close()
+	request, end := context.WithCancel(context.Background())
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"modalbox_run","arguments":{"command":["user-command"]}}}`
-	resp, err := http.Post(ts.URL, "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
+	if resp, ok := h.srv.HandleRequest(request, []byte(body)); !ok || !strings.Contains(string(resp), "run_id") {
+		t.Fatalf("response = %s", resp)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
+	end()
 	h.waitStarted(t, 1)
 	id := h.srv.runs.list()[0].id
 	time.Sleep(50 * time.Millisecond)

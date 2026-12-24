@@ -155,3 +155,36 @@ func TestItemLabel(t *testing.T) {
 		}
 	}
 }
+
+// The recipe's ports lead to its service, which batch sandboxes do not start.
+func TestRecipePortsAreNotOpened(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "job.toml")
+	write := func(service string) {
+		text := "name = \"job\"\n[box]\nports = [8188]\n[setup]\ncommands = [\"true\"]\n[service]\ncommand = \"" + service + "\"\nport = 8188\n"
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	normalized := func(ports ...string) *Options {
+		o := &Options{Recipe: file, Ports: ports, Command: []string{"true"}}
+		if err := o.Normalize(); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	write("one")
+	if o := normalized(); len(o.create.ExtraPorts) != 0 {
+		t.Errorf("ports = %v, want none", o.create.ExtraPorts)
+	}
+	if o := normalized("9000", "8188"); fmt.Sprint(o.create.ExtraPorts) != "[8188 9000]" {
+		t.Errorf("ports = %v, want those of --port", o.create.ExtraPorts)
+	}
+
+	// Nor does another service need another setup.
+	before := normalized()
+	key := snapshotKey(before, before.create, "")
+	write("two")
+	if after := normalized(); snapshotKey(after, after.create, "") != key {
+		t.Error("editing the service changed the snapshot key")
+	}
+}

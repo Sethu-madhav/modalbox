@@ -76,7 +76,7 @@ func formatTagsDetail(b *types.Box) string {
 	case b.TagsRejected:
 		return core.FormatTags(b.Tags) + " (rejected by Modal; not on the sandbox)"
 	case b.IsPersistent():
-		return core.FormatTags(b.Tags) + " (only recorded here; persistent sandboxes cannot carry tags)"
+		return core.FormatTags(b.Tags) + " (only recorded here; persistent sandboxes are not tagged)"
 	}
 	return core.FormatTags(b.Tags)
 }

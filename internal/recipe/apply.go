@@ -14,7 +14,8 @@ line win:
                                         the whole GPU preference list; a --profile
                                         other than gpu drops the recipe's GPUs);
                                         so does --runtime, which only up has
-  --port, --secret                      are added to the recipe's lists
+  --port, --secret                      are added to the recipe's lists (run opens
+                                        only the ports given with --port)
   --volume                              is added; a --volume at the same mount
                                         path replaces the recipe's volume there
   --env-file                            keys override the recipe's [env] keys

@@ -64,16 +64,17 @@ Stopping early:
 
 If this machine crashes or goes offline:
   Modal ends gpu sandboxes, and any others that are not persistent, after
-  --max-runtime. For persistent ones (IDs starting with sx-, profiles dev and lite)
-  modalbox requests the same limit but cannot confirm that Modal applies it.
+  --max-runtime. It pauses persistent ones (IDs starting with sx-, profiles dev and
+  lite) instead, which stops the command and the billing.
   'modalbox ls' shows sandboxes that were left behind and 'modalbox rm' removes them.
 
 Recipes:
   --recipe NAME|PATH supplies the machine, image, Volumes, Secrets and env, and the
   command from its [batch] section if there is none after '--'. Its service is not
-  started. The first run says what that costs, runs the recipe's setup in one extra
-  sandbox and saves a snapshot, from which later runs on this machine start.
-  Changing the image, setup, service, env, Volumes or Secrets prepares it again.
+  started and its ports are not opened; use --port for those you need. The first
+  run says what that costs, runs the recipe's setup in one extra sandbox and saves a
+  snapshot, from which later runs on this machine start.
+  Changing the image, setup, env, Volumes or Secrets prepares it again.
   The snapshot stays on Modal until 'modalbox snapshot rm'. 'modalbox recipe
   prepare' does only this step.
 
@@ -149,12 +150,12 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.Image, "image", "", "Container image ref or Modal image ID (im-...) instead of the default image")
 	f.StringVarP(&opts.Profile, "profile", "p", "", "Machine profile: dev, lite, or gpu (default dev, or gpu with --gpu)")
 	f.StringVar(&opts.GPU, "gpu", "", types.GPUHelp+"; per sandbox, implies --profile gpu")
-	f.StringVar(&opts.Idle, "idle", "", "Idle timeout (gpu profile: 5m-10m, default 10m). UNVERIFIED: whether a long-running command counts as activity "+
-		"for Modal's idle timer has not been confirmed; if it does not, a gpu sandbox can be stopped mid-command after this long")
+	f.StringVar(&opts.Idle, "idle", "", "Idle timeout (gpu profile: 5m-10m, default 10m). In one test, a gpu sandbox running a silent command "+
+		"was not stopped by a 5m idle timeout; Modal does not document this, so suspect it first if a command is cut off after this long")
 	f.StringArrayVar(&opts.Secrets, "secret", nil, "Modal named secret to attach (repeatable)")
 	f.StringArrayVar(&opts.Volumes, "volume", nil, "Mount a Modal Volume as <name>:</abs/path> (repeatable); the place for large inputs such as model weights")
 	f.StringVar(&opts.EnvFile, "env-file", "", "Path to a .env file whose variables are injected into every sandbox")
-	f.StringSliceVar(&opts.Ports, "port", nil, "Expose extra encrypted preview port(s) (repeatable or comma-separated)")
+	f.StringSliceVar(&opts.Ports, "port", nil, "Expose port(s) of each sandbox (repeatable or comma-separated). "+publicPortHelp)
 	f.StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp+". modalbox_run=<run id> is always set")
 	f.IntVar(&opts.Parallel, "parallel", batch.DefaultParallel, "Maximum concurrent sandbox creates")
 	f.StringVar(&opts.ItemsFile, "items", "", "File with one work item per line (blank lines and # comments skipped); sandboxes pull items from one queue")
@@ -167,7 +168,7 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.Workdir, "workdir", core.WorkspaceDir, "Directory the command runs in. With --recipe the default is its batch.workdir")
 	f.StringVar(&opts.After, "after", fanout.AfterRm, "What to do with each sandbox when its work is done, failed, or interrupted: rm, pause, or keep (rm pauses a sandbox that has the only copy of finished output)")
 	f.DurationVar(&opts.Timeout, "timeout", 0, "Time limit per command run (per item with items) in whole seconds, e.g. 30m; default none")
-	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h). Modal enforces it for gpu sandboxes even if this process dies; for persistent ones (dev, lite) it is only requested")
+	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h). Modal enforces it even if this process dies; persistent sandboxes (dev, lite) are then paused, not removed")
 	f.BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
 	return cmd
 }
@@ -181,8 +182,8 @@ func refuseHubClient(cfg *types.Config, what string) error {
 	return fmt.Errorf("%s needs local Modal credentials, but this CLI is configured as a secondary hub client (%s); run it on the hub host", what, cfg.HubURL)
 }
 
-// openBatchDeps opens local state and the Modal client for `run` and `recipe
-// prepare`. close must be called when err is nil.
+// openBatchDeps opens local state and the Modal client for `run`, `fork` and
+// `recipe prepare`. close must be called when err is nil.
 func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll func(), err error) {
 	cfg, err := types.LoadConfig()
 	if err != nil {
@@ -211,7 +212,7 @@ func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll f
 	return deps, func() { lifecycle.Close(); _ = st.Close() }, nil
 }
 
-// newBatchDeps is what every way of starting a run has in common: `run`,
+// newBatchDeps is what every way of starting a run has in common: `run`, `fork`,
 // `recipe prepare` and the MCP server. The caller sets BaseOpts.SSHPubKey and
 // the writers. It must stay the only place that sets Workspace, or recipe
 // snapshots prepared one way would not be found another way.

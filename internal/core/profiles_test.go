@@ -8,15 +8,7 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-func TestGetAndListProfiles(t *testing.T) {
-	profiles := ListProfiles()
-	if len(profiles) != 3 {
-		t.Fatalf("len(ListProfiles()) = %d, want 3", len(profiles))
-	}
-	if profiles[0].Name != types.ProfileDev || profiles[1].Name != types.ProfileLite || profiles[2].Name != types.ProfileGPU {
-		t.Fatalf("unexpected profile order: %+v", profiles)
-	}
-
+func TestGetProfile(t *testing.T) {
 	dev, err := GetProfile("DEV")
 	if err != nil {
 		t.Fatalf("GetProfile(DEV) error = %v", err)
@@ -46,14 +38,14 @@ func TestGetAndListProfiles(t *testing.T) {
 	}
 }
 
-func TestValidateGPU(t *testing.T) {
+func TestNormalizeGPUListSingleType(t *testing.T) {
 	valid := []string{
 		"T4", "t4", "L4", "A10G", "a10g:2", "A100", "A100-40GB", "a100-80gb:2",
 		"H100", "H100:4", "H200", "B200:8",
 	}
 	for _, g := range valid {
-		if err := ValidateGPU(g); err != nil {
-			t.Errorf("ValidateGPU(%q) unexpected error = %v", g, err)
+		if _, err := NormalizeGPUList(g); err != nil {
+			t.Errorf("NormalizeGPUList(%q) unexpected error = %v", g, err)
 		}
 	}
 
@@ -71,8 +63,8 @@ func TestValidateGPU(t *testing.T) {
 		"A100-40GB-80GB",
 	}
 	for _, g := range invalid {
-		if err := ValidateGPU(g); !errors.Is(err, types.ErrInvalidProfile) {
-			t.Errorf("ValidateGPU(%q) error = %v, want %v", g, err, types.ErrInvalidProfile)
+		if _, err := NormalizeGPUList(g); !errors.Is(err, types.ErrInvalidProfile) {
+			t.Errorf("NormalizeGPUList(%q) error = %v, want %v", g, err, types.ErrInvalidProfile)
 		}
 	}
 }
@@ -97,8 +89,11 @@ func TestResolveCreateOptsDefaultsAndGuardrails(t *testing.T) {
 		t.Fatalf("runtime = %q, want vm", resolved.Runtime)
 	}
 	if resolved.IdleSecs != types.DefaultDevIdleSecs || resolved.SessionSecs != types.DefaultSessionSecs ||
-		resolved.EncryptedPort != types.DefaultEncryptedPort || resolved.AppName != types.DefaultAppName {
+		resolved.EncryptedPort != 0 || resolved.AppName != types.DefaultAppName {
 		t.Fatalf("unexpected defaults: %+v", resolved)
+	}
+	if resolved.AllPorts() != nil {
+		t.Fatalf("default AllPorts() = %v, want nil", resolved.AllPorts())
 	}
 	if len(resolved.AuthToken) != 64 {
 		t.Fatalf("len(AuthToken) = %d, want 64 hex chars", len(resolved.AuthToken))
@@ -311,16 +306,29 @@ func TestResolveCreateOptsVolumesPortsRepoAndEnv(t *testing.T) {
 		}
 	}
 
-	// ExtraPorts containing only primary port resolves to nil.
+	// ExtraPorts containing only primary port resolves to nil when primary is set.
 	onlyPrimary, _, err := ResolveCreateOpts(types.CreateOpts{
-		Name:       "primary-only",
-		ExtraPorts: []int{types.DefaultEncryptedPort},
+		Name:          "primary-only",
+		EncryptedPort: 3773,
+		ExtraPorts:    []int{3773},
 	})
 	if err != nil {
 		t.Fatalf("ResolveCreateOpts(only primary extra port) error = %v", err)
 	}
 	if len(onlyPrimary.ExtraPorts) != 0 {
 		t.Fatalf("ExtraPorts = %v, want empty", onlyPrimary.ExtraPorts)
+	}
+
+	// ExtraPorts without a primary EncryptedPort keeps all ports sorted and deduplicated.
+	extrasOnly, _, err := ResolveCreateOpts(types.CreateOpts{
+		Name:       "extras-only",
+		ExtraPorts: []int{8000, 3000, 3000},
+	})
+	if err != nil {
+		t.Fatalf("ResolveCreateOpts(extras only) error = %v", err)
+	}
+	if extrasOnly.EncryptedPort != 0 || !reflect.DeepEqual(extrasOnly.AllPorts(), []int{3000, 8000}) {
+		t.Fatalf("extrasOnly EncryptedPort=%d AllPorts=%v, want 0 and [3000 8000]", extrasOnly.EncryptedPort, extrasOnly.AllPorts())
 	}
 
 	// Validation rejection cases.
@@ -357,6 +365,20 @@ func TestResolveCreateOptsVolumesPortsRepoAndEnv(t *testing.T) {
 			opts: types.CreateOpts{
 				Name:    "bad-vol",
 				Volumes: []types.VolumeMount{{Name: "bad name!", MountPath: "/data"}},
+			},
+		},
+		{
+			name: "encrypted port negative",
+			opts: types.CreateOpts{
+				Name:          "enc-neg",
+				EncryptedPort: -1,
+			},
+		},
+		{
+			name: "encrypted port above 65535",
+			opts: types.CreateOpts{
+				Name:          "enc-high",
+				EncryptedPort: 65536,
 			},
 		},
 		{

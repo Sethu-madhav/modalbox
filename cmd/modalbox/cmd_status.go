@@ -16,10 +16,12 @@ import (
 )
 
 type boxStatusOutput struct {
-	Box      *types.Box     `json:"box"`
-	SSHHost  string         `json:"ssh_host"`
-	ProxyURL string         `json:"proxy_url"`
-	Events   []*types.Event `json:"events"`
+	Box      *types.Box `json:"box"`
+	SSHHost  string     `json:"ssh_host"`
+	ProxyURL string     `json:"proxy_url,omitempty"`
+	// Ports lists the ports the box exposes. It is left out if there are none.
+	Ports  []statusPortEntry `json:"ports,omitempty"`
+	Events []*types.Event    `json:"events"`
 }
 
 func newStatusCmd() *cobra.Command {
@@ -28,7 +30,9 @@ func newStatusCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status <name>",
 		Short: "Show live status, metadata, and recent events for a devbox",
-		Args:  cobra.ExactArgs(1),
+		Long: "Shows the live status of a devbox, how to connect to it, the ports it exposes with their proxy and tunnel URLs, and its recent events.\n\n" +
+			publicTunnelNote + " " + proxyURLNote,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			name := types.NormalizeBoxName(args[0])
@@ -96,7 +100,8 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	if events == nil {
 		events = []*types.Event{}
 	}
-	proxyURL := proxy.BoxProxyURL(box.Name, cfg)
+	proxyURL := proxy.MainProxyURL(box, cfg)
+	ports := portEntries(box, cfg)
 
 	if asJSON {
 		enc := json.NewEncoder(w)
@@ -105,6 +110,7 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 			Box:      box,
 			SSHHost:  box.SSHHost(),
 			ProxyURL: proxyURL,
+			Ports:    ports,
 			Events:   events,
 		})
 	}
@@ -142,9 +148,6 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	if len(box.Volumes) > 0 {
 		fmt.Fprintf(w, "Volumes:      %s\n", formatVolumeMounts(box.Volumes))
 	}
-	if len(box.ExtraPorts) > 0 {
-		fmt.Fprintf(w, "Extra Ports:  %s\n", formatPortList(box.ExtraPorts))
-	}
 	if box.RepoURL != "" {
 		fmt.Fprintf(w, "Repo:         %s\n", box.RepoURL)
 	}
@@ -152,12 +155,34 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 		fmt.Fprintf(w, "Tags:         %s\n", formatTagsDetail(box))
 	}
 	fmt.Fprintf(w, "SSH Host:     %s\n", box.SSHHost())
-	fmt.Fprintf(w, "Proxy URL:    %s\n", proxyURL)
+	fmt.Fprintf(w, "Connect:      modalbox ssh %s  (or: ssh %s)\n", box.Name, box.SSHHost())
+	if proxyURL != "" {
+		fmt.Fprintf(w, "Proxy URL:    %s\n", proxyURL)
+	}
 	if box.TunnelURL != "" {
 		fmt.Fprintf(w, "Tunnel URL:   %s\n", box.TunnelURL)
 	}
 	fmt.Fprintf(w, "Created:      %s\n", box.CreatedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(w, "Last Active:  %s (%s)\n", formatRelativeTime(box.LastActiveAt, now), box.LastActiveAt.UTC().Format(time.RFC3339))
+
+	if len(ports) > 0 {
+		fmt.Fprintf(w, "\nPorts:\n")
+		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "PORT\tPROXY URL\tTUNNEL URL\tTUNNEL ACCESS")
+		for _, p := range ports {
+			tunnel := p.TunnelURL
+			if tunnel == "" {
+				tunnel = "-"
+			}
+			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", p.Port, p.ProxyURL, tunnel, p.TunnelAccess)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+		for _, note := range portNotes(box) {
+			fmt.Fprintln(w, note)
+		}
+	}
 
 	if len(events) > 0 {
 		fmt.Fprintf(w, "\nRecent Events:\n")

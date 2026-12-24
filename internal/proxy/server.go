@@ -271,12 +271,21 @@ func BoxProxyURL(boxName string, cfg *types.Config) string {
 	return fmt.Sprintf("http://%s.localhost:%s", name, port)
 }
 
+// MainProxyURL is BoxProxyURL if box has a primary port for it to go to, and ""
+// otherwise. Only boxes from older versions have one.
+func MainProxyURL(box *types.Box, cfg *types.Config) string {
+	if box.EncryptedPort <= 0 && box.TunnelURL == "" {
+		return ""
+	}
+	return BoxProxyURL(box.Name, cfg)
+}
+
 // BoxPortProxyURL returns the user-facing proxy URL for a specific encrypted port on boxName.
-// When port <= 0 or port == types.DefaultEncryptedPort, it delegates to BoxProxyURL.
+// When port <= 0, it delegates to BoxProxyURL.
 // Otherwise it returns https://<box>-<port>.<tailscale_domain> when TailscaleDomain is configured,
 // or http://<box>-<port>.localhost:<proxyPort>.
 func BoxPortProxyURL(boxName string, port int, cfg *types.Config) string {
-	if port <= 0 || port == types.DefaultEncryptedPort {
+	if port <= 0 {
 		return BoxProxyURL(boxName, cfg)
 	}
 	name := strings.TrimSpace(boxName)
@@ -402,15 +411,21 @@ func parseValidPort(s string) (int, bool) {
 	return p, true
 }
 
+// primaryPortForBox returns the port that <box>.localhost goes to and that gets
+// the box's token, or 0. Only boxes created by versions that ran an auth proxy
+// on port 3773 have one.
 func primaryPortForBox(box *types.Box) int {
 	if box != nil && box.EncryptedPort > 0 {
 		return box.EncryptedPort
 	}
-	return types.DefaultEncryptedPort
+	return 0
 }
 
 func isPrimaryPort(box *types.Box, targetPort int) bool {
-	return targetPort <= 0 || targetPort == primaryPortForBox(box)
+	if primary := primaryPortForBox(box); primary > 0 {
+		return targetPort <= 0 || targetPort == primary
+	}
+	return targetPort <= 0 && box != nil && strings.TrimSpace(box.TunnelURL) != ""
 }
 
 // --- Hub Control REST API ---
@@ -962,6 +977,15 @@ func (s *Server) handleBoxProxy(w http.ResponseWriter, r *http.Request, boxName 
 
 	ensureCalled := false
 	tunnelURL := box.TunnelURLForPort(targetPort)
+	if targetPort <= 0 && primaryPortForBox(box) == 0 && tunnelURL == "" {
+		// Waking the box would cost money and could not give it a main port.
+		msg := fmt.Sprintf("box %q exposes no ports", box.Name)
+		if ports := box.AllPorts(); len(ports) > 0 {
+			msg = fmt.Sprintf("box %q has no main port; use %s-<port> or /m/%s:<port>/ with one of its ports %v", box.Name, box.Name, box.Name, ports)
+		}
+		writeJSONError(w, http.StatusNotFound, msg)
+		return
+	}
 	if box.Status != types.StatusRunning || tunnelURL == "" {
 		updated, wakeErr := s.ensureBoxRunning(ctx, box, "woken by proxy request")
 		if wakeErr != nil {

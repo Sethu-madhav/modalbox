@@ -25,7 +25,7 @@ func TestJSONOutputsNeverLeakAuthToken(t *testing.T) {
 		SandboxID:     "sx-123",
 		Profile:       types.ProfileDev,
 		Runtime:       types.RuntimeVM,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		TunnelURL:     "https://dev1.modal.host",
 		AuthToken:     secret,
 		Services:      []string{"t3"},
@@ -91,8 +91,10 @@ func TestJSONOutputsNeverLeakAuthToken(t *testing.T) {
 	})
 }
 
-func TestSQLiteRoundtripAndPairPreserveAuthToken(t *testing.T) {
-	const secret = "local-sqlite-pair-secret-token-abc"
+// The token has no JSON form, but the database must keep it: a wake passes it on
+// to the auth proxy of a box from an older version.
+func TestSQLiteRoundtripPreservesAuthToken(t *testing.T) {
+	const secret = "local-sqlite-secret-token-abc"
 	stateDir := t.TempDir()
 	t.Setenv("MODALBOX_DIR", stateDir)
 
@@ -105,12 +107,12 @@ func TestSQLiteRoundtripAndPairPreserveAuthToken(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	in := &types.Box{
 		Name:          "dev1",
-		SandboxID:     "sx-pair-1",
+		SandboxID:     "sx-1",
 		Profile:       types.ProfileDev,
 		Runtime:       types.RuntimeVM,
 		IdleSecs:      1800,
 		SessionSecs:   86400,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		TunnelURL:     "https://dev1.modal.host",
 		AuthToken:     secret,
 		Services:      []string{"t3"},
@@ -136,25 +138,6 @@ func TestSQLiteRoundtripAndPairPreserveAuthToken(t *testing.T) {
 	}
 	if len(boxes) != 1 || boxes[0].AuthToken != secret {
 		t.Fatalf("ListBoxes()[0].AuthToken = %+v, want %q", boxes, secret)
-	}
-
-	pairOut := formatPairOutput(got, &types.Config{ProxyAddr: types.DefaultProxyAddr})
-	for _, want := range []string{
-		"Bearer Token:     " + secret,
-		`Direct check:     curl -H "Authorization: Bearer ` + secret + `" https://dev1.modal.host/_modalbox/health`,
-	} {
-		if !strings.Contains(pairOut, want) {
-			t.Errorf("formatPairOutput missing %q\nOutput:\n%s", want, pairOut)
-		}
-	}
-}
-
-// A hub leaves the token out, so pair must say where to find it.
-func TestPairViaHubExplainsMissingToken(t *testing.T) {
-	box := &types.Box{Name: "dev1", Profile: types.ProfileDev, Runtime: types.RuntimeVM, TunnelURL: "https://dev1.modal.host"}
-	out := formatPairOutput(box, &types.Config{HubURL: "https://hub.example.ts.net"})
-	if !strings.Contains(out, "not sent by the hub; run `modalbox pair dev1` on the hub's machine") {
-		t.Errorf("pair output does not explain the missing token:\n%s", out)
 	}
 }
 

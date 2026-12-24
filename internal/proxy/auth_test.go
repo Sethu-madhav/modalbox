@@ -73,12 +73,12 @@ func newAuthTestServer(t *testing.T, hubToken string) (*Server, *capturedUpstrea
 		Name:          "app",
 		SandboxID:     "sx-app",
 		Status:        types.StatusRunning,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		ExtraPorts:    []int{3000},
 		TunnelURL:     primaryTS.URL,
 		TunnelURLs: map[int]string{
-			types.DefaultEncryptedPort: primaryTS.URL,
-			3000:                       previewTS.URL,
+			3773: primaryTS.URL,
+			3000: previewTS.URL,
 		},
 		AuthToken: "box-token-secret",
 	})
@@ -795,7 +795,7 @@ func TestRemoteWebSocketWithAndWithoutCookie(t *testing.T) {
 		Name:          "app",
 		SandboxID:     "sx-app",
 		Status:        types.StatusRunning,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		TunnelURL:     upstream.URL,
 		AuthToken:     "box-token-secret",
 	})

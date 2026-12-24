@@ -15,7 +15,7 @@ type GPUType struct {
 
 // gpuTypes are the strings in Modal's GPU guide
 // (https://modal.com/docs/guide/gpu, read 2026-12-21) with the maximum counts
-// it gives, plus A10G. Modal Go SDK v0.12.0 does not validate GPU types: it
+// it gives, plus A10G. Modal Go SDK v0.12.1 does not validate GPU types: it
 // upper-cases the string and lets the server decide.
 //
 //   - A10G is the older name of the A10. The guide no longer has it, but the

@@ -12,7 +12,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
-	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -99,7 +98,9 @@ last state cannot be had; what changed after it is lost.`,
 			fmt.Fprintf(out, "Box %q is %s.\n", updated.Name, updated.Status)
 			fmt.Fprintf(out, "  Sandbox ID: %s\n", updated.SandboxID)
 			fmt.Fprintf(out, "  SSH host:   %s\n", updated.SSHHost())
-			fmt.Fprintf(out, "  Proxy URL:  %s\n", proxy.BoxProxyURL(updated.Name, cfg))
+			if len(updated.AllPorts()) > 0 {
+				fmt.Fprintf(out, "  Proxy URL:  %s\n", listProxyURL(updated, cfg))
+			}
 			printSandboxWarnings(cmd.ErrOrStderr(), updated)
 			printBoxWarning(cmd.ErrOrStderr(), updated)
 			return nil

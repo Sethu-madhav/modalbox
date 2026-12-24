@@ -20,7 +20,7 @@ const gpuProbeTimeout = 20 * time.Second
 // gpuParams maps a normalized GPU spec onto SandboxCreateParams.GPU / GPUs.
 // A single type is sent as GPU exactly as before preference lists existed; a
 // list of two or more is sent as GPUs ("in order of preference. Cannot be used
-// with GPU" in Modal Go SDK v0.12.0).
+// with GPU" in Modal Go SDK v0.12.1).
 func gpuParams(spec string) (gpu string, gpus []string) {
 	prefs := types.SplitGPUList(spec)
 	switch len(prefs) {
@@ -38,7 +38,7 @@ func isGPUPreferenceList(spec string) bool {
 }
 
 // probeGrantedGPU asks nvidia-smi inside the sandbox which GPU it has. Modal
-// Go SDK v0.12.0 does not expose the granted type: the control plane's
+// Go SDK v0.12.1 does not expose the granted type: the control plane's
 // TaskInfo.gpu_type is dropped by the SDK, so reading it from inside the
 // container is the only way. Returns "" with an error when the type cannot be
 // determined; callers treat that as "unknown", never as fatal.

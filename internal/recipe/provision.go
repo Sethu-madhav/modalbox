@@ -18,25 +18,25 @@ const (
 
 // WriteFiles writes the recipe copy and generated scripts into the box.
 func (r *Recipe) WriteFiles(ctx context.Context, lc types.LifecycleClient, box *types.Box, out io.Writer) error {
-	return RunInBox(ctx, lc, box, r.WriteFilesArgv(), filesTimeout, out)
+	return runInBox(ctx, lc, box, r.WriteFilesArgv(), filesTimeout, out)
 }
 
 // RunSetup runs the setup script (which also installs the service) as dev,
 // streaming its output to out. WriteFiles must have run.
 func (r *Recipe) RunSetup(ctx context.Context, lc types.LifecycleClient, box *types.Box, out io.Writer) error {
-	return RunInBox(ctx, lc, box, SetupArgv(), r.SetupTimeout, out)
+	return runInBox(ctx, lc, box, SetupArgv(), r.SetupTimeout, out)
 }
 
 // InstallService installs and starts the service without running setup.
 func (r *Recipe) InstallService(ctx context.Context, lc types.LifecycleClient, box *types.Box, out io.Writer) error {
-	return RunInBox(ctx, lc, box, InstallServiceArgv(), serviceInstallTimeout, out)
+	return runInBox(ctx, lc, box, InstallServiceArgv(), serviceInstallTimeout, out)
 }
 
-// RunInBox runs argv in the box, without input, copying its stdout and stderr
+// runInBox runs argv in the box, without input, copying its stdout and stderr
 // to out. A non-zero exit is an error. timeout, in whole seconds, bounds the
 // command. Like every fanout.StreamCommand it does not wait for background
 // processes that keep the output open.
-func RunInBox(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, timeout time.Duration, out io.Writer) error {
+func runInBox(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, timeout time.Duration, out io.Writer) error {
 	w := &sharedWriter{w: out}
 	code, _, err := fanout.StreamCommand(ctx, lc, box, argv, nil, timeout, fanout.Hooks{}, w, w)
 	if err != nil {
@@ -48,8 +48,9 @@ func RunInBox(ctx context.Context, lc types.LifecycleClient, box *types.Box, arg
 	return nil
 }
 
-// sharedWriter serializes writes from the stdout and stderr copiers. Close
-// leaves w open but keeps a copier that is still stuck from writing to it later.
+// sharedWriter lets a command's stdout and stderr go to the same writer, one
+// write at a time. Close leaves w open, because it is the caller's, but keeps a
+// copier that is still stuck from writing to it later.
 type sharedWriter struct {
 	mu     sync.Mutex
 	w      io.Writer

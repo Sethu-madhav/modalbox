@@ -39,9 +39,6 @@ func TestNormalizeGPUList(t *testing.T) {
 		if _, err := NormalizeGPUList(in); !errors.Is(err, types.ErrInvalidProfile) {
 			t.Errorf("NormalizeGPUList(%q) error = %v, want ErrInvalidProfile", in, err)
 		}
-		if err := ValidateGPU(in); !errors.Is(err, types.ErrInvalidProfile) {
-			t.Errorf("ValidateGPU(%q) error = %v, want ErrInvalidProfile", in, err)
-		}
 	}
 }
 
@@ -294,7 +291,7 @@ func TestCreatePersistentSkipsTagsButKeepsThemOnBox(t *testing.T) {
 		t.Fatalf("expected persistent sandbox, got %s", box.SandboxID)
 	}
 	if fb.createReqs[0].Params.Tags != nil {
-		t.Fatalf("persistent create sent tags %v; SDK v0.12.0 rejects them", fb.createReqs[0].Params.Tags)
+		t.Fatalf("persistent create sent tags %v; they are only recorded locally", fb.createReqs[0].Params.Tags)
 	}
 	if box.Tags["team"] != "core" {
 		t.Fatalf("box.Tags = %v", box.Tags)

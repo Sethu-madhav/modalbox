@@ -19,9 +19,13 @@ type execClient struct {
 	types.LifecycleClient
 	pipes *types.ExecPipes
 	err   error
+	opts  *types.ExecOpts // if set, receives the options of the exec
 }
 
-func (c execClient) ExecStream(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error) {
+func (c execClient) ExecStream(_ context.Context, _ *types.Box, _ []string, o *types.ExecOpts) (*types.ExecPipes, error) {
+	if c.opts != nil {
+		*c.opts = *o
+	}
 	return c.pipes, c.err
 }
 
@@ -36,15 +40,15 @@ func exited(code int) func(context.Context) (int, error) {
 	return func(context.Context) (int, error) { return code, nil }
 }
 
-func runInBox(ctx context.Context, p *types.ExecPipes, timeout time.Duration) (string, error) {
+func run(ctx context.Context, p *types.ExecPipes, timeout time.Duration) (string, error) {
 	var out bytes.Buffer
-	err := RunInBox(ctx, execClient{pipes: p}, &types.Box{Name: "b"}, []string{"x"}, timeout, &out)
+	err := runInBox(ctx, execClient{pipes: p}, &types.Box{Name: "b"}, []string{"x"}, timeout, &out)
 	return out.String(), err
 }
 
 func TestRunInBoxClosesStdinAndJoinsOutput(t *testing.T) {
 	stdin := &closeSpy{Writer: io.Discard}
-	out, err := runInBox(context.Background(), &types.ExecPipes{Stdin: stdin, Stdout: io.NopCloser(strings.NewReader("one\n")),
+	out, err := run(context.Background(), &types.ExecPipes{Stdin: stdin, Stdout: io.NopCloser(strings.NewReader("one\n")),
 		Stderr: io.NopCloser(strings.NewReader("two\n")), WaitContextFunc: exited(3)}, time.Minute)
 	if err == nil || err.Error() != "exit status 3" {
 		t.Errorf("err = %v", err)
@@ -58,10 +62,10 @@ func TestRunInBoxClosesStdinAndJoinsOutput(t *testing.T) {
 }
 
 func TestRunInBoxWithoutPipes(t *testing.T) {
-	if _, err := runInBox(context.Background(), nil, time.Minute); err == nil {
+	if _, err := run(context.Background(), nil, time.Minute); err == nil {
 		t.Error("no error")
 	}
-	if err := RunInBox(context.Background(), execClient{err: errors.New("boom")}, &types.Box{}, nil, time.Minute, io.Discard); err == nil || !strings.Contains(err.Error(), "boom") {
+	if err := runInBox(context.Background(), execClient{err: errors.New("boom")}, &types.Box{}, nil, time.Minute, io.Discard); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -73,7 +77,7 @@ func TestRunInBoxDoesNotWaitForBackgroundProcess(t *testing.T) {
 		stdout, held := io.Pipe()
 		go func() { _, _ = held.Write([]byte("installed\n")) }()
 		start := time.Now()
-		out, err := runInBox(context.Background(), &types.ExecPipes{Stdout: stdout, WaitContextFunc: exited(0)}, time.Hour)
+		out, err := run(context.Background(), &types.ExecPipes{Stdout: stdout, WaitContextFunc: exited(0)}, time.Hour)
 		if err != nil || !strings.Contains(out, "installed\n") {
 			t.Errorf("out %q, err %v", out, err)
 		}
@@ -86,13 +90,68 @@ func TestRunInBoxDoesNotWaitForBackgroundProcess(t *testing.T) {
 func TestRunInBoxTimeoutAndInterrupt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hangs := func(ctx context.Context) (int, error) { <-ctx.Done(); return -1, ctx.Err() }
-		if _, err := runInBox(context.Background(), &types.ExecPipes{WaitContextFunc: hangs}, time.Minute); err == nil || err.Error() != "timed out after 1m0s" {
+		if _, err := run(context.Background(), &types.ExecPipes{WaitContextFunc: hangs}, time.Minute); err == nil || err.Error() != "timed out after 1m0s" {
 			t.Errorf("timeout: %v", err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		time.AfterFunc(time.Second, cancel)
-		if _, err := runInBox(ctx, &types.ExecPipes{WaitContextFunc: hangs}, time.Minute); !fanout.IsInterrupted(err) {
+		if _, err := run(ctx, &types.ExecPipes{WaitContextFunc: hangs}, time.Minute); !fanout.IsInterrupted(err) {
 			t.Errorf("interrupt: %v", err)
+		}
+	})
+}
+
+// stdout and stderr are copied at the same time, into a writer that belongs to
+// the caller. With -race this shows writes that are not serialized.
+func TestRunInBoxSharesTheCallersWriter(t *testing.T) {
+	var buf bytes.Buffer
+	var opts types.ExecOpts
+	out := &closeSpy{Writer: &buf}
+	lc := execClient{opts: &opts, pipes: &types.ExecPipes{
+		Stdout:          io.NopCloser(strings.NewReader(strings.Repeat("o\n", 500))),
+		Stderr:          io.NopCloser(strings.NewReader(strings.Repeat("e\n", 500))),
+		WaitContextFunc: exited(0),
+	}}
+	if err := runInBox(context.Background(), lc, &types.Box{Name: "b"}, []string{"x"}, time.Minute, out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(buf.String(), "o\n") != 500 || strings.Count(buf.String(), "e\n") != 500 {
+		t.Errorf("%d bytes of output", buf.Len())
+	}
+	if out.closed {
+		t.Error("the caller's writer was closed")
+	}
+	if opts.Timeout != time.Minute {
+		t.Errorf("remote time limit = %s", opts.Timeout)
+	}
+}
+
+// stuckReader does not end when it is closed, and delivers more afterwards.
+type stuckReader struct{ more chan string }
+
+func (r stuckReader) Read(p []byte) (int, error) {
+	s, ok := <-r.more
+	if !ok {
+		return 0, io.EOF
+	}
+	return copy(p, s), nil
+}
+func (stuckReader) Close() error { return nil }
+
+// The caller may use its writer again once runInBox has returned.
+func TestRunInBoxWritesNothingAfterItReturned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stdout := stuckReader{more: make(chan string)}
+		out, err := &bytes.Buffer{}, error(nil)
+		lc := execClient{pipes: &types.ExecPipes{Stdout: stdout, WaitContextFunc: exited(0)}}
+		if err = runInBox(context.Background(), lc, &types.Box{Name: "b"}, []string{"x"}, time.Hour, out); err != nil {
+			t.Fatal(err)
+		}
+		stdout.more <- "late\n"
+		close(stdout.more)
+		synctest.Wait()
+		if out.Len() != 0 {
+			t.Errorf("written after the return: %q", out)
 		}
 	})
 }

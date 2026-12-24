@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/batch"
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/store"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -162,8 +165,7 @@ func (f *forkFakeLifecycle) Terminate(_ context.Context, box *types.Box) error {
 func (f *forkFakeLifecycle) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
 	return types.StatusRunning, nil
 }
-func (f *forkFakeLifecycle) TunnelURL(context.Context, *types.Box) (string, error) { return "", nil }
-func (f *forkFakeLifecycle) CheckAuth(context.Context) error                       { return nil }
+func (f *forkFakeLifecycle) CheckAuth(context.Context) error { return nil }
 
 func (f *forkFakeLifecycle) ExecStream(ctx context.Context, box *types.Box, argv []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
 	var env map[string]string
@@ -322,6 +324,7 @@ func (h *forkHarness) deps() forkDeps {
 		Out:       h.out,
 		ErrOut:    h.errOut,
 
+		NewRunID:       func() (string, error) { return "fk1", nil },
 		CollectBackoff: time.Millisecond,
 	}
 }
@@ -403,30 +406,30 @@ func TestForkOptionsNormalize(t *testing.T) {
 		after   string
 	}{
 		{name: "zero count", opts: forkOptions{Count: 0, Parallel: 1}, wantErr: "at least 1"},
-		{name: "too many", opts: forkOptions{Count: forkMaxCount + 1, Parallel: 1}, wantErr: "billed"},
-		{name: "max ok", opts: forkOptions{Count: forkMaxCount, Parallel: 1}, after: forkAfterKeep},
+		{name: "too many", opts: forkOptions{Count: batch.ForkMaxCount + 1, Parallel: 1}, wantErr: "billed"},
+		{name: "max ok", opts: forkOptions{Count: batch.ForkMaxCount, Parallel: 1}, after: fanout.AfterKeep},
 		{name: "zero parallel", opts: forkOptions{Count: 2, Parallel: 0}, wantErr: "--parallel"},
 		{name: "bad after", opts: forkOptions{Count: 2, Parallel: 1, After: "nuke"}, wantErr: "--after"},
 		{name: "collect needs command", opts: forkOptions{Count: 2, Parallel: 1, CollectDir: "out"}, wantErr: "--collect requires a command"},
 		{name: "timeout needs command", opts: forkOptions{Count: 2, Parallel: 1, Timeout: time.Second}, wantErr: "--timeout requires a command"},
 		{name: "timeout not whole seconds", opts: forkOptions{Count: 2, Parallel: 1, Command: cmd, Timeout: 1500 * time.Millisecond}, wantErr: "whole seconds (got 1.5s)"},
-		{name: "default with command", opts: forkOptions{Count: 2, Parallel: 1, Command: cmd}, after: forkAfterPause},
-		{name: "default without command", opts: forkOptions{Count: 2, Parallel: 1}, after: forkAfterKeep},
-		{name: "explicit rm without command", opts: forkOptions{Count: 2, Parallel: 1, After: "RM"}, after: forkAfterRm},
-		{name: "explicit keep with command", opts: forkOptions{Count: 2, Parallel: 1, After: "keep", Command: cmd}, after: forkAfterKeep},
+		{name: "default with command", opts: forkOptions{Count: 2, Parallel: 1, Command: cmd}, after: fanout.AfterPause},
+		{name: "default without command", opts: forkOptions{Count: 2, Parallel: 1}, after: fanout.AfterKeep},
+		{name: "explicit rm without command", opts: forkOptions{Count: 2, Parallel: 1, After: "RM"}, after: fanout.AfterRm},
+		{name: "explicit keep with command", opts: forkOptions{Count: 2, Parallel: 1, After: "keep", Command: cmd}, after: fanout.AfterKeep},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			o := tc.opts
-			err := o.normalize()
+			err := o.Normalize()
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("normalize() error = %v, want containing %q", err, tc.wantErr)
+					t.Fatalf("Normalize() error = %v, want containing %q", err, tc.wantErr)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("normalize() error = %v", err)
+				t.Fatalf("Normalize() error = %v", err)
 			}
 			if o.After != tc.after {
 				t.Errorf("After = %q, want %q", o.After, tc.after)
@@ -476,35 +479,9 @@ func TestForkCmdArgValidationAndHubRejection(t *testing.T) {
 	}
 }
 
-func TestAllocateForkNamesSkipsExistingAndEnforcesLength(t *testing.T) {
-	ctx := context.Background()
-	existing := []*types.Box{forkSourceBox("dev1"), forkSourceBox("dev1-f1"), forkSourceBox("dev1-f3")}
-	st := newForkTestStore(t, existing...)
-
-	slots, err := allocateForkNames(ctx, st, "dev1", 3)
-	if err != nil {
-		t.Fatalf("allocateForkNames: %v", err)
-	}
-	got := make([]string, 0, len(slots))
-	for _, s := range slots {
-		got = append(got, fmt.Sprintf("%d:%s", s.index, s.name))
-	}
-	want := []string{"2:dev1-f2", "4:dev1-f4", "5:dev1-f5"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("slots = %v, want %v", got, want)
-	}
-
-	base60 := strings.Repeat("a", 60) // "-f1" makes 63 characters: allowed.
-	if slots, err := allocateForkNames(ctx, st, base60, 1); err != nil || len(slots[0].name) != 63 {
-		t.Fatalf("63-char clone name should be allowed: slots=%v err=%v", slots, err)
-	}
-	if _, err := allocateForkNames(ctx, st, base60, 10); err == nil || !strings.Contains(err.Error(), "63") {
-		t.Fatalf("expected 63-char limit error for %s-f10, got %v", base60, err)
-	}
-
-	// runFork must fail before snapshotting or creating anything.
+func TestRunForkLongNameFailsBeforeAnySnapshot(t *testing.T) {
 	h := newForkHarness(t, forkSourceBox("dev1"))
-	err = runFork(ctx, h.deps(), forkOptions{Source: "dev1", Count: 1, Parallel: 1, BaseName: strings.Repeat("b", 61)})
+	err := runFork(context.Background(), h.deps(), forkOptions{Source: "dev1", Count: 1, Parallel: 1, BaseName: strings.Repeat("b", 61)})
 	if err == nil || !strings.Contains(err.Error(), "63") {
 		t.Fatalf("runFork long base error = %v", err)
 	}
@@ -618,8 +595,8 @@ func TestRunForkPausedPersistentSourceTakesLiveSnapshot(t *testing.T) {
 	src := forkSourceBox("dev1")
 	src.Status = types.StatusPaused
 	src.SnapshotImageID = "im-stale-from-earlier-snapshot"
-	if got := storedSnapshotImage(src); got != "" {
-		t.Fatalf("storedSnapshotImage(paused sx- box) = %q, want live snapshot", got)
+	if got := boxops.StoredSnapshotImage(src); got != "" {
+		t.Fatalf("StoredSnapshotImage(paused sx- box) = %q, want live snapshot", got)
 	}
 	h := newForkHarness(t, src)
 	if err := runFork(context.Background(), h.deps(), forkOptions{Source: "dev1", Count: 1, Parallel: 1}); err != nil {
@@ -843,8 +820,8 @@ esac`
 		t.Fatalf("runFork: %v\nstderr:\n%s", err, h.errOut.String())
 	}
 
-	p1 := filepath.Join(collectDir, "dev1-f1.patch")
-	p2 := filepath.Join(collectDir, "dev1-f2.patch")
+	p1 := filepath.Join(collectDir, "fk1", "dev1-f1.patch")
+	p2 := filepath.Join(collectDir, "fk1", "dev1-f2.patch")
 	for _, p := range []string{p1, p2} {
 		fi, err := os.Stat(p)
 		if err != nil {
@@ -854,10 +831,10 @@ esac`
 			t.Errorf("%s mode = %v, want 0644", p, fi.Mode().Perm())
 		}
 	}
-	if _, err := os.Stat(filepath.Join(collectDir, "dev1-f3.patch")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(collectDir, "fk1", "dev1-f3.patch")); !os.IsNotExist(err) {
 		t.Errorf("empty patch must not be written for dev1-f3 (stat err = %v)", err)
 	}
-	leftovers, _ := filepath.Glob(filepath.Join(collectDir, ".*tmp"))
+	leftovers, _ := filepath.Glob(filepath.Join(collectDir, "fk1", ".*tmp"))
 	if len(leftovers) != 0 {
 		t.Errorf("temporary patch files left behind: %v", leftovers)
 	}
@@ -936,7 +913,7 @@ esac`
 		t.Fatalf("runFork: %v\nstderr:\n%s", err, h.errOut.String())
 	}
 
-	p1 := filepath.Join(collectDir, "dev1-f1.patch")
+	p1 := filepath.Join(collectDir, "fk1", "dev1-f1.patch")
 	patch1, err := os.ReadFile(p1)
 	if err != nil {
 		t.Fatalf("patch for dev1-f1 missing: %v\nstderr:\n%s", err, h.errOut.String())
@@ -954,7 +931,7 @@ esac`
 
 	// A clone whose command changed nothing gets no patch, even though its
 	// work tree differs from HEAD.
-	if _, err := os.Stat(filepath.Join(collectDir, "dev1-f2.patch")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(collectDir, "fk1", "dev1-f2.patch")); !os.IsNotExist(err) {
 		t.Errorf("dev1-f2 changed nothing and must not get a patch (stat err = %v)", err)
 	}
 
@@ -987,7 +964,7 @@ func TestRunForkCollectSkipsNonGitWorkdir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("non-git workdir must not fail the fork: %v", err)
 	}
-	if entries, _ := os.ReadDir(collectDir); len(entries) != 0 {
+	if entries, _ := os.ReadDir(filepath.Join(collectDir, "fk1")); len(entries) != 0 {
 		t.Errorf("no patch expected for a non-git workdir, got %v", entries)
 	}
 	if !strings.Contains(h.errOut.String(), "is not a git repository; skipping --collect") || !strings.Contains(h.out.String(), "not a git repository") {

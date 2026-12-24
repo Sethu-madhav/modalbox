@@ -44,7 +44,8 @@ var (
 type sandboxHandle interface {
 	ID() string
 	WaitUntilReady(ctx context.Context, timeout time.Duration) error
-	ExperimentalPause(ctx context.Context, drainTimeout time.Duration) error
+	// ExperimentalPause returns once the state is saved and the session has ended.
+	ExperimentalPause(ctx context.Context) error
 	ExperimentalResume(ctx context.Context) error
 	Poll(ctx context.Context) (*int, error)
 	Terminate(ctx context.Context, wait bool) (int, error)
@@ -57,11 +58,10 @@ type sandboxHandle interface {
 }
 
 type imageSpec struct {
-	ImageID            string
-	RegistryTag        string
-	DockerfileCommands []string
-	// Layers are further DockerfileCommands calls applied in order after
-	// DockerfileCommands; Modal builds and caches each call as its own layer.
+	ImageID     string
+	RegistryTag string
+	// Layers are DockerfileCommands calls on top of RegistryTag, in order. Modal
+	// builds and caches each call as its own layer.
 	Layers [][]string
 }
 
@@ -110,26 +110,17 @@ func (b *modalSDKBackend) CreateSandbox(ctx context.Context, req sandboxCreateRe
 		if err != nil {
 			return nil, fmt.Errorf("load modal image %q: %w", req.Image.ImageID, err)
 		}
-	case len(req.Image.DockerfileCommands) > 0 || len(req.Image.Layers) > 0:
-		baseTag := req.Image.RegistryTag
-		if baseTag == "" {
-			baseTag = defaultBaseRegistryImage
-		}
-		img = b.client.Images.FromRegistry(baseTag, nil)
-		if len(req.Image.DockerfileCommands) > 0 {
-			img = img.DockerfileCommands(req.Image.DockerfileCommands, nil)
-		}
-		for _, layer := range req.Image.Layers {
-			if len(layer) > 0 {
-				img = img.DockerfileCommands(layer, nil)
-			}
-		}
 	default:
 		baseTag := req.Image.RegistryTag
 		if baseTag == "" {
 			baseTag = defaultBaseRegistryImage
 		}
 		img = b.client.Images.FromRegistry(baseTag, nil)
+		for _, layer := range req.Image.Layers {
+			if len(layer) > 0 {
+				img = img.DockerfileCommands(layer, nil)
+			}
+		}
 	}
 
 	params := *req.Params
@@ -163,11 +154,30 @@ func (b *modalSDKBackend) CreateSandbox(ctx context.Context, req sandboxCreateRe
 		params.Volumes = volumes
 	}
 
-	sb, err := b.client.Sandboxes.Create(ctx, app, img, &params)
+	createCtx, created := withCreatedSandbox(ctx)
+	sb, err := b.client.Sandboxes.Create(createCtx, app, img, &params)
 	if err != nil {
+		if id := created.get(); id != "" {
+			return nil, b.discardCreated(ctx, id, err)
+		}
 		return nil, err
 	}
 	return &modalSDKSandbox{sb: sb}, nil
+}
+
+// discardCreated terminates the sandbox that a failed create left behind, for
+// which the SDK gave no handle.
+func (b *modalSDKBackend) discardCreated(ctx context.Context, sandboxID string, cause error) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+	defer cancel()
+	sb, err := b.GetSandbox(cctx, sandboxID)
+	if isNotFoundError(err) {
+		return cause
+	}
+	if err != nil {
+		return fmt.Errorf("%w; %w", cause, types.LeftRunningError(sandboxID, err))
+	}
+	return discardSandbox(ctx, sb, cause)
 }
 
 func (b *modalSDKBackend) GetSandbox(ctx context.Context, sandboxID string) (sandboxHandle, error) {
@@ -196,10 +206,10 @@ func (s *modalSDKSandbox) WaitUntilReady(ctx context.Context, timeout time.Durat
 	return s.sb.WaitUntilReady(ctx, timeout, nil)
 }
 
-func (s *modalSDKSandbox) ExperimentalPause(ctx context.Context, drainTimeout time.Duration) error {
-	return s.sb.ExperimentalPause(ctx, &modal.SandboxExperimentalPauseParams{
-		DrainTimeout: drainTimeout,
-	})
+func (s *modalSDKSandbox) ExperimentalPause(ctx context.Context) error {
+	// Without Wait it returns when Modal has accepted the request, and an error
+	// while saving the state would go unnoticed.
+	return s.sb.ExperimentalPause(ctx, &modal.SandboxExperimentalPauseParams{Wait: true})
 }
 
 func (s *modalSDKSandbox) ExperimentalResume(ctx context.Context) error {
@@ -451,7 +461,7 @@ func (c *ModalClient) ensureBackend() (sandboxBackend, error) {
 		TokenSecret: creds.TokenSecret,
 		Environment: creds.Environment,
 	}
-	sdkClient, err := modal.NewClientWithOptions(&clientParams)
+	sdkClient, err := newSDKClient(clientParams, nil)
 	if err != nil {
 		return nil, fmt.Errorf("initialize modal sdk client: %w", err)
 	}
@@ -637,7 +647,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (create
 
 	ports := resolved.AllPorts()
 	stopTunnels := timing.Start(ctx, "create.tunnels")
-	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports)
+	tunnelURLs, err := fetchTunnelURLs(ctx, sb, ports, resolved.EncryptedPort)
 	stopTunnels()
 	if err != nil {
 		return nil, discardSandbox(ctx, sb, fmt.Errorf("fetch tunnel url for box %q: %w", resolved.Name, err))
@@ -700,8 +710,8 @@ type bootstrapError struct {
 func (e *bootstrapError) Error() string { return e.err.Error() }
 func (e *bootstrapError) Unwrap() error { return e.err }
 
-// Session limits that Modal Go SDK v0.12.0 puts in the definition of every
-// persistent sandbox (persistentSandboxSessionTimeout and
+// Session limits that Modal Go SDK v0.12.1 gives a persistent sandbox unless
+// experimental options set others (persistentSandboxSessionTimeout and
 // persistentSandboxSessionIdleTimeout in sandbox_impl_persistent.go). They are
 // not exported and SandboxCreateParams.Timeout/IdleTimeout are rejected.
 const (
@@ -710,7 +720,7 @@ const (
 )
 
 // noteSessionLimitsRejected records in the box's event log that it runs with
-// the SDK's fixed session limits instead of the ones that were asked for.
+// the SDK's default session limits instead of the ones that were asked for.
 func (c *ModalClient) noteSessionLimitsRejected(ctx context.Context, opts types.CreateOpts) {
 	c.logWarning(ctx, opts.Name, fmt.Sprintf(
 		"Modal rejected the session limit options; the box pauses after %ds idle and %ds per session instead of the requested %ds and %ds",
@@ -719,12 +729,9 @@ func (c *ModalClient) noteSessionLimitsRejected(ctx context.Context, opts types.
 
 // createPersistentSandbox creates and bootstraps an sx- sandbox.
 //
-// The SDK always sends its own fixed session limits (sdkPersistent*Secs) in the
-// sandbox definition. modalbox asks for opts.IdleSecs and opts.SessionSecs
-// through experimental options sent alongside. The SDK forwards those options
-// without interpreting them, so an accepted create does not prove that Modal
-// applies them. If Modal rejects them, the create is retried without them and
-// limitsRejected is true: only the SDK's fixed limits were requested.
+// opts.IdleSecs and opts.SessionSecs go into the sandbox definition through
+// experimental options. If they are rejected, the create is retried without
+// them and limitsRejected is true: the SDK's defaults (sdkPersistent*Secs) apply.
 func (c *ModalClient) createPersistentSandbox(
 	ctx context.Context,
 	backend sandboxBackend,
@@ -752,7 +759,7 @@ func (c *ModalClient) createPersistentSandbox(
 			EncryptedPorts:         opts.AllPorts(),
 			Command:                []string{modalboxInitPath, "--box-id=" + boxID},
 			ExperimentalPersistent: true,
-			// Required to be zero/nil by Modal Go SDK v0.12.0 createSandboxPersistent:
+			// Required to be zero/nil by Modal Go SDK v0.12.1 createSandboxPersistent:
 			Timeout:     0,
 			IdleTimeout: 0,
 			Env:         nil,
@@ -761,8 +768,8 @@ func (c *ModalClient) createPersistentSandbox(
 			ExperimentalOptions: map[string]any{
 				"drain_timeout_secs":                      persistentDrainTimeoutSecs,
 				"resume_on_connect":                       true,
-				"persistent_sandbox_session_idle_timeout": strconv.Itoa(opts.IdleSecs),
-				"persistent_sandbox_session_timeout":      strconv.Itoa(opts.SessionSecs),
+				"persistent_sandbox_session_idle_timeout": opts.IdleSecs,
+				"persistent_sandbox_session_timeout":      opts.SessionSecs,
 			},
 		},
 	}
@@ -1127,13 +1134,13 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 	if needsTunnelRefresh(cur) {
 		ports := cur.AllPorts()
 		stop = timing.Start(ctx, "ensure.tunnels")
-		urls, err := fetchTunnelURLs(ctx, sb, ports)
+		urls, err := fetchTunnelURLs(ctx, sb, ports, cur.EncryptedPort)
 		stop()
 		if err != nil {
 			return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, err)
 		}
 		cur.TunnelURLs = urls
-		cur.TunnelURL = urls[ports[0]]
+		cur.TunnelURL = urls[cur.EncryptedPort]
 	}
 
 	cur.Status = types.StatusRunning
@@ -1172,13 +1179,13 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 				if needsTunnelRefresh(cur) {
 					ports := cur.AllPorts()
 					stop = timing.Start(ctx, "ensure.tunnels")
-					urls, tErr := fetchTunnelURLs(ctx, sb, ports)
+					urls, tErr := fetchTunnelURLs(ctx, sb, ports, cur.EncryptedPort)
 					stop()
 					if tErr != nil {
 						return nil, fmt.Errorf("refresh tunnel url for %s: %w", cur.SandboxID, tErr)
 					}
 					cur.TunnelURLs = urls
-					cur.TunnelURL = urls[ports[0]]
+					cur.TunnelURL = urls[cur.EncryptedPort]
 				}
 				cur.Status = types.StatusRunning
 				cur.LastActiveAt = time.Now().UTC()
@@ -1269,8 +1276,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	ports := cur.AllPorts()
-	port := ports[0]
-	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, port, rt, nil)
+	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, cur.EncryptedPort, rt, nil)
 	gpu, gpus := gpuParams(cur.GPU)
 	req := sandboxCreateRequest{
 		AppName: appName,
@@ -1344,7 +1350,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	}
 
 	stop = timing.Start(ctx, "ensure.tunnels")
-	tunnelURLs, err := fetchTunnelURLs(ctx, newSB, ports)
+	tunnelURLs, err := fetchTunnelURLs(ctx, newSB, ports, cur.EncryptedPort)
 	stop()
 	if err != nil {
 		return nil, discardSandbox(ctx, newSB, fmt.Errorf("fetch tunnel url for recreated gpu sandbox %s: %w", newSB.ID(), err))
@@ -1357,7 +1363,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 
 	cur.SandboxID = newSB.ID()
 	cur.SourceImageID = cur.SnapshotImageID
-	cur.TunnelURL = tunnelURLs[port]
+	cur.TunnelURL = tunnelURLs[cur.EncryptedPort]
 	cur.TunnelURLs = tunnelURLs
 	cur.Status = types.StatusRunning
 	cur.LastActiveAt = time.Now().UTC()
@@ -1412,7 +1418,7 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 			return nil, fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
 		}
 		stop = timing.Start(ctx, "pause.rpc")
-		err = sb.ExperimentalPause(ctx, persistentDrainTimeoutSecs*time.Second)
+		err = sb.ExperimentalPause(ctx)
 		stop()
 		if err != nil && !isSandboxPausedError(err) {
 			return nil, fmt.Errorf("pause persistent sandbox %s: %w", cur.SandboxID, err)
@@ -1903,29 +1909,6 @@ func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.
 	return types.StatusRunning, nil
 }
 
-// TunnelURL returns the HTTPS tunnel URL for the box's encrypted port.
-func (c *ModalClient) TunnelURL(ctx context.Context, box *types.Box) (string, error) {
-	if box == nil || box.SandboxID == "" {
-		return "", fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
-	}
-
-	backend, err := c.ensureBackend()
-	if err != nil {
-		return "", err
-	}
-
-	sb, err := backend.GetSandbox(ctx, box.SandboxID)
-	if err != nil {
-		return "", fmt.Errorf("load sandbox %s: %w", box.SandboxID, err)
-	}
-
-	port := box.EncryptedPort
-	if port == 0 {
-		port = types.DefaultEncryptedPort
-	}
-	return fetchTunnelURL(ctx, sb, port)
-}
-
 // refreshLatestBox returns the latest known state of box, which another request
 // or process may have woken, paused or snapshotted since box was read. It fails
 // with errNameReused if the name now belongs to a different box: acting on that
@@ -2030,56 +2013,52 @@ func (c *ModalClient) persistBox(ctx context.Context, box *types.Box) error {
 	return err
 }
 
-func fetchTunnelURLs(ctx context.Context, sb sandboxHandle, ports []int) (map[int]string, error) {
+// fetchTunnelURLs returns the tunnel URLs of ports, without asking Modal when
+// there are none. primaryPort is 0 except for boxes from modalbox versions that
+// ran an auth proxy on port 3773; its tunnel must exist.
+func fetchTunnelURLs(ctx context.Context, sb sandboxHandle, ports []int, primaryPort int) (map[int]string, error) {
 	if len(ports) == 0 {
-		ports = []int{types.DefaultEncryptedPort}
-	}
-	primaryPort := ports[0]
-	if primaryPort <= 0 {
-		primaryPort = types.DefaultEncryptedPort
+		return nil, nil
 	}
 
 	tunnels, err := sb.Tunnels(ctx, tunnelsFetchTimeout)
 	if err != nil {
 		return nil, err
 	}
-	primaryURL := strings.TrimSpace(tunnels[primaryPort])
-	if primaryURL == "" {
-		return nil, fmt.Errorf("no tunnel found for encrypted port %d", primaryPort)
-	}
 
 	out := make(map[int]string, len(ports))
-	out[primaryPort] = primaryURL
-	for _, p := range ports[1:] {
-		if p < 1 || p > 65535 {
+	if primaryPort > 0 {
+		primaryURL := strings.TrimSpace(tunnels[primaryPort])
+		if primaryURL == "" {
+			return nil, fmt.Errorf("no tunnel found for encrypted port %d", primaryPort)
+		}
+		out[primaryPort] = primaryURL
+	}
+	for _, p := range ports {
+		if p < 1 || p > 65535 || p == primaryPort {
 			continue
 		}
 		if u := strings.TrimSpace(tunnels[p]); u != "" {
 			out[p] = u
 		}
 	}
+	if primaryPort <= 0 && len(out) == 0 {
+		return nil, fmt.Errorf("no tunnels found for requested ports %v", ports)
+	}
 	return out, nil
-}
-
-func fetchTunnelURL(ctx context.Context, sb sandboxHandle, port int) (string, error) {
-	if port <= 0 {
-		port = types.DefaultEncryptedPort
-	}
-	urls, err := fetchTunnelURLs(ctx, sb, []int{port})
-	if err != nil {
-		return "", err
-	}
-	return urls[port], nil
 }
 
 func needsTunnelRefresh(box *types.Box) bool {
 	if box == nil {
-		return true
-	}
-	if strings.TrimSpace(box.TunnelURL) == "" {
-		return true
+		return false
 	}
 	ports := box.AllPorts()
+	if len(ports) == 0 {
+		return false
+	}
+	if box.EncryptedPort > 0 && strings.TrimSpace(box.TunnelURL) == "" {
+		return true
+	}
 	if len(box.TunnelURLs) < len(ports) {
 		return true
 	}
@@ -2102,7 +2081,7 @@ func buildImageSpec(opts types.CreateOpts) imageSpec {
 		}
 		return imageSpec{
 			RegistryTag: base,
-			Layers:      RecipeImageLayers(opts.InitScript, opts.DockerLazyScript, cmds),
+			Layers:      RecipeImageLayers(opts.InitScript, cmds),
 		}
 	}
 	initScript, dockerLazyScript := opts.InitScript, opts.DockerLazyScript
@@ -2114,8 +2093,8 @@ func buildImageSpec(opts types.CreateOpts) imageSpec {
 		return imageSpec{RegistryTag: trimmed}
 	default:
 		return imageSpec{
-			RegistryTag:        defaultBaseRegistryImage,
-			DockerfileCommands: DefaultImageCommands(initScript, dockerLazyScript),
+			RegistryTag: defaultBaseRegistryImage,
+			Layers:      DefaultImageLayers(opts.Profile, opts.Runtime, initScript, dockerLazyScript),
 		}
 	}
 }
@@ -2130,8 +2109,10 @@ const noServices = ","
 func buildBootstrapEnv(sshPubKey, authToken string, services []string, port int, rt types.Runtime, envVars map[string]string) map[string]string {
 	env := map[string]string{
 		"MODALBOX_AUTH_TOKEN": authToken,
-		"MODALBOX_PORT":       strconv.Itoa(port),
 		"MODALBOX_RUNTIME":    string(rt),
+	}
+	if port > 0 {
+		env["MODALBOX_PORT"] = strconv.Itoa(port)
 	}
 	if len(services) > 0 {
 		env["MODALBOX_SERVICES"] = strings.Join(services, ",")
@@ -2195,12 +2176,15 @@ func isSandboxPausedError(err error) bool {
 	return errors.As(err, &ptr)
 }
 
+// isNotFoundError reports whether the sandbox, image or other object is gone.
+// The SDK says so of a terminated persistent sandbox with an error of its own.
 func isNotFoundError(err error) bool {
 	if err == nil {
 		return false
 	}
 	var val modal.NotFoundError
-	if errors.As(err, &val) {
+	var terminated modal.SandboxTerminatedError
+	if errors.As(err, &val) || errors.As(err, &terminated) {
 		return true
 	}
 	var ptr *modal.NotFoundError

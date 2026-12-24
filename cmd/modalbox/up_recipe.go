@@ -94,7 +94,11 @@ func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.S
 
 // renderRecipeSummary prints what the recipe set up, after renderUpSummary.
 func renderRecipeSummary(out io.Writer, box *types.Box, r *recipe.Recipe, cfg *types.Config, skipSetup bool) {
-	fmt.Fprintf(out, "\nRecipe:        %s (%s)\n", r.Name, r.Status)
+	status := ""
+	if r.Status != "" {
+		status = " (" + r.Status + ")"
+	}
+	fmt.Fprintf(out, "\nRecipe:        %s%s\n", r.Name, status)
 	if r.Service != nil {
 		fmt.Fprintf(out, "  Service:     %s on :%d -> %s\n", r.Name, r.Service.Port, proxy.BoxPortProxyURL(box.Name, r.Service.Port, cfg))
 		fmt.Fprintf(out, "  Service log: modalbox ssh %s -- tail -f %s\n", box.Name, recipe.ServiceLogPath(r.Name))

@@ -20,7 +20,7 @@ func TestServicesReachTheSandbox(t *testing.T) {
 			"named":             {services: []string{"comfyui"}, want: "comfyui", sent: true},
 			"none on purpose":   {none: true, want: noServices, sent: true},
 			"nothing said":      {},
-			"named despite any": {services: []string{"t3"}, none: true, want: "t3", sent: true},
+			"named despite any": {services: []string{"vllm"}, none: true, want: "vllm", sent: true},
 		} {
 			fb := newFakeBackend()
 			client, err := NewModalClient(&types.Config{}, WithCredentials(&Credentials{TokenID: "ak-test", TokenSecret: "as-test", Source: "env"}), WithLockDir(t.TempDir()), withBackend(fb))
@@ -56,9 +56,14 @@ func TestServicesReachTheSandbox(t *testing.T) {
 	}
 
 	// Waking recreates a GPU box from its own disk, which has the record.
-	if env := buildBootstrapEnv("", "tok", nil, 3773, types.RuntimeGVisor, nil); len(env) == 0 || env["MODALBOX_AUTH_TOKEN"] != "tok" {
+	if env := buildBootstrapEnv("", "tok", nil, 3773, types.RuntimeGVisor, nil); len(env) == 0 || env["MODALBOX_AUTH_TOKEN"] != "tok" || env["MODALBOX_PORT"] != "3773" {
 		t.Errorf("env = %v", env)
 	} else if _, sent := env["MODALBOX_SERVICES"]; sent {
 		t.Error("waking a box without known services must not clear the record on its disk")
+	}
+	if env := buildBootstrapEnv("", "tok", nil, 0, types.RuntimeGVisor, nil); env["MODALBOX_AUTH_TOKEN"] != "tok" {
+		t.Errorf("env(port=0) = %v", env)
+	} else if _, sent := env["MODALBOX_PORT"]; sent {
+		t.Errorf("buildBootstrapEnv(port=0) must omit MODALBOX_PORT, got %q", env["MODALBOX_PORT"])
 	}
 }

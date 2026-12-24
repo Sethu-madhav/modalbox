@@ -201,6 +201,9 @@ func TestRunHappyPath(t *testing.T) {
 	if h.store.len() != 0 {
 		t.Errorf("store still has %d boxes", h.store.len())
 	}
+	if dels := h.lc.deleteImageCalls(); len(dels) != 0 {
+		t.Errorf("persistent run must not call DeleteImage, got %+v", dels)
+	}
 
 	// Master closed before pause; wake after pause; within one run.
 	events := h.log.list()
@@ -455,6 +458,9 @@ func TestRunWakeGraceExpires(t *testing.T) {
 	if h.store.len() != 0 {
 		t.Errorf("store still has %d boxes", h.store.len())
 	}
+	if dels := h.lc.deleteImageCalls(); len(dels) != 1 || dels[0].imageID != "im-pause-sb-1" || dels[0].ctxErr != nil {
+		t.Errorf("DeleteImage calls = %+v, want im-pause-sb-1 on a live context", dels)
+	}
 	out := h.progress.String()
 	for _, want := range []string{"did not finish within 20ms", "5m0s idle timeout"} {
 		if !strings.Contains(out, want) {
@@ -646,5 +652,136 @@ func TestRunRejectsInvalidOptions(t *testing.T) {
 	}
 	if len(h.log.list()) != 0 {
 		t.Errorf("touched lifecycle: %v", h.log.list())
+	}
+}
+
+func TestRunSnapshotBackedDeletesPauseSnapshot(t *testing.T) {
+	h := newHarness()
+	h.lc.sandboxPfx = "sb-"
+	opts := smallOpts()
+	opts.Runs = 2
+	rep, err := h.run(t, context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Mode.Sandbox != SandboxSnapshot || rep.RunsCompleted != 2 {
+		t.Fatalf("report = %+v", rep)
+	}
+	dels := h.lc.deleteImageCalls()
+	if len(dels) != 2 {
+		t.Fatalf("DeleteImage calls = %+v, want 2", dels)
+	}
+	wantIDs := []string{"im-pause-sb-1", "im-pause-sb-2"}
+	for i, want := range wantIDs {
+		if dels[i].imageID != want || dels[i].ctxErr != nil || !dels[i].hasDeadline {
+			t.Errorf("DeleteImage[%d] = %+v, want imageID=%q with live deadline ctx", i, dels[i], want)
+		}
+	}
+	// DeleteImage must happen after Terminate and store.DeleteBox.
+	events := h.log.list()
+	if iTerm, iDelBox, iDelImg := h.log.index("lc.Terminate"), h.log.index("store.DeleteBox"), h.log.index("lc.DeleteImage"); !(iTerm >= 0 && iTerm < iDelBox && iDelBox < iDelImg) {
+		t.Errorf("want Terminate < DeleteBox < DeleteImage, events: %v", events)
+	}
+}
+
+func TestRunSnapshotBackedDeletesPauseSnapshotOnFailureAndCancel(t *testing.T) {
+	t.Run("wake failure after pause", func(t *testing.T) {
+		h := newHarness()
+		h.lc.sandboxPfx = "sb-"
+		h.drv.failOn["Connect.wake"] = errors.New("wake failed")
+		opts := smallOpts()
+		opts.Runs = 1
+		_, err := h.run(t, context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "wake failed") {
+			t.Fatalf("err = %v, want wake failed", err)
+		}
+		dels := h.lc.deleteImageCalls()
+		if len(dels) != 1 || dels[0].imageID != "im-pause-sb-1" || dels[0].ctxErr != nil || !dels[0].hasDeadline {
+			t.Fatalf("DeleteImage calls = %+v, want single im-pause-sb-1 with live deadline ctx", dels)
+		}
+	})
+
+	t.Run("context cancelled after pause", func(t *testing.T) {
+		h := newHarness()
+		h.lc.sandboxPfx = "sb-"
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h.lc.onPause = cancel
+		opts := smallOpts()
+		opts.Runs = 1
+		_, err := h.run(t, ctx, opts)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		dels := h.lc.deleteImageCalls()
+		if len(dels) != 1 || dels[0].imageID != "im-pause-sb-1" || dels[0].ctxErr != nil || !dels[0].hasDeadline {
+			t.Fatalf("DeleteImage calls = %+v, want single im-pause-sb-1 with non-cancelled deadline ctx", dels)
+		}
+	})
+
+	t.Run("snapshot already recorded on box when pause errors", func(t *testing.T) {
+		h := newHarness()
+		h.lc.sandboxPfx = "sb-"
+		h.lc.pauseErr = errors.New("terminate after snapshot failed")
+		h.lc.onPause = func() {
+			// Simulate core.ModalClient.Pause having saved SnapshotImageID to store before failing.
+			boxes, _ := h.store.ListBoxes(context.Background())
+			for _, b := range boxes {
+				b.SnapshotImageID = "im-early-pause"
+				h.store.set(b)
+			}
+		}
+		opts := smallOpts()
+		opts.Runs = 1
+		_, err := h.run(t, context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "terminate after snapshot failed") {
+			t.Fatalf("err = %v", err)
+		}
+		dels := h.lc.deleteImageCalls()
+		if len(dels) != 1 || dels[0].imageID != "im-early-pause" {
+			t.Fatalf("DeleteImage calls = %+v, want fallback im-early-pause", dels)
+		}
+	})
+}
+
+func TestRunSnapshotDeleteFailureWarnsWithoutBreakingCleanup(t *testing.T) {
+	h := newHarness()
+	h.lc.sandboxPfx = "sb-"
+	h.lc.deleteImageErr = errors.New("image delete rpc failed")
+	opts := smallOpts()
+	opts.Runs = 1
+	rep, err := h.run(t, context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Run returned error on DeleteImage failure: %v", err)
+	}
+	if rep.RunsCompleted != 1 {
+		t.Fatalf("RunsCompleted = %d, want 1", rep.RunsCompleted)
+	}
+	if h.store.len() != 0 {
+		t.Errorf("store still has %d boxes", h.store.len())
+	}
+	if dels := h.lc.deleteImageCalls(); len(dels) != 1 {
+		t.Fatalf("DeleteImage called %d times, want 1 (no double-delete)", len(dels))
+	}
+	out := h.progress.String()
+	for _, want := range []string{"warning:", "im-pause-sb-1", "image delete rpc failed", "modalbox snapshot prune --older-than 1h"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("progress warning lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRunGPUOptionImpliesGPUProfile(t *testing.T) {
+	h := newHarness()
+	h.lc.sandboxPfx = "sb-"
+	opts := smallOpts()
+	opts.Runs = 1
+	opts.GPU = "L4"
+	rep, err := h.run(t, context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Options.Profile != string(types.ProfileGPU) || rep.Options.GPU != "L4" {
+		t.Errorf("report options = %+v, want profile=gpu gpu=L4", rep.Options)
 	}
 }

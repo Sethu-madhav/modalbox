@@ -1,11 +1,12 @@
 // Package batch creates short-lived sandboxes, runs a command in each (once
 // per sandbox, or over a shared queue of items), collects the outputs, and
 // tears the sandboxes down. With a recipe it first makes sure the recipe's
-// setup has been done once and saved as a snapshot, and starts from that.
+// setup has been done once and saved as a snapshot, and starts from that. Fork
+// does the same with clones of an existing box, and collects git patches.
 //
-// Run and Prepare are the entry points: plain options in, a result out. They
-// know nothing about command-line parsing; `modalbox run` and `modalbox
-// recipe prepare` only fill Options and print what comes back.
+// Run, Fork and Prepare are the entry points: plain options in, a result out.
+// They know nothing about command-line parsing; `modalbox run`, `modalbox fork`
+// and `modalbox recipe prepare` only fill the options and print what comes back.
 package batch
 
 import (
@@ -272,6 +273,7 @@ func (o *Options) normalizeMachine() error {
 	}
 
 	if o.recipe != nil {
+		userPorts := c.ExtraPorts
 		o.recipe.Apply(&c, func(flag string) bool {
 			switch flag {
 			case "profile":
@@ -289,8 +291,9 @@ func (o *Options) normalizeMachine() error {
 		})
 		// The recipe's service is for interactive boxes. Batch sandboxes run
 		// the batch command instead; starting the service as well would load
-		// its models onto the same GPU.
-		c.Services = nil
+		// its models onto the same GPU. The recipe's ports lead to that service,
+		// so only those from --port are opened.
+		c.Services, c.ExtraPorts = nil, userPorts
 		c.Tags[fanout.TagRecipe] = o.recipe.Name
 	}
 

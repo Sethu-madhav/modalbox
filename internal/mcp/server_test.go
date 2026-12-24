@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -258,11 +256,17 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 		rt = types.RuntimeGVisor
 	}
 	now := time.Now().UTC()
-	tunnelURLs := map[int]string{
-		types.DefaultEncryptedPort: "https://" + opts.Name + ".modal.host",
-	}
-	for _, p := range opts.ExtraPorts {
-		tunnelURLs[p] = fmt.Sprintf("https://%s-%d.modal.host", opts.Name, p)
+	var tunnelURL string
+	var tunnelURLs map[int]string
+	if opts.EncryptedPort > 0 || len(opts.ExtraPorts) > 0 {
+		tunnelURLs = make(map[int]string, len(opts.ExtraPorts)+1)
+		if opts.EncryptedPort > 0 {
+			tunnelURL = "https://" + opts.Name + ".modal.host"
+			tunnelURLs[opts.EncryptedPort] = tunnelURL
+		}
+		for _, p := range opts.ExtraPorts {
+			tunnelURLs[p] = fmt.Sprintf("https://%s-%d.modal.host", opts.Name, p)
+		}
 	}
 	box := &types.Box{
 		Name:          opts.Name,
@@ -271,9 +275,9 @@ func (m *mockLifecycle) Create(_ context.Context, opts types.CreateOpts) (*types
 		Runtime:       rt,
 		GPU:           opts.GPU,
 		IdleSecs:      opts.IdleSecs,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: opts.EncryptedPort,
 		ExtraPorts:    append([]int(nil), opts.ExtraPorts...),
-		TunnelURL:     "https://" + opts.Name + ".modal.host",
+		TunnelURL:     tunnelURL,
 		TunnelURLs:    tunnelURLs,
 		AuthToken:     "tok-" + opts.Name,
 		Services:      append([]string(nil), opts.Services...),
@@ -377,10 +381,6 @@ func (m *mockLifecycle) RefreshStatus(_ context.Context, box *types.Box) (types.
 		return m.refreshStatus, nil
 	}
 	return box.Status, nil
-}
-
-func (m *mockLifecycle) TunnelURL(_ context.Context, box *types.Box) (string, error) {
-	return box.TunnelURL, nil
 }
 
 func (m *mockLifecycle) CheckAuth(_ context.Context) error { return nil }
@@ -561,7 +561,8 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(tr.Content[0].Text), &created); err != nil {
 		t.Fatalf("unmarshal create summary: %v", err)
 	}
-	if created.Name != "api" || created.Profile != types.ProfileDev || created.SSHHost != "modalbox-api" || created.ProxyURL != "https://api.tail123.ts.net" {
+	// The box exposes no port, so there is no URL to offer.
+	if created.Name != "api" || created.Profile != types.ProfileDev || created.SSHHost != "modalbox-api" || created.ProxyURL != "" || created.PreviewURLs != nil {
 		t.Fatalf("unexpected created summary: %+v", created)
 	}
 	lc.mu.Lock()
@@ -592,7 +593,7 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 	if len(listed) != 1 {
 		t.Fatalf("expected 1 listed box, got %d", len(listed))
 	}
-	for _, field := range []string{"name", "profile", "gpu", "status", "ssh_host", "proxy_url", "estimated_hourly_usd", "last_active_at"} {
+	for _, field := range []string{"name", "profile", "gpu", "status", "ssh_host", "estimated_hourly_usd", "last_active_at"} {
 		if _, ok := listed[0][field]; !ok {
 			t.Errorf("modalbox_list item missing required field %q: %+v", field, listed[0])
 		}
@@ -782,112 +783,6 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("ServeStdio did not exit after stdin EOF")
-	}
-}
-
-func TestMCPStdioContentLengthFraming(t *testing.T) {
-	srv := NewServer(newMemStore(), &mockLifecycle{}, nil)
-
-	payload := `{"jsonrpc":"2.0","id":"cl-1","method":"ping"}`
-	framed := fmt.Sprintf("Content-Length: %d\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n%s", len(payload), payload)
-
-	var out bytes.Buffer
-	if err := srv.ServeStdio(context.Background(), strings.NewReader(framed), &out); err != nil {
-		t.Fatalf("ServeStdio Content-Length failed: %v", err)
-	}
-
-	var resp testRPCResp
-	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
-		t.Fatalf("unmarshal response %q: %v", out.String(), err)
-	}
-	if resp.Error != nil || string(resp.ID) != `"cl-1"` {
-		t.Fatalf("unexpected response: %+v", resp)
-	}
-}
-
-func TestMCPServeHTTP(t *testing.T) {
-	store := newMemStore()
-	_ = store.CreateBox(context.Background(), &types.Box{
-		Name:         "web",
-		SandboxID:    "sx-web",
-		Profile:      types.ProfileLite,
-		Status:       types.StatusRunning,
-		LastActiveAt: time.Now().UTC(),
-	})
-
-	lc := &mockLifecycle{
-		execStdout: "ok-http\n",
-	}
-	srv := NewServer(store, lc, &types.Config{ProxyAddr: "127.0.0.1:4321"})
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-
-	// 1. GET rejected with 405
-	resp, err := http.Get(ts.URL)
-	if err != nil {
-		t.Fatalf("GET: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("GET status = %d, want 405", resp.StatusCode)
-	}
-
-	// 2. Notification returns 202 Accepted
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
-	if err != nil {
-		t.Fatalf("POST notification: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("notification status = %d, want 202", resp.StatusCode)
-	}
-
-	// 3. POST initialize returns 200 JSON
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-	if err != nil {
-		t.Fatalf("POST initialize: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("initialize status = %d, want 200", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-		t.Fatalf("Content-Type = %q, want application/json", ct)
-	}
-	var rpcResp testRPCResp
-	if err := json.Unmarshal(body, &rpcResp); err != nil || rpcResp.Error != nil {
-		t.Fatalf("unexpected initialize response: err=%v body=%s", err, string(body))
-	}
-
-	// 4. POST tools/call modalbox_exec
-	reqBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"modalbox_exec","arguments":{"name":"web","command":["echo","ok"]}}}`
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(reqBody))
-	if err != nil {
-		t.Fatalf("POST modalbox_exec: %v", err)
-	}
-	body, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("exec status = %d, want 200; body=%s", resp.StatusCode, string(body))
-	}
-	if err := json.Unmarshal(body, &rpcResp); err != nil || rpcResp.Error != nil {
-		t.Fatalf("unexpected exec RPC response: err=%v body=%s", err, string(body))
-	}
-	tr := decodeToolResult(t, rpcResp.Result)
-	if tr.IsError || !strings.Contains(tr.Content[0].Text, "ok-http") {
-		t.Fatalf("unexpected exec tool result: %+v", tr)
-	}
-
-	// 5. Unknown method returns JSON-RPC -32601
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"does/not/exist"}`))
-	if err != nil {
-		t.Fatalf("POST unknown: %v", err)
-	}
-	body, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err := json.Unmarshal(body, &rpcResp); err != nil || rpcResp.Error == nil || rpcResp.Error.Code != errCodeMethodNotFound {
-		t.Fatalf("expected -32601 method not found, got %s", string(body))
 	}
 }
 
@@ -1130,11 +1025,12 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &summary); err != nil {
 		t.Fatalf("unmarshal boxSummary: %v", err)
 	}
-	if !reflect.DeepEqual(summary.ExtraPorts, []int{3000, 8888}) {
-		t.Fatalf("ExtraPorts = %v, want [3000 8888]", summary.ExtraPorts)
+	if !reflect.DeepEqual(summary.ExtraPorts, []int{3000, 8888, 3773}) {
+		t.Fatalf("ExtraPorts = %v, want [3000 8888 3773]", summary.ExtraPorts)
 	}
 	wantPreview := map[int]string{
 		3000: "https://mlbox-3000.tail99.ts.net",
+		3773: "https://mlbox-3773.tail99.ts.net",
 		8888: "https://mlbox-8888.tail99.ts.net",
 	}
 	if !reflect.DeepEqual(summary.PreviewURLs, wantPreview) {
@@ -1157,7 +1053,7 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	lc.mu.Lock()
 	gotOpts := lc.createdOpts[0]
 	lc.mu.Unlock()
-	if !reflect.DeepEqual(gotOpts.ExtraPorts, []int{3000, 8888}) || !reflect.DeepEqual(gotOpts.Volumes, wantVolumes) || gotOpts.RepoURL != "https://github.com/acme/ml-repo.git" {
+	if !reflect.DeepEqual(gotOpts.ExtraPorts, []int{3000, 8888, 3773}) || !reflect.DeepEqual(gotOpts.Volumes, wantVolumes) || gotOpts.RepoURL != "https://github.com/acme/ml-repo.git" {
 		t.Fatalf("CreateOpts mismatch: %+v", gotOpts)
 	}
 
@@ -1875,5 +1771,18 @@ func TestMCPListAndStatusWarnAboutSnapshots(t *testing.T) {
 	}
 	if text := srv.callTool(ctx, "modalbox_status", json.RawMessage(`{"name":"running"}`)).Content[0].Text; !strings.Contains(text, "its pause snapshot im-exit expires on") {
 		t.Errorf("status after refresh: %s", text)
+	}
+}
+
+func TestSummarizeBoxURLs(t *testing.T) {
+	s := &Server{cfg: &types.Config{TailscaleDomain: "tail123.ts.net"}}
+	got := s.summarizeBox(&types.Box{Name: "web", ExtraPorts: []int{3000}, TunnelURLs: map[int]string{3000: "https://t.example"}})
+	if got.ProxyURL != "" || got.PreviewURLs[3000] != "https://web-3000.tail123.ts.net" {
+		t.Errorf("box with --port 3000: proxy_url %q, preview_urls %v", got.ProxyURL, got.PreviewURLs)
+	}
+	// Boxes from older versions have a primary port, which the URL without a port goes to.
+	got = s.summarizeBox(&types.Box{Name: "old", EncryptedPort: 3773, TunnelURL: "https://t.example"})
+	if got.ProxyURL != "https://old.tail123.ts.net" {
+		t.Errorf("box from an older version: proxy_url %q", got.ProxyURL)
 	}
 }

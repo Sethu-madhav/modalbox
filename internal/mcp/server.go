@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +26,6 @@ const (
 	maxMessageBytes    = 16 << 20 // 16 MiB
 	maxExecOutputBytes = 4 << 20  // 4 MiB per stream
 	defaultEventLimit  = 20
-
-	contentLengthHeader = "content-length:"
-	maxHeaderLineBytes  = 64 << 10
 
 	stdioQueueLen         = 64
 	maxConcurrentRequests = 16
@@ -172,8 +167,8 @@ type toolCallResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
-// ServeStdio serves JSON-RPC 2.0 MCP requests from in and writes newline-delimited JSON responses to out.
-// Accepts both standard newline-delimited JSON messages and Content-Length framed messages.
+// ServeStdio serves JSON-RPC 2.0 MCP requests from in and writes responses to
+// out, one JSON message per line in both directions.
 //
 // Requests are handled one at a time in the order they arrive, except those
 // that look at or cancel runs (and ping), which are answered while another
@@ -346,8 +341,8 @@ func (s *Server) answersConcurrently(payload []byte) bool {
 // The next one can still be read.
 var errMessageTooLarge = errors.New("message too large")
 
-// readMessage reads one message of at most limit bytes: a line, or a body after
-// a Content-Length header. It keeps no more than that in memory.
+// readMessage returns the next line that is not blank, of at most limit bytes.
+// It keeps no more than that in memory.
 func readMessage(br *bufio.Reader, limit int) ([]byte, error) {
 	for {
 		line, err := readLine(br, limit+len("\r\n"))
@@ -361,45 +356,11 @@ func readMessage(br *bufio.Reader, limit int) ([]byte, error) {
 			}
 			continue
 		}
-		// Optional Content-Length framing support.
-		if n := len(contentLengthHeader); len(line) >= n && strings.EqualFold(string(line[:n]), contentLengthHeader) {
-			return readFramed(br, string(bytes.TrimSpace(line[n:])), limit)
-		}
 		if len(line) > limit {
 			return nil, tooLarge(limit)
 		}
 		return line, nil
 	}
-}
-
-// readFramed reads the rest of the header lines and a body of length bytes.
-func readFramed(br *bufio.Reader, length string, limit int) ([]byte, error) {
-	contentLen, err := strconv.ParseInt(length, 10, 64)
-	if err != nil || contentLen < 0 {
-		// Where the next message starts is unknown.
-		return nil, fmt.Errorf("invalid Content-Length header: %q", clip(length, 100))
-	}
-	for {
-		// A header line that is too long can be skipped like any other.
-		hdr, err := readLine(br, maxHeaderLineBytes)
-		if err != nil && !errors.Is(err, errMessageTooLarge) {
-			return nil, err
-		}
-		if err == nil && len(bytes.TrimSpace(hdr)) == 0 {
-			break
-		}
-	}
-	if contentLen > int64(limit) {
-		if _, err := io.CopyN(io.Discard, br, contentLen); err != nil {
-			return nil, err
-		}
-		return nil, tooLarge(limit)
-	}
-	buf := make([]byte, contentLen)
-	if _, err := io.ReadFull(br, buf); err != nil {
-		return nil, err
-	}
-	return buf, nil
 }
 
 func tooLarge(limit int) error {
@@ -429,41 +390,6 @@ func readLine(br *bufio.Reader, limit int) ([]byte, error) {
 			return line, err
 		}
 	}
-}
-
-// ServeHTTP handles MCP JSON-RPC 2.0 requests over HTTP POST.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxMessageBytes+1))
-	if err != nil {
-		resp := marshalError(json.RawMessage("null"), errCodeParseError, fmt.Sprintf("read body: %v", err))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write(append(resp, '\n'))
-		return
-	}
-	if len(body) > maxMessageBytes {
-		resp := marshalError(json.RawMessage("null"), errCodeInvalidRequest, "request payload too large")
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		_, _ = w.Write(append(resp, '\n'))
-		return
-	}
-
-	respBytes, shouldReply := s.HandleRequest(r.Context(), body)
-	if !shouldReply {
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(append(respBytes, '\n'))
 }
 
 // HandleRequest processes a single JSON-RPC 2.0 payload and returns the serialized JSON response
@@ -605,7 +531,7 @@ func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "modalbox_list",
-			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, proxy URL, and last active timestamp.",
+			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, preview URLs of exposed ports, and last active timestamp.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -638,7 +564,7 @@ func toolDefinitions() []toolDefinition {
 					"services": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "Optional services to enable inside the box (e.g. [\"t3\"]).",
+						"description": "Optional services to enable inside the box (e.g. [\"comfyui\"]).",
 					},
 					"secrets": map[string]any{
 						"type":        "array",
@@ -653,7 +579,7 @@ func toolDefinitions() []toolDefinition {
 					"ports": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
-						"description": "Optional extra encrypted preview ports to expose (1-65535, e.g. [3000, 8000]).",
+						"description": "Optional ports to expose (1-65535, e.g. [3000, 8000]). Each gets a public Modal tunnel URL that anyone who has it can use without logging in, so expose only what may be public. SSH and modalbox_exec need no port.",
 					},
 					"from": map[string]any{
 						"type":        "string",
@@ -846,7 +772,7 @@ type boxSummary struct {
 	GPU                string              `json:"gpu"`
 	Status             types.BoxStatus     `json:"status"`
 	SSHHost            string              `json:"ssh_host"`
-	ProxyURL           string              `json:"proxy_url"`
+	ProxyURL           string              `json:"proxy_url,omitempty"`
 	ExtraPorts         []int               `json:"extra_ports,omitempty"`
 	PreviewURLs        map[int]string      `json:"preview_urls,omitempty"`
 	Services           []string            `json:"services,omitempty"`
@@ -891,7 +817,7 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 		GPU:                b.GPU,
 		Status:             b.Status,
 		SSHHost:            b.SSHHost(),
-		ProxyURL:           proxy.BoxProxyURL(b.Name, s.cfg),
+		ProxyURL:           proxy.MainProxyURL(b, s.cfg),
 		ExtraPorts:         b.ExtraPorts,
 		PreviewURLs:        previewURLs,
 		Services:           b.Services,
@@ -1007,9 +933,6 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 		for _, p := range args.Ports {
 			if p < 1 || p > 65535 {
 				return toolErrorResult(fmt.Sprintf("%v: port %d must be between 1 and 65535", types.ErrInvalidConfig, p))
-			}
-			if p == types.DefaultEncryptedPort {
-				continue
 			}
 			if _, dup := seenPorts[p]; dup {
 				continue
@@ -1388,7 +1311,7 @@ type statusOutput struct {
 	Box      boxSummary     `json:"box"`
 	Events   []*types.Event `json:"events"`
 	SSHHost  string         `json:"ssh_host"`
-	ProxyURL string         `json:"proxy_url"`
+	ProxyURL string         `json:"proxy_url,omitempty"`
 }
 
 func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCallResult {

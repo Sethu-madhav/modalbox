@@ -79,7 +79,11 @@ func newRecipeCheckCmd() *cobra.Command {
 					fmt.Fprintf(cmd.ErrOrStderr(), "%s: %v\n", a, err)
 					continue
 				}
-				fmt.Fprintf(out, "%s: ok (%s, %s)\n", a, r.Name, r.Status)
+				status := ""
+				if r.Status != "" {
+					status = ", " + r.Status
+				}
+				fmt.Fprintf(out, "%s: ok (%s%s)\n", a, r.Name, status)
 			}
 			if failed > 0 {
 				return fmt.Errorf("%d of %d recipes invalid", failed, len(args))

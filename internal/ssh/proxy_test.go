@@ -253,10 +253,6 @@ func (l *fakeLifecycle) RefreshStatus(ctx context.Context, box *types.Box) (type
 	return box.Status, nil
 }
 
-func (l *fakeLifecycle) TunnelURL(ctx context.Context, box *types.Box) (string, error) {
-	return box.TunnelURL, nil
-}
-
 func (l *fakeLifecycle) CheckAuth(ctx context.Context) error { return nil }
 
 type fakeHub struct {
@@ -540,7 +536,6 @@ func TestRunProxyFullDuplexBinaryIntegrity(t *testing.T) {
 
 func TestRunProxyVerboseStderrForwarding(t *testing.T) {
 	t.Setenv("MODALBOX_VERBOSE", "1")
-	t.Setenv("MODALBOX_SSH_TRANSPORT", "")
 
 	box := &types.Box{Name: "api", SandboxID: "sx-v1", Status: types.StatusRunning}
 	store := newFakeStore(box)
@@ -801,354 +796,6 @@ func TestRunProxyContextCancelAndExitCodes(t *testing.T) {
 	})
 }
 
-func TestBuildSSHWebSocketURL(t *testing.T) {
-	tests := []struct {
-		in      string
-		want    string
-		wantErr bool
-	}{
-		{in: "https://abc.modal.host", want: "wss://abc.modal.host/__modalbox/ssh"},
-		{in: "https://abc.modal.host/", want: "wss://abc.modal.host/__modalbox/ssh"},
-		{in: "http://127.0.0.1:8080", want: "ws://127.0.0.1:8080/__modalbox/ssh"},
-		{in: "wss://abc.modal.host/__modalbox/ssh", want: "wss://abc.modal.host/__modalbox/ssh"},
-		{in: "ws://127.0.0.1:9000", want: "ws://127.0.0.1:9000/__modalbox/ssh"},
-		{in: "", wantErr: true},
-		{in: "ftp://example.com", wantErr: true},
-		{in: "https://", wantErr: true},
-	}
-
-	for _, tc := range tests {
-		got, err := BuildSSHWebSocketURL(tc.in)
-		if tc.wantErr {
-			if err == nil {
-				t.Errorf("BuildSSHWebSocketURL(%q) = %q, nil; want error", tc.in, got)
-			}
-			continue
-		}
-		if err != nil {
-			t.Errorf("BuildSSHWebSocketURL(%q) unexpected error: %v", tc.in, err)
-			continue
-		}
-		if got != tc.want {
-			t.Errorf("BuildSSHWebSocketURL(%q) = %q; want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
-func newWSEchoServer(t *testing.T, expectedToken string) (*httptest.Server, *atomic.Int32) {
-	t.Helper()
-	var authVerified atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != wsSSHPath {
-			http.Error(w, "wrong path", http.StatusNotFound)
-			return
-		}
-		if expectedToken != "" {
-			wantHeader := "Bearer " + expectedToken
-			if r.Header.Get("Authorization") != wantHeader {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			authVerified.Add(1)
-		}
-
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.CloseNow()
-		conn.SetReadLimit(-1)
-
-		for {
-			msgType, data, err := conn.Read(r.Context())
-			if err != nil {
-				return
-			}
-			if msgType != websocket.MessageBinary {
-				_ = conn.Close(websocket.StatusUnsupportedData, "binary only")
-				return
-			}
-			if err := conn.Write(r.Context(), websocket.MessageBinary, data); err != nil {
-				return
-			}
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &authVerified
-}
-
-func TestRunWSBridge(t *testing.T) {
-	const token = "secret-modalbox-token-42"
-	srv, authVerified := newWSEchoServer(t, token)
-
-	t.Run("full duplex binary echo and auth header", func(t *testing.T) {
-		payload := buildBinarySSHPayload(96*1024+333, 0xC3)
-
-		inR, inW := io.Pipe()
-		outR, outW := io.Pipe()
-		var stderr bytes.Buffer
-
-		bridgeErrCh := make(chan error, 1)
-		go func() {
-			bridgeErrCh <- RunWSBridge(context.Background(), srv.URL, token, inR, outW, &stderr)
-		}()
-
-		// Write full binary payload in chunks.
-		writeErrCh := make(chan error, 1)
-		go func() {
-			for off := 0; off < len(payload); {
-				end := off + 7001
-				if end > len(payload) {
-					end = len(payload)
-				}
-				if _, err := inW.Write(payload[off:end]); err != nil {
-					writeErrCh <- err
-					return
-				}
-				off = end
-			}
-			writeErrCh <- nil
-		}()
-
-		// Read exact echoed payload concurrently.
-		got := make([]byte, len(payload))
-		if _, err := io.ReadFull(outR, got); err != nil {
-			t.Fatalf("read echoed payload failed: %v", err)
-		}
-		if err := <-writeErrCh; err != nil {
-			t.Fatalf("write payload failed: %v", err)
-		}
-
-		// Close local stdin to trigger clean WebSocket close handshake.
-		_ = inW.Close()
-
-		select {
-		case err := <-bridgeErrCh:
-			if err != nil {
-				t.Fatalf("RunWSBridge returned error: %v", err)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("RunWSBridge hung on stdin EOF")
-		}
-		_ = outW.Close()
-
-		if !bytes.Equal(got, payload) {
-			t.Fatalf("echoed binary payload mismatch (len=%d)", len(got))
-		}
-		if authVerified.Load() < 1 {
-			t.Fatalf("expected server to verify Authorization header")
-		}
-	})
-
-	t.Run("rejects wrong bearer token", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		err := RunWSBridge(context.Background(), srv.URL, "wrong-token", bytes.NewReader(nil), &stdout, &stderr)
-		if err == nil {
-			t.Fatal("expected dial error with wrong auth token, got nil")
-		}
-		if stdout.Len() != 0 {
-			t.Fatalf("stdout must be empty on failed dial, got %q", stdout.String())
-		}
-	})
-
-	t.Run("fallback triggered automatically when ExecStream fails", func(t *testing.T) {
-		t.Setenv("MODALBOX_SSH_TRANSPORT", "fallback")
-
-		box := &types.Box{
-			Name:      "api",
-			SandboxID: "sx-fb1",
-			Status:    types.StatusRunning,
-			TunnelURL: srv.URL,
-			AuthToken: token,
-		}
-		store := newFakeStore(box)
-		lc := &fakeLifecycle{
-			execStreamFn: func(ctx context.Context, b *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
-				return nil, errors.New("tcr unavailable")
-			},
-		}
-
-		payload := buildBinarySSHPayload(40*1024+17, 0x3C)
-		inR, inW := io.Pipe()
-		outR, outW := io.Pipe()
-		var stderr bytes.Buffer
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- RunProxy(context.Background(), "modalbox-api", store, lc, nil, inR, outW, &stderr)
-		}()
-
-		go func() {
-			_, _ = inW.Write(payload)
-		}()
-
-		got := make([]byte, len(payload))
-		if _, err := io.ReadFull(outR, got); err != nil {
-			t.Fatalf("read fallback payload failed: %v", err)
-		}
-		_ = inW.Close()
-
-		if err := <-errCh; err != nil {
-			t.Fatalf("RunProxy fallback failed: %v", err)
-		}
-		_ = outW.Close()
-
-		if !bytes.Equal(got, payload) {
-			t.Fatalf("fallback binary payload mismatch")
-		}
-		if !strings.Contains(stderr.String(), "falling back to websocket") {
-			t.Errorf("stderr = %q; want fallback log message", stderr.String())
-		}
-		if bytes.Contains(got, []byte("[modalbox]")) {
-			t.Errorf("stdout contaminated with log text")
-		}
-	})
-
-	t.Run("hub mode with nil lifecycle automatically uses WebSocket bridge", func(t *testing.T) {
-		store := &fakeStore{forbidAllCalls: true, forbidAllCallsTest: t}
-		hub := &fakeHub{
-			wakeFn: func(ctx context.Context, name string) (*types.Box, error) {
-				return &types.Box{
-					Name:      name,
-					SandboxID: "sx-hubws",
-					Status:    types.StatusRunning,
-					TunnelURL: srv.URL,
-					AuthToken: token,
-				}, nil
-			},
-		}
-
-		payload := []byte("SSH-2.0-HubWS\r\n\x00\xFF\x01\x02")
-		inR, inW := io.Pipe()
-		outR, outW := io.Pipe()
-		var stderr bytes.Buffer
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- RunProxyWithOptions(context.Background(), "api", store, nil, hub, inR, outW, &stderr, ProxyOptions{})
-		}()
-
-		go func() {
-			_, _ = inW.Write(payload)
-		}()
-
-		got := make([]byte, len(payload))
-		if _, err := io.ReadFull(outR, got); err != nil {
-			t.Fatalf("read hub WS payload failed: %v", err)
-		}
-		_ = inW.Close()
-
-		if err := <-errCh; err != nil {
-			t.Fatalf("hub WS RunProxyWithOptions failed: %v", err)
-		}
-		_ = outW.Close()
-
-		if !bytes.Equal(got, payload) {
-			t.Fatalf("hub WS payload mismatch: got %x want %x", got, payload)
-		}
-	})
-
-	t.Run("MODALBOX_SSH_TRANSPORT=ws forces WebSocket without calling ExecStream", func(t *testing.T) {
-		t.Setenv("MODALBOX_SSH_TRANSPORT", "ws")
-
-		box := &types.Box{
-			Name:      "api",
-			SandboxID: "sx-forcews",
-			Status:    types.StatusRunning,
-			TunnelURL: srv.URL,
-			AuthToken: token,
-		}
-		store := newFakeStore(box)
-		lc := &fakeLifecycle{
-			execStreamFn: func(ctx context.Context, b *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
-				t.Error("ExecStream must not be called when MODALBOX_SSH_TRANSPORT=ws")
-				return nil, errors.New("unexpected exec call")
-			},
-		}
-
-		payload := []byte("SSH-2.0-ForceWS\r\n\x00\xFF")
-		inR, inW := io.Pipe()
-		outR, outW := io.Pipe()
-		var stderr bytes.Buffer
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- RunProxy(context.Background(), "api", store, lc, nil, inR, outW, &stderr)
-		}()
-
-		go func() {
-			_, _ = inW.Write(payload)
-		}()
-
-		got := make([]byte, len(payload))
-		if _, err := io.ReadFull(outR, got); err != nil {
-			t.Fatalf("read forced WS payload failed: %v", err)
-		}
-		_ = inW.Close()
-
-		if err := <-errCh; err != nil {
-			t.Fatalf("RunProxy ForceWS failed: %v", err)
-		}
-		_ = outW.Close()
-
-		if !bytes.Equal(got, payload) {
-			t.Fatalf("forced WS payload mismatch: got %x want %x", got, payload)
-		}
-		if lc.execStreamCalls != 0 {
-			t.Fatalf("execStreamCalls = %d; want 0", lc.execStreamCalls)
-		}
-	})
-
-	t.Run("server normal closure exits cleanly while stdin remains open", func(t *testing.T) {
-		oneShotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			conn, err := websocket.Accept(w, r, nil)
-			if err != nil {
-				return
-			}
-			defer conn.CloseNow()
-			_ = conn.Write(r.Context(), websocket.MessageBinary, []byte("SSH-2.0-DONE\r\n"))
-			_ = conn.Close(websocket.StatusNormalClosure, "session ended")
-		}))
-		defer oneShotSrv.Close()
-
-		inR, inW := io.Pipe()
-		defer inW.Close()
-		var stdout, stderr bytes.Buffer
-
-		err := RunWSBridge(context.Background(), oneShotSrv.URL, "", inR, &stdout, &stderr)
-		if err != nil {
-			t.Fatalf("RunWSBridge returned error on normal server close: %v", err)
-		}
-		if stdout.String() != "SSH-2.0-DONE\r\n" {
-			t.Fatalf("stdout = %q; want SSH-2.0-DONE\\r\\n", stdout.String())
-		}
-	})
-
-	t.Run("context cancellation unblocks idle WebSocket bridge", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		inR, inW := io.Pipe()
-		defer inW.Close()
-		var stdout, stderr bytes.Buffer
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- RunWSBridge(ctx, srv.URL, token, inR, &stdout, &stderr)
-		}()
-
-		time.Sleep(25 * time.Millisecond)
-		cancel()
-
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("RunWSBridge error = %v; want context.Canceled", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("RunWSBridge hung on context cancel")
-		}
-	})
-}
-
 type nopWriteCloser struct{}
 
 func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
@@ -1374,78 +1021,8 @@ func TestRunProxyHubWebSocketSSH(t *testing.T) {
 		}
 	})
 
-	t.Run("hub mode with ForceWS dials hub WS endpoint even when lifecycle is non-nil", func(t *testing.T) {
+	t.Run("ExecStream failure in hub mode falls back to hub WS", func(t *testing.T) {
 		srv, verified := newHubWSEchoServer(t, "/prefix/api/v1/boxes/api/ssh", hubToken)
-
-		store := &fakeStore{forbidAllCalls: true, forbidAllCallsTest: t}
-		hub := &fakeHub{
-			wakeFn: func(ctx context.Context, name string) (*types.Box, error) {
-				t.Errorf("unexpected hub.WakeBox(%q) call when ForceWS dials hub directly", name)
-				return nil, errors.New("unexpected WakeBox")
-			},
-		}
-		lc := &fakeLifecycle{
-			execStreamFn: func(ctx context.Context, b *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
-				t.Error("ExecStream must not be called when ForceWS is true with HubURL")
-				return nil, errors.New("unexpected ExecStream")
-			},
-		}
-
-		payload := buildBinarySSHPayload(48*1024+99, 0x91)
-		inR, inW := io.Pipe()
-		outR, outW := io.Pipe()
-		var stderr bytes.Buffer
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- RunProxyWithOptions(
-				context.Background(),
-				"api",
-				store,
-				lc,
-				hub,
-				inR,
-				outW,
-				&stderr,
-				ProxyOptions{
-					ForceWS:  true,
-					HubURL:   srv.URL + "/prefix/",
-					HubToken: hubToken,
-				},
-			)
-		}()
-
-		go func() {
-			_, _ = inW.Write(payload)
-		}()
-
-		got := make([]byte, len(payload))
-		if _, err := io.ReadFull(outR, got); err != nil {
-			t.Fatalf("read ForceWS hub payload failed: %v", err)
-		}
-		_ = inW.Close()
-
-		if err := <-errCh; err != nil {
-			t.Fatalf("RunProxyWithOptions ForceWS hub failed: %v", err)
-		}
-		_ = outW.Close()
-
-		if !bytes.Equal(got, payload) {
-			t.Fatalf("ForceWS hub payload mismatch")
-		}
-		if bytes.Contains(got, []byte("[modalbox]")) {
-			t.Fatalf("stdout contaminated with log bytes")
-		}
-		if verified.Load() != 1 {
-			t.Fatalf("hub WS endpoint verified count = %d; want 1", verified.Load())
-		}
-		if lc.execStreamCalls != 0 || lc.ensureRunningCalls != 0 {
-			t.Fatalf("expected zero lifecycle calls, got exec=%d ensure=%d", lc.execStreamCalls, lc.ensureRunningCalls)
-		}
-	})
-
-	t.Run("ExecStream failure with FallbackWS and HubURL falls back to hub WS", func(t *testing.T) {
-		srv, verified := newHubWSEchoServer(t, "/api/v1/boxes/api/ssh", hubToken)
 
 		store := &fakeStore{forbidAllCalls: true, forbidAllCallsTest: t}
 		hub := &fakeHub{
@@ -1470,7 +1047,7 @@ func TestRunProxyHubWebSocketSSH(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- RunProxyWithOptions(
+			err := RunProxyWithOptions(
 				context.Background(),
 				"modalbox-api",
 				store,
@@ -1480,11 +1057,12 @@ func TestRunProxyHubWebSocketSSH(t *testing.T) {
 				outW,
 				&stderr,
 				ProxyOptions{
-					FallbackWS: true,
-					HubURL:     srv.URL,
-					HubToken:   hubToken,
+					HubURL:   srv.URL + "/prefix/",
+					HubToken: hubToken,
 				},
 			)
+			_ = outW.CloseWithError(err) // ends the read below if there was no fallback
+			errCh <- err
 		}()
 
 		go func() {
@@ -1508,8 +1086,88 @@ func TestRunProxyHubWebSocketSSH(t *testing.T) {
 		if verified.Load() != 1 {
 			t.Fatalf("hub WS endpoint verified count = %d; want 1", verified.Load())
 		}
-		if !strings.Contains(stderr.String(), "falling back to hub websocket") {
+		if !strings.Contains(stderr.String(), "falling back to the hub") {
 			t.Errorf("stderr = %q; want hub websocket fallback message", stderr.String())
+		}
+	})
+
+	t.Run("nil lifecycle without hub URL returns clear error without direct-tunnel fallback", func(t *testing.T) {
+		box := &types.Box{
+			Name:      "api",
+			SandboxID: "sx-notransport",
+			Status:    types.StatusRunning,
+			TunnelURL: "https://api.modal.host",
+			AuthToken: "tok",
+		}
+		store := newFakeStore(box)
+		var stdout, stderr bytes.Buffer
+
+		err := RunProxyWithOptions(context.Background(), "api", store, nil, nil, bytes.NewReader(nil), &stdout, &stderr, ProxyOptions{})
+		if err == nil || !strings.Contains(err.Error(), "no usable Modal credentials on this machine and no hub configured") {
+			t.Fatalf("expected clear error without lifecycle or hub URL, got %v", err)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("stdout must stay empty on error, got %q", stdout.String())
+		}
+	})
+
+	t.Run("server normal closure exits cleanly while stdin remains open", func(t *testing.T) {
+		oneShotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			_ = conn.Write(r.Context(), websocket.MessageBinary, []byte("SSH-2.0-DONE\r\n"))
+			_ = conn.Close(websocket.StatusNormalClosure, "session ended")
+		}))
+		defer oneShotSrv.Close()
+
+		wsURL, err := BuildHubSSHWebSocketURL(oneShotSrv.URL, "api")
+		if err != nil {
+			t.Fatalf("BuildHubSSHWebSocketURL failed: %v", err)
+		}
+
+		inR, inW := io.Pipe()
+		defer inW.Close()
+		var stdout, stderr bytes.Buffer
+
+		err = RunWSBridgeURL(context.Background(), wsURL, "", inR, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("RunWSBridgeURL returned error on normal server close: %v", err)
+		}
+		if stdout.String() != "SSH-2.0-DONE\r\n" {
+			t.Fatalf("stdout = %q; want SSH-2.0-DONE\\r\\n", stdout.String())
+		}
+	})
+
+	t.Run("context cancellation unblocks idle WebSocket bridge", func(t *testing.T) {
+		srv, _ := newHubWSEchoServer(t, "/api/v1/boxes/api/ssh", hubToken)
+		wsURL, err := BuildHubSSHWebSocketURL(srv.URL, "api")
+		if err != nil {
+			t.Fatalf("BuildHubSSHWebSocketURL failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		inR, inW := io.Pipe()
+		defer inW.Close()
+		var stdout, stderr bytes.Buffer
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- RunWSBridgeURL(ctx, wsURL, hubToken, inR, &stdout, &stderr)
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("RunWSBridgeURL error = %v; want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunWSBridgeURL hung on context cancel")
 		}
 	})
 

@@ -70,8 +70,7 @@ the box. With --all-hosts, creates in progress on other machines cannot be seen;
 an image build or a wait for a GPU can take longer than 5 minutes, so choose a
 larger --older-than there.
 
-Persistent (sx-) sandboxes cannot carry tags in Modal's Go SDK v0.12.0, so
-they are never listed here.`,
+modalbox does not tag persistent (sx-) sandboxes, so they are never listed here.`,
 		Example: `  modalbox reap
   modalbox reap --older-than 1h
   modalbox reap --yes`,
@@ -144,7 +143,7 @@ func runReap(ctx context.Context, inv core.SandboxInventory, st types.Store, app
 		Skipped:    []reapResult{},
 		Warnings:   append([]string{}, listing.Warnings...),
 		Notes: []string{
-			"Persistent (sx-) boxes cannot carry tags in Modal's Go SDK v0.12.0 and are not listed.",
+			"modalbox does not tag persistent (sx-) boxes, so they are not listed.",
 		},
 	}
 

@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/image"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 // installedScript returns the script that cmds write to path.
@@ -31,13 +33,16 @@ func installedScript(t *testing.T, cmds []string, path string) string {
 }
 
 func TestDefaultImageHasTheEmbeddedScripts(t *testing.T) {
-	for name, cmds := range map[string][]string{
-		"default": DefaultImageCommands("", ""),
-		"recipe":  modalboxLayerCommands("", "", true),
+	vm := DefaultImageLayers(types.ProfileDev, types.RuntimeVM, "", "")
+	if installedScript(t, slices.Concat(vm...), "/usr/local/bin/docker") != image.DockerLazyScript {
+		t.Error("docker is not image/docker-lazy.sh")
+	}
+	for name, layers := range map[string][][]string{
+		"VM":     vm,
+		"lite":   DefaultImageLayers(types.ProfileLite, types.RuntimeGVisor, "", ""),
+		"recipe": RecipeImageLayers("", nil),
 	} {
-		if installedScript(t, cmds, "/usr/local/bin/docker") != image.DockerLazyScript {
-			t.Errorf("%s image: docker is not image/docker-lazy.sh", name)
-		}
+		cmds := slices.Concat(layers...)
 		if installedScript(t, cmds, "/usr/local/bin/modalbox-init") != image.InitScript {
 			t.Errorf("%s image: modalbox-init is not image/init.sh", name)
 		}
@@ -56,7 +61,7 @@ func TestInstalledDockerWrapperDoesNotRunItself(t *testing.T) {
 		t.Skip("needs bash")
 	}
 	root := t.TempDir()
-	script := installedScript(t, DefaultImageCommands("", ""), "/usr/local/bin/docker")
+	script := installedScript(t, slices.Concat(DefaultImageLayers(types.ProfileDev, types.RuntimeVM, "", "")...), "/usr/local/bin/docker")
 	if !strings.Contains(script, `="/usr/local/bin/docker.real"`) {
 		t.Error("the wrapper does not know /usr/local/bin/docker.real")
 	}

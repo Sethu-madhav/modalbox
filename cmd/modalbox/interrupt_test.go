@@ -350,6 +350,34 @@ func TestRepeatedCtrlCDuringRecipePrepare(t *testing.T) {
 	}
 }
 
+// A clone without a git repository has the only copy of what its command did.
+func TestRepeatedCtrlCDuringFork(t *testing.T) {
+	requireGit(t)
+	h := newForkHarness(t, forkSourceBox("dev1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	deps, progress := h.deps(), &syncBuffer{}
+	deps.ErrOut, deps.Live = progress, &fanout.Live{}
+	pausing, release := make(chan struct{}), make(chan struct{})
+	deps.Pause = func(_ context.Context, b *types.Box) (*types.Box, error) {
+		cancel()
+		close(pausing)
+		<-release
+		return b, nil
+	}
+	quitWhile(t, pausing, progress, "dev1-f1: being paused; it has the only copy of the output", func(repeated func() (<-chan os.Signal, func()), closeAll func()) error {
+		return finishOrQuit(ctx, progress, deps.Live, repeated, func() error {
+			defer closeAll()
+			return runFork(ctx, deps, forkOptions{Source: "dev1", Count: 1, Parallel: 1, After: "rm", CollectDir: t.TempDir(), Command: []string{"/bin/sh", "-c", "echo hi > file.txt"}})
+		})
+	}, release)
+	for _, want := range []string{"modalbox pause dev1-f1", "modalbox ssh dev1-f1 tar"} {
+		if !strings.Contains(progress.String(), want) {
+			t.Errorf("leftovers lack %q:\n%s", want, progress)
+		}
+	}
+}
+
 // slowPause is a recipeFakeLifecycle whose Pause takes until release is closed.
 type slowPause struct {
 	*recipeFakeLifecycle

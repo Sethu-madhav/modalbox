@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -21,14 +20,13 @@ import (
 
 // tagFlagHelp is shared by the commands that take --tag.
 const tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for 'modalbox cost --filter KEY=VALUE'. " +
-	"Persistent (sx-) sandboxes cannot carry tags"
+	"Persistent (sx-) sandboxes are not tagged"
 
 func newUpCmd() *cobra.Command {
 	var (
 		profileName string
 		gpu         string
 		idleStr     string
-		enableT3    bool
 		secrets     []string
 		imageRef    string
 		runtimeName string
@@ -46,6 +44,8 @@ func newUpCmd() *cobra.Command {
 		Use:   "up <name>",
 		Short: "Create and start a new Modalbox devbox",
 		Long: "Creates a new Modal sandbox using the selected profile (dev, lite, or gpu), configures SSH access and optional services, and persists it in the local state database.\n\n" +
+			"A box has no open ports unless you ask for them with --port or use a recipe that lists some. " + publicTunnelNote + " " +
+			"SSH does not need a port.\n\n" +
 			"--recipe NAME|PATH brings a workload up in one command: a built-in recipe name (see `modalbox recipe ls`) or a recipe file path (use ./name for a file in the current directory). " +
 			"The recipe's image layers are built on Modal on top of the modalbox layer, its setup commands run once as dev after the box starts, and its service (if any) is started by the box's init and again after every wake. " +
 			"If setup fails or you press Ctrl-C, the box is paused ($0/hr) and kept so you can inspect it, and up exits non-zero. " +
@@ -90,7 +90,7 @@ func newUpCmd() *cobra.Command {
 				volumes = append(volumes, vm)
 			}
 
-			extraPorts, err := parsePortSpecs(portSpecs)
+			extraPorts, err := boxops.ParsePorts(portSpecs)
 			if err != nil {
 				return err
 			}
@@ -120,11 +120,6 @@ func newUpCmd() *cobra.Command {
 				profileName = string(types.ProfileGPU)
 			}
 
-			var services []string
-			if enableT3 {
-				services = append(services, "t3")
-			}
-
 			opts := types.CreateOpts{
 				Name:             name,
 				Profile:          types.ProfileName(strings.TrimSpace(profileName)),
@@ -132,7 +127,6 @@ func newUpCmd() *cobra.Command {
 				GPU:              strings.TrimSpace(gpu),
 				IdleSecs:         idleSecs,
 				ExtraPorts:       extraPorts,
-				Services:         services,
 				Secrets:          secrets,
 				Volumes:          volumes,
 				Tags:             tags,
@@ -177,7 +171,7 @@ func newUpCmd() *cobra.Command {
 			var fromBoxToSnapshot *types.Box
 			if fromRef != "" {
 				var fromImageID string
-				fromImageID, fromBoxToSnapshot, err = resolveFromSource(ctx, fromRef, st)
+				fromImageID, fromBoxToSnapshot, err = boxops.ResolveSource(ctx, fromRef, st)
 				if err != nil {
 					return err
 				}
@@ -209,12 +203,11 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&profileName, "profile", "p", string(types.ProfileDev), "Machine profile: dev (vm+docker), lite (gvisor), or gpu (gvisor+GPU)")
 	cmd.Flags().StringVar(&gpu, "gpu", "", types.GPUHelp+"; implies --profile gpu")
 	cmd.Flags().StringVar(&idleStr, "idle", "", "Idle auto-pause timeout (e.g. 30m, 10m; defaults to profile setting)")
-	cmd.Flags().BoolVar(&enableT3, "t3", false, "Enable T3 Code HTTP/WebSocket service on encrypted port 3773")
 	cmd.Flags().StringArrayVar(&secrets, "secret", nil, "Modal named secret to attach (repeatable)")
 	cmd.Flags().StringVar(&imageRef, "image", "", "Override container image ref or Modal image ID (im-...)")
 	cmd.Flags().StringVar(&runtimeName, "runtime", "", "Override sandbox runtime (vm or gvisor)")
 	cmd.Flags().StringArrayVar(&volumeSpecs, "volume", nil, "Mount a Modal Volume as <name>:</abs/mount/path> (repeatable)")
-	cmd.Flags().StringSliceVar(&portSpecs, "port", nil, "Expose extra encrypted preview port(s) (repeatable or comma-separated, e.g. --port 3000,8000)")
+	cmd.Flags().StringSliceVar(&portSpecs, "port", nil, "Expose port(s) of the box (repeatable or comma-separated, e.g. --port 3000,8000). "+publicPortHelp)
 	cmd.Flags().StringVar(&fromRef, "from", "", "Clone filesystem from an existing box name, saved snapshot ID, or Modal image ID (im-...)")
 	cmd.Flags().StringVar(&repoURL, "repo", "", "Git repository URL to clone into /home/dev/workspace")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to .env file whose variables are injected into the box")
@@ -270,7 +263,7 @@ func runUp(ctx context.Context, d upDeps, r upRequest) error {
 	}
 
 	if r.recipe != nil {
-		fmt.Fprintf(d.errOut, "Recipe %q (%s): %s\n", r.recipe.Name, r.recipe.Status, r.recipe.StatusNote)
+		fmt.Fprintln(d.errOut, r.recipe.Heading())
 		if r.recipe.Licence != "" && !r.skipSetup {
 			fmt.Fprintf(d.errOut, "Licence of recipe %q:\n%s\n", r.recipe.Name, indentLines(r.recipe.Licence, "  "))
 		}
@@ -323,17 +316,7 @@ func runUp(ctx context.Context, d upDeps, r upRequest) error {
 	return nil
 }
 
-func parsePortSpecs(specs []string) ([]int, error) { return boxops.ParsePorts(specs) }
-
-func storedSnapshotImage(box *types.Box) string { return boxops.StoredSnapshotImage(box) }
-
-func resolveFromSource(ctx context.Context, from string, st types.Store) (string, *types.Box, error) {
-	return boxops.ResolveSource(ctx, from, st)
-}
-
 func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
-	proxyURL := proxy.BoxProxyURL(box.Name, cfg)
-
 	fmt.Fprintf(out, "Box %q is ready!\n\n", box.Name)
 	fmt.Fprintf(out, "  Name:        %s\n", box.Name)
 	fmt.Fprintf(out, "  Sandbox ID:  %s\n", box.SandboxID)
@@ -355,33 +338,31 @@ func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
 		fmt.Fprintf(out, "  Repo:        %s\n", box.RepoURL)
 	}
 	fmt.Fprintf(out, "  SSH host:    %s\n", box.SSHHost())
-	fmt.Fprintf(out, "  HTTPS/WSS:   %s\n", proxyURL)
+	if box.TunnelURL != "" {
+		fmt.Fprintf(out, "  HTTPS/WSS:   %s\n", proxy.MainProxyURL(box, cfg))
+		fmt.Fprintf(out, "  Tunnel URL:  %s\n", box.TunnelURL)
+	}
 	if len(box.ExtraPorts) > 0 {
 		fmt.Fprintf(out, "  Previews:\n")
 		for _, p := range box.ExtraPorts {
-			fmt.Fprintf(out, "    :%d -> %s\n", p, proxy.BoxPortProxyURL(box.Name, p, cfg))
+			fmt.Fprintf(out, "    :%d -> %s", p, proxy.BoxPortProxyURL(box.Name, p, cfg))
+			if u := box.TunnelURLForPort(p); u != "" {
+				fmt.Fprintf(out, " (tunnel: %s)", u)
+			}
+			fmt.Fprintln(out)
 		}
 	}
-	if box.TunnelURL != "" {
-		fmt.Fprintf(out, "  Tunnel URL:  %s\n", box.TunnelURL)
+	for _, note := range portNotes(box) {
+		fmt.Fprintf(out, "  %s\n", note)
 	}
 	fmt.Fprintf(out, "\nConnect:\n")
 	fmt.Fprintf(out, "  modalbox ssh %s\n", box.Name)
-	fmt.Fprintf(out, "  modalbox pair %s\n", box.Name)
 }
 
 func formatVolumeMounts(volumes []types.VolumeMount) string {
 	parts := make([]string, 0, len(volumes))
 	for _, v := range volumes {
 		parts = append(parts, fmt.Sprintf("%s:%s", v.Name, v.MountPath))
-	}
-	return strings.Join(parts, ", ")
-}
-
-func formatPortList(ports []int) string {
-	parts := make([]string, 0, len(ports))
-	for _, p := range ports {
-		parts = append(parts, strconv.Itoa(p))
 	}
 	return strings.Join(parts, ", ")
 }

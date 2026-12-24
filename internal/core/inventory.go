@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	modal "github.com/modal-labs/modal-client/go"
@@ -18,7 +16,7 @@ import (
 )
 
 // MaxCostWindow is the longest range Modal's sandbox stats accept
-// (AppSandboxesManager.Stats in Modal Go SDK v0.12.0: "The maximum time range
+// (AppSandboxesManager.Stats in Modal Go SDK v0.12.1: "The maximum time range
 // is 7 days").
 const MaxCostWindow = 7 * 24 * time.Hour
 
@@ -249,8 +247,8 @@ func sortCostGroups(groups []CostGroup) {
 }
 
 // ListManagedSandboxes lists live (not finished) sandboxes in the modalbox app
-// that carry TagMarker, with their tags. Persistent sx- sandboxes cannot carry
-// tags in Modal Go SDK v0.12.0 and are therefore never listed.
+// that carry TagMarker, with their tags. Persistent sx- sandboxes are
+// not tagged and are therefore never listed.
 func (c *ModalClient) ListManagedSandboxes(ctx context.Context) (*SandboxListing, error) {
 	backend, err := c.ensureBackend()
 	if err != nil {
@@ -328,17 +326,13 @@ func (b *modalSDKBackend) lookupApp(ctx context.Context, appName string) (*modal
 
 // ListSandboxes lists live sandboxes in the app that carry all of tags.
 //
-// Modal Go SDK v0.12.0 routes Sandboxes.List to a single backend: the
-// SandboxListV2 RPC when the client profile has SandboxV2 set (the default
-// since 0.11.0) and SandboxList otherwise. GPU sandboxes are always V1
-// sandboxes (the SDK never creates them on V2), and the SDK's own FromName
-// falls back from a V2 lookup to a V1 lookup, so a V2 listing may not include
-// them. To be sure GPU sandboxes are seen, this lists through the client's
-// default backend and through a second client created with the SDK's
+// Since Modal Go SDK v0.12.1, listing by app goes through one RPC,
+// SandboxListPage, unless the client profile turns SandboxV2 off. That it
+// returns V1 sandboxes, which GPU ones always are, was seen but is not
+// documented. So this also lists through a second client created with the SDK's
 // documented MODAL_SANDBOX_V2=0 opt-out, and merges the two by sandbox ID.
-// Each pass pages by creation time (BeforeTimestamp) until an empty page and
-// excludes finished sandboxes (IncludeFinished=false). List yields only IDs,
-// so each sandbox's tags are read with GetTags.
+// Finished sandboxes are left out. List yields only IDs, so each sandbox's tags
+// are read with GetTags.
 func (b *modalSDKBackend) ListSandboxes(ctx context.Context, appName string, tags map[string]string) (*SandboxListing, error) {
 	app, found, err := b.lookupApp(ctx, appName)
 	if err != nil {
@@ -400,29 +394,10 @@ func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environ
 	return nil
 }
 
-// sandboxV2EnvMu serializes the brief MODAL_SANDBOX_V2 override below.
-var sandboxV2EnvMu sync.Mutex
-
 // newSandboxV1ProfileClient creates a Modal client whose profile has
-// SandboxV2 disabled. The SDK reads that flag only from MODAL_SANDBOX_V2 or
-// the unexported config type when a client is constructed, so the variable is
-// set for the duration of NewClientWithOptions and then restored.
+// SandboxV2 disabled.
 func newSandboxV1ProfileClient(params modal.ClientParams) (*modal.Client, error) {
-	sandboxV2EnvMu.Lock()
-	defer sandboxV2EnvMu.Unlock()
-	prev, had := os.LookupEnv("MODAL_SANDBOX_V2")
-	if err := os.Setenv("MODAL_SANDBOX_V2", "0"); err != nil {
-		return nil, err
-	}
-	defer func() {
-		if had {
-			_ = os.Setenv("MODAL_SANDBOX_V2", prev)
-		} else {
-			_ = os.Unsetenv("MODAL_SANDBOX_V2")
-		}
-	}()
-	p := params
-	return modal.NewClientWithOptions(&p)
+	return newSDKClient(params, map[string]string{"MODAL_SANDBOX_V2": "0"})
 }
 
 // SandboxStats calls App.Sandboxes.Stats (Modal Go SDK >= 0.11.2).

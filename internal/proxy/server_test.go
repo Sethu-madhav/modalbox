@@ -292,9 +292,6 @@ func (m *mockLifecycle) ExecCalls() int {
 func (m *mockLifecycle) RefreshStatus(_ context.Context, box *types.Box) (types.BoxStatus, error) {
 	return box.Status, nil
 }
-func (m *mockLifecycle) TunnelURL(_ context.Context, box *types.Box) (string, error) {
-	return box.TunnelURL, nil
-}
 func (m *mockLifecycle) CheckAuth(_ context.Context) error { return nil }
 
 func (m *mockLifecycle) EnsureCalls() int {
@@ -660,11 +657,12 @@ func TestProxyWakeOnRequest_InitiallyPaused(t *testing.T) {
 	defer upstream.Close()
 
 	store := newMemStore(&types.Box{
-		Name:      "gpu1",
-		SandboxID: "sb-old",
-		Status:    types.StatusPaused,
-		TunnelURL: "",
-		AuthToken: "gpu-tok",
+		Name:          "gpu1",
+		SandboxID:     "sb-old",
+		EncryptedPort: 3773,
+		Status:        types.StatusPaused,
+		TunnelURL:     "",
+		AuthToken:     "gpu-tok",
 	})
 
 	lc := &mockLifecycle{
@@ -1736,11 +1734,12 @@ func TestProxySeparatedWakeAndRetryTimeouts(t *testing.T) {
 		defer upstream.Close()
 
 		store := newMemStore(&types.Box{
-			Name:      "slowbox",
-			SandboxID: "sx-slow",
-			Status:    types.StatusPaused,
-			TunnelURL: "",
-			AuthToken: "tok",
+			Name:          "slowbox",
+			SandboxID:     "sx-slow",
+			EncryptedPort: 3773,
+			Status:        types.StatusPaused,
+			TunnelURL:     "",
+			AuthToken:     "tok",
 		})
 
 		var wakeBudget time.Duration
@@ -1970,11 +1969,11 @@ func TestBoxPortProxyURL(t *testing.T) {
 		want string
 	}{
 		{
-			name: "default port delegates to BoxProxyURL (local)",
+			name: "explicit port 3773 maps to <box>-3773 (local)",
 			box:  "app",
-			port: types.DefaultEncryptedPort,
+			port: 3773,
 			cfg:  &types.Config{ProxyAddr: "127.0.0.1:4321"},
-			want: "http://app.localhost:4321",
+			want: "http://app-3773.localhost:4321",
 		},
 		{
 			name: "zero port delegates to BoxProxyURL (tailscale)",
@@ -2164,7 +2163,7 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 			Name:          "app",
 			SandboxID:     "sx-app",
 			Status:        types.StatusRunning,
-			EncryptedPort: types.DefaultEncryptedPort,
+			EncryptedPort: 3773,
 			ExtraPorts:    []int{3000},
 			TunnelURL:     primaryUpstream.URL,
 			TunnelURLs: map[int]string{
@@ -2177,9 +2176,20 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 			Name:          "app-2026",
 			SandboxID:     "sx-app-2026",
 			Status:        types.StatusRunning,
-			EncryptedPort: types.DefaultEncryptedPort,
+			EncryptedPort: 3773,
 			TunnelURL:     app2026Upstream.URL,
 			AuthToken:     "modalbox-app2026-secret",
+		},
+		&types.Box{
+			Name:          "noprimary",
+			SandboxID:     "sx-noprimary",
+			Status:        types.StatusRunning,
+			EncryptedPort: 0,
+			ExtraPorts:    []int{3000},
+			TunnelURLs: map[int]string{
+				3000: preview3000Upstream.URL,
+			},
+			AuthToken: "modalbox-noprimary-secret",
 		},
 	)
 
@@ -2296,6 +2306,21 @@ func TestProxyMultiPortRoutingAuthAndDisambiguation(t *testing.T) {
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("unexposed path port /m/app:9999 status = %d, want 404; body=%s", rr.Code, rr.Body.String())
 	}
+
+	// 7. Box with EncryptedPort=0 and ExtraPorts=[3000] proxies :3000 without leaking box.AuthToken.
+	req = newLocalRequest(http.MethodGet, "http://noprimary-3000.localhost:4321/preview", nil)
+	req.Host = "noprimary-3000.localhost:4321"
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "preview-3000" {
+		t.Fatalf("noprimary preview port got status=%d body=%q, want 200 preview-3000", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	gotPreviewAuth, gotPreviewPath = previewAuth, previewPath
+	mu.Unlock()
+	if gotPreviewAuth != "" || gotPreviewPath != "/preview" {
+		t.Fatalf("noprimary preview upstream got auth=%q path=%q, want empty auth and /preview", gotPreviewAuth, gotPreviewPath)
+	}
 }
 
 func TestProxyMultiPortWakePausedBox(t *testing.T) {
@@ -2313,7 +2338,7 @@ func TestProxyMultiPortWakePausedBox(t *testing.T) {
 		Name:          "ml",
 		SandboxID:     "sx-ml",
 		Status:        types.StatusPaused,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		ExtraPorts:    []int{8888},
 		AuthToken:     "modalbox-internal-tok",
 	})
@@ -2385,7 +2410,7 @@ func TestProxyWebSocketExtraPreviewPort(t *testing.T) {
 		Name:          "app",
 		SandboxID:     "sx-app",
 		Status:        types.StatusRunning,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		ExtraPorts:    []int{3000},
 		TunnelURL:     "http://127.0.0.1:1", // unused primary
 		TunnelURLs: map[int]string{
@@ -2471,7 +2496,7 @@ func TestHubAPIDoesNotLeakAuthToken(t *testing.T) {
 		SandboxID:     "sx-api-1",
 		Profile:       types.ProfileDev,
 		Runtime:       types.RuntimeVM,
-		EncryptedPort: types.DefaultEncryptedPort,
+		EncryptedPort: 3773,
 		TunnelURL:     "https://api.modal.host",
 		AuthToken:     boxSecret,
 		Services:      []string{"t3"},

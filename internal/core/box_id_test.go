@@ -19,7 +19,7 @@ func TestPersistentSandboxCommandHasTheIDOfItsConfig(t *testing.T) {
 	defer client.Close()
 	seen := map[string]bool{}
 	for i, name := range []string{"b1", "b2"} {
-		box, err := client.Create(context.Background(), types.CreateOpts{Name: name, Profile: types.ProfileDev, Image: "im-src", Services: []string{"t3"}})
+		box, err := client.Create(context.Background(), types.CreateOpts{Name: name, Profile: types.ProfileDev, Image: "im-src", Services: []string{"comfyui"}})
 		if err != nil {
 			t.Fatal(err)
 		}

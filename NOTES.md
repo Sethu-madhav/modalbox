@@ -1,6 +1,6 @@
 # Notes on the Modal Go SDK and modalbox internals
 
-For people working on the code. SDK statements are about `github.com/modal-labs/modal-client/go` v0.12.0; check them again when you upgrade.
+For people working on the code. SDK statements are about `github.com/modal-labs/modal-client/go` v0.12.1; check them again when you upgrade.
 
 Each platform statement has one of these sources:
 
@@ -20,20 +20,34 @@ Each platform statement has one of these sources:
 
 **Fallback.** A workspace without access gets `PermissionDenied: Persistent Sandboxes are not available for this workspace yet.` (observed). `Create` then makes an ordinary V1 sandbox (`sb-`) with `enable_exit_snapshot`, and the box follows the snapshot lifecycle in section 4. Code outside `internal/core` should not depend on which kind it got.
 
-**What `createSandboxPersistent` rejects (SDK).** Non-zero `Timeout` and `IdleTimeout`, `Env`, `Tags`, `Name`, PTY, GPUs, memory snapshots, and ephemeral secrets (`Secret.FromMap`). Named secrets work. `SetTags` is rejected too.
+**What `createSandboxPersistent` rejects (SDK).** Non-zero `Timeout` and `IdleTimeout`, `Env`, PTY, GPUs, memory snapshots, and ephemeral secrets (`Secret.FromMap`). Named secrets work. Since v0.12.1 it accepts `Tags` and `Name`, which modalbox doesn't send yet. `SetTags` is rejected.
 
-**Session limits.** The SDK always puts a 60-minute session timeout and a 5-minute idle timeout in the definition (SDK). modalbox asks for its own limits through the experimental options `persistent_sandbox_session_idle_timeout` and `persistent_sandbox_session_timeout`. The SDK forwards them without interpreting them, so a successful create does **not** show that Modal applies them (unknown). If Modal rejects the options, the create is retried without them, and the box records the SDK's limits (300 s and 3600 s) and a warning event.
+**Create waits for the first session.** Modal answers a create before the sandbox runs. Up to v0.12.0 the SDK returned at that point, and an exec in the next few seconds failed with `SandboxPaused` (observed 2026-12-24: 5 of 6 sandboxes; all accepted one 4 s later). Every modalbox up to v0.2.0 therefore fails to create a persistent box with "bootstrap persistent sandbox". v0.12.1 waits. If that wait fails or is interrupted, `Sandboxes.Create` returns no handle for a sandbox that may be running, so `noteCreatedSandbox` records its ID from the RPC and `CreateSandbox` terminates it.
 
-**Draining.** `drain_timeout_secs` must be an `int` from 1 to 600 and defaults to 60 (SDK). modalbox sends 30. Other experimental options must be `bool` or `string`.
+**Only a wake may resume.** By default, v0.12.1 resumes a paused sandbox on every exec, snapshot and `WaitUntilReady`, so `modalbox ls` would wake every paused box. `newSDKClient` turns this off with `MODAL_SANDBOX_EXPLICIT_RESUME`, the only way besides the user's `.modal.toml` (SDK). Create clients only through it.
+
+**Pause has to wait.** `ExperimentalPause` returns when Modal has accepted the request, unless `Wait` is set. Only the wait reports that the state could not be saved (SDK).
+
+**Session limits.** The options `persistent_sandbox_session_idle_timeout` and `persistent_sandbox_session_timeout` take an `int` of seconds, which goes into the sandbox definition (SDK, since v0.12.1). Without them it is 5 minutes idle and 60 minutes per session. Before v0.12.1 the SDK always sent those two and passed the options on without interpreting them. If they are rejected, the create is retried without them, and the box records the defaults (300 s and 3600 s) and a warning event. Modal applies both (observed 2026-12-24): two boxes with 90 s idle were paused when next looked at, 3 and 8 minutes later, and a command in a sandbox with a 60 s session ended after 58 s with exit code 137.
+
+**Draining.** `drain_timeout_secs` must be an `int` from 1 to 600 and defaults to 60 (SDK). modalbox sends 30. A pause can't set another value. Other experimental options must be `bool` or `string`.
 
 **Tunnels.** URLs belong to the `sx-` object, so they stay the same across a pause and can be read without waking it (SDK).
 
-**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. It restarts the auth proxy only if its token or port changed, because a restart ends the sessions that go through it. On each resume, `modalbox-init` reads `config.env` again.
+**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. On each resume, `modalbox-init` reads `config.env` again.
 
-**Whose configuration is it?** A clone starts with the `config.env` of its source and runs with it until its own bootstrap. If PID 1 started services in that time, the source's token would open T3 and SSH in the clone. So `Create` puts a random `--box-id` into the sandbox's command and sends the same value to the bootstrap as `MODALBOX_BOX_ID`, which saves it in `config.env`. While the two differ, PID 1 starts no services. Without `--box-id` it starts them.
+**`/run` is empty on a VM** at every start (observed 2026-12-24), whatever the image has there. `/var/lock` is a link to `/run/lock`, so `init.sh` creates that first. In v0.2.0 and older it doesn't, and exits, so `dev` boxes on the VM runtime can't start as persistent sandboxes. `lite` boxes on gVisor were not affected.
 
-- We assume that a resumed sandbox gets the same command again (not observed). If it didn't, its services would start without this check, or not at all if the id were different.
+**Whose configuration is it?** A clone starts with the `config.env` of its source and runs with it until its own bootstrap. If PID 1 started services in that time, the clone would run what only its source should. With the `init.sh` of v0.2.0 and older, the source's token would also open T3 and SSH in the clone. So `Create` puts a random `--box-id` into the sandbox's command and sends the same value to the bootstrap as `MODALBOX_BOX_ID`, which saves it in `config.env`. While the two differ, PID 1 starts no services. Without `--box-id` it starts them.
+
+- A resumed sandbox gets the same command again (observed 2026-12-24).
 - `init.sh` is part of the snapshot, so a clone runs its source's version. Versions without `--box-id` have already started what was on record when the bootstrap arrives. The one in v0.1.0 also leaves a running auth proxy alone, so the clone keeps accepting the source's token and rejects its own.
+
+**Ports.** A box asks for tunnels only for the ports in `ExtraPorts`, and a tunnel URL is public: modalbox sets no `InboundCIDRAllowlist`, and an empty list allows every address (SDK). Versions up to v0.2.0 also gave every box port 3773 (`Box.EncryptedPort`), where the auth proxy in `init.sh` answered if the `t3` service was enabled. Such boxes keep the port:
+
+- A wake requests it again and sends `MODALBOX_PORT` and the box's token, which the older `init.sh` in their snapshot or on their disk needs. Without a primary port, `MODALBOX_PORT` is left out.
+- The hub adds the token only to requests for that port. Never send it to a port in `ExtraPorts`, where the user's own program would read it.
+- `EncryptedPort` is 0 for new boxes. Older binaries read 0 as 3773, so don't go back to one with the same `state.db`.
 
 **`MODALBOX_SERVICES`** has three meanings for `image/init.sh`, on every kind of sandbox:
 
@@ -129,7 +143,7 @@ Another process can take a box name, or remove a box and reuse its name. Use `Bo
 
 ### MCP server
 
-- **The end of `ServeStdio` ends its runs**, so only a client that is gone or framing that can't be followed may end it. A message over 16 MiB is skipped without being kept in memory and answered with an error. The error has no `id`, because that can be anywhere in the part that was skipped.
+- **The end of `ServeStdio` ends its runs**, so only a client that is gone may end it. Messages are lines, as the MCP stdio transport says; there is no `Content-Length` framing. A message over 16 MiB is skipped without being kept in memory and answered with an error. The error has no `id`, because that can be anywhere in the part that was skipped.
 - On every way out, `ServeStdio` first stops the runs and waits for their sandboxes, and then waits up to 5 seconds for answers that are still being written. The order matters: a client that no longer reads must not delay the first part. An answer that is finished after the server was told to stop is still sent, because it can name a new sandbox.
 - **Allowed directories.** `within` decides what `--allow-dir` covers and asks the file system (`os.SameFile`) whether two names are the same directory. Ignoring case instead would also allow a different directory on a case-sensitive macOS volume, and would miss other Unicode forms of a name. `mayBeWithin`, which keeps the home directory closed, additionally ignores case on macOS and Windows, since refusing too much does no harm there.
 
@@ -147,7 +161,7 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 **Command time limits** must be whole seconds; the SDK refuses to start an exec otherwise. `fanout.CheckTimeout` checks this before any sandbox is created.
 
-**SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. The connection itself carries only SSH bytes, so a warning about the wake, such as lost files, travels in the handshake response as `X-Modalbox-Warning` (`ssh.EncodeWarning`), and the client prints it to stderr. Older clients ignore it. If the hub refuses the handshake, the client shows the `error` from its JSON body. `auth-proxy.js` in `image/init.sh` has a similar handler at `/__modalbox/ssh` on port 3773.
+**SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. The connection itself carries only SSH bytes, so a warning about the wake, such as lost files, travels in the handshake response as `X-Modalbox-Warning` (`ssh.EncodeWarning`), and the client prints it to stderr. Older clients ignore it. If the hub refuses the handshake, the client shows the `error` from its JSON body. A client that has credentials of its own, but whose exec fails, for example because they are for another workspace, tries the hub next.
 
 ### Copying results out
 
@@ -155,9 +169,11 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 - `ExecCapture` and `ExecWithStdin` fail if stdout broke off, unless the writer is `io.Discard`. `StreamCommand`, which is for live output, only prints a note.
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
+- `run` and `fork` both copy through a `Collector` in `internal/batch/collect.go`, into `<dir>/<run id>`. A patch gets its final name with a hard link, not a rename, because a rename replaces an existing file without an error, on Windows too. On a disk without links it is copied into a file that must be new.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
+- A clone whose working directory isn't in a git repository has no patch. With `--collect` and `--after rm` it counts as a failed copy, so it is paused.
 - `RetryTransfer` tries three times. Wrap an error in `fanout.Permanent` if another try can't help, such as a full local disk.
-- The `--collect` directory is created before anything is billed, so that a wrong path costs nothing. It is removed again if the run ends before its sandboxes.
+- The `--collect` directory is created before anything is billed, so that a wrong path costs nothing. It is removed again if the run or fork ends before its sandboxes.
 - The output directory is emptied before each item, so it must not overlap `MODALBOX_INPUT` or contain an input. `Options.normalizePaths` and the recipe's validation check this.
 - If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. If there is no output directory, `Unsaved` stays unset and `--after` applies as usual.
 
@@ -182,17 +198,33 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 - One type is sent as `SandboxCreateParams.GPU` and a preference list as `GPUs`. The SDK doesn't allow both.
 - The SDK drops the control plane's `TaskInfo.gpu_type`, so the granted GPU is not exposed. For preference lists, modalbox runs `nvidia-smi` in the sandbox with a 20-second limit. If that fails, the type stays unknown and the cost estimate is an upper bound.
 - Prices in `internal/types` were copied from modal.com/pricing on 2026-12-13.
-- Whether a running exec counts as activity for a sandbox's idle timeout is unknown. The SDK's documentation doesn't say.
+- A running exec seems to count as activity for the idle timeout of a V1 (`sb-`) sandbox. With 5 minutes, a T4 sandbox running one silent `sleep 450` finished it, and one without an exec or connection was stopped within 5m48s of its last connection closing (observed once each, 2026-12-24). The SDK's documentation doesn't say. For `sx-` sandboxes it is unknown.
 
 ## 9. Images
 
-The default image is `ubuntu:24.04` plus `DefaultImageCommands`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step. `image.go` installs the embedded scripts unless it is given others.
+The default image is `ubuntu:24.04` plus `DefaultImageLayers`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step; a test compares the packages, the Go version and the `sshd` settings of the first two. `image.go` installs the embedded scripts unless it is given others.
+
+| Box | Layers |
+| :--- | :--- |
+| `lite`, `gpu` | Slim base, scripts |
+| `dev` on gVisor | Slim base, developer tools, scripts |
+| Any box on the VM runtime | Slim base, developer tools with Docker, scripts |
+
+Docker is left out on gVisor because `dockerd` doesn't work there. **The scripts, `init.sh` and `docker-lazy.sh`, are always the last layer.** Each `DockerfileCommands` call is cached as a layer of its own, so an edit to a script doesn't rebuild the packages or a recipe's CUDA extensions. Don't put anything after them.
 
 `/usr/bin/docker` is a link to the wrapper at `/usr/local/bin/docker`; the real CLI is `docker.real`. A wrapper that runs `/usr/bin/docker` runs itself for ever.
 
 A recipe image is built in this order:
 
 1. **The recipe's base**, which must be Ubuntu 22.04 or 24.04; the first step checks this and fails the build otherwise.
-2. **The portable modalbox layer.** It clears `ENTRYPOINT`, because Modal replaces only `CMD` and an entrypoint in the base would wrap `modalbox-init`. It keeps the base image's `PATH` and picks the Docker apt suite from `/etc/os-release`.
+2. **The slim base in its portable form.** It clears `ENTRYPOINT`, because Modal replaces only `CMD` and an entrypoint in the base would wrap `modalbox-init`, and it keeps the base image's `PATH`. It has no compiler and no Node.js, so a recipe installs what it needs.
 3. **The recipe's commands**, one `DockerfileCommands` call each, so that each is cached as its own layer. Only `RUN`, `ENV` and `WORKDIR` are allowed. Modal ignores `USER` and builds as root.
 4. **Environment capture** into `/etc/profile.d/00-modalbox-image-env.sh`. SSH logins and `sudo` don't inherit the container's `ENV`, so without this a CUDA image's `PATH` and `LD_LIBRARY_PATH` would be missing.
+5. **`init.sh`.**
+
+**SSH host keys** are not in the image, because every box built from it would share them. `init.sh` makes them on the first start. PID 1 and `--bootstrap` can do that at the same time, so the ed25519 key is made under another name and hard-linked into place, which only one of them can do. PID 1 alone makes the other types, last, because an RSA key can take seconds.
+
+- A snapshot keeps the keys, so a woken box, a clone and a box made with `--from` have the key of their source. `known_hosts` has one entry per box name, so that causes no warning.
+- A new box under an old name has a new key, and `accept-new` refuses a changed one. `boxops.PersistCreated` and `Forget` therefore drop the name from `known_hosts`. That reaches only this machine: a hub client that connected to the earlier box has to remove the entry itself.
+
+**Older versions of `init.sh`** are in snapshots and on the disks of persistent boxes, and never get replaced. `image/testdata/init-v0.2.0.sh` is the last one with the auth proxy. `image/compat_test.go` runs it with what this version sends, and runs the current script on a filesystem that it left behind.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -578,60 +579,78 @@ func TestCoalescingWriterBackpressureBoundsMemory(t *testing.T) {
 	}
 }
 
-// TestCoalescingWriterSimulatedUpload reproduces the shape of the README's
-// SFTP upload: 32 KiB reads pushed into a stdin whose every Write is one
-// awaited round trip. It prints before/after throughput.
-func TestCoalescingWriterSimulatedUpload(t *testing.T) {
+// gatedStdin lets each Write through only when the test says so.
+type gatedStdin struct {
+	entered chan int      // the size of each Write, when it starts
+	release chan struct{} // one receive ends one Write
+	got     bytes.Buffer
+}
+
+func (g *gatedStdin) Write(p []byte) (int, error) {
+	g.entered <- len(p)
+	<-g.release
+	return g.got.Write(p)
+}
+func (g *gatedStdin) Close() error { return nil }
+
+// An SFTP upload arrives in reads of 32 KiB, and every Write to exec stdin is a
+// round trip. What arrives during one goes out in the next, so the upload needs
+// about one round trip for each full chunk instead of one for each read.
+func TestCoalescingWriterUploadNeedsFewWrites(t *testing.T) {
 	const (
-		rtt  = 5 * time.Millisecond
-		size = 2 * 1024 * 1024
+		read   = 32 * 1024
+		chunks = 8
+		size   = read + chunks*DefaultExecStdinChunk
 	)
 	want := payload(size, 9)
+	dst := &gatedStdin{entered: make(chan int), release: make(chan struct{})}
+	w := NewCoalescingWriter(dst, DefaultExecStdinChunk)
+	accepted := 0
+	// fill writes until the buffer is full or everything is written.
+	fill := func() {
+		for accepted < size && w.Buffered() < DefaultExecStdinChunk {
+			n, err := w.Write(want[accepted : accepted+read])
+			if err != nil {
+				t.Fatal(err)
+			}
+			accepted += n
+		}
+	}
 
-	direct := &slowStdin{latency: rtt}
-	start := time.Now()
-	if err := pump(direct, bytes.NewReader(want)); err != nil {
+	// The first read goes out alone and at once.
+	if _, err := w.Write(want[:read]); err != nil {
 		t.Fatal(err)
 	}
-	_ = direct.Close()
-	directDur := time.Since(start)
-
-	coalesced := &slowStdin{latency: rtt}
-	w := NewCoalescingWriter(coalesced, DefaultExecStdinChunk)
-	start = time.Now()
-	if err := pump(w, bytes.NewReader(want)); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	coalescedDur := time.Since(start)
-
-	gotDirect, _, _ := direct.snapshot()
-	gotCoalesced, _, _ := coalesced.snapshot()
-	if !bytes.Equal(gotDirect, want) || !bytes.Equal(gotCoalesced, want) {
-		t.Fatal("payload mismatch")
-	}
-
-	mib := float64(size) / (1 << 20)
-	t.Logf("simulated %v per stdin Write, %d KiB payload in 32 KiB reads:", rtt, size/1024)
-	t.Logf("  direct:    %3d writes, %8v, %6.2f MiB/s", direct.writes.Load(), directDur.Round(time.Millisecond), mib/directDur.Seconds())
-	t.Logf("  coalesced: %3d writes, %8v, %6.2f MiB/s", coalesced.writes.Load(), coalescedDur.Round(time.Millisecond), mib/coalescedDur.Seconds())
-	for _, r := range []time.Duration{16 * time.Millisecond, 32 * time.Millisecond, 40 * time.Millisecond} {
-		t.Logf("  model at %v per write: 32 KiB -> %.2f MiB/s, %d KiB -> %.2f MiB/s",
-			r, 32.0/1024/r.Seconds(), DefaultExecStdinChunk/1024, float64(DefaultExecStdinChunk)/(1<<20)/r.Seconds())
+	accepted = read
+	sizes := []int{<-dst.entered}
+	closed := make(chan error, 1)
+	for open, closing := true, false; open; {
+		fill() // during the Write in flight
+		if accepted == size && !closing {
+			closing = true
+			go func() { closed <- w.Close() }()
+		}
+		dst.release <- struct{}{}
+		select {
+		case n := <-dst.entered:
+			sizes = append(sizes, n)
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+			open = false
+		}
 	}
 
-	if want := int32(size / (32 * 1024)); direct.writes.Load() != want {
-		t.Fatalf("direct writes = %d, want %d", direct.writes.Load(), want)
+	wantSizes := []int{read}
+	for range chunks {
+		wantSizes = append(wantSizes, DefaultExecStdinChunk)
 	}
-	// The first 32 KiB goes out alone; after that each write carries a full
-	// chunk, so the count is about size/chunk plus a couple of partial ones.
-	if max := int32(size/DefaultExecStdinChunk + 3); coalesced.writes.Load() > max {
-		t.Fatalf("coalesced writes = %d, want <= %d", coalesced.writes.Load(), max)
+	if !slices.Equal(sizes, wantSizes) {
+		t.Errorf("sizes of the writes = %v, want %v", sizes, wantSizes)
 	}
-	if coalescedDur*3 > directDur {
-		t.Fatalf("coalesced upload took %v vs %v direct; want at least 3x faster", coalescedDur, directDur)
+	if !bytes.Equal(dst.got.Bytes(), want) {
+		t.Error("the bytes that arrived differ")
 	}
 }
 

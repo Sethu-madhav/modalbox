@@ -14,7 +14,7 @@ import (
 const (
 	// DefaultExecStdinChunk is the largest single Write a CoalescingWriter
 	// issues to Modal exec stdin by default. It matches the message size the
-	// Modal Go SDK v0.12.0 itself sends to the same Task Command Router when it
+	// Modal Go SDK v0.12.1 itself sends to the same Task Command Router when it
 	// streams stdin (streamingStdinChunkSize in task_command_router_client.go).
 	// The router's limit for the unary TaskExecStdinWrite that exec stdin uses
 	// is not documented; this keeps to the size the SDK already relies on.

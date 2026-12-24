@@ -14,7 +14,7 @@ import (
 
 // sandboxOwners are the commands that have to end or record sandboxes they
 // started before they exit. mcp does the same for itself, see serveMCP.
-var sandboxOwners = []string{"run", "fork", "recipe prepare", "up", "wake", "bench"}
+var sandboxOwners = []string{"run", "fork", "recipe prepare", "up", "wake"}
 
 // stopOwnersOnHangup makes the sandboxOwners below root react to a closed
 // terminal, or to the end of the command their output is piped to, as they do to

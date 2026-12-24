@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -188,6 +190,32 @@ func TestSaveWokenKeepsASnapshotSavedMeanwhile(t *testing.T) {
 	}
 	if got, err := st.GetBox(ctx, "b"); err != nil || got.SandboxID != "sb-2" {
 		t.Errorf("record = %+v, %v", got, err)
+	}
+}
+
+// Every box has its own SSH host key. If a box of this name was removed on
+// another machine, the key of that one is still in known_hosts here.
+func TestPersistCreatedForgetsTheHostKeyOfAnEarlierBox(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MODALBOX_DIR", dir)
+	knownHosts := filepath.Join(dir, "known_hosts")
+	const other = "modalbox-other ssh-ed25519 AAAAother\n"
+	if err := os.WriteFile(knownHosts, []byte("modalbox-b ssh-ed25519 AAAAold\n"+other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	box := &types.Box{Name: "b", SandboxID: "sb-1", AuthToken: "1", Status: types.StatusRunning}
+	var errOut strings.Builder
+	if err := PersistCreated(context.Background(), st, &fakeTerminate{}, box, "", &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(knownHosts); err != nil || string(got) != other {
+		t.Errorf("known_hosts = %q, %v; want only %q", got, err, other)
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -15,15 +16,13 @@ import (
 )
 
 func newSSHProxyCmd() *cobra.Command {
-	var (
-		verbose bool
-		forceWS bool
-	)
+	var verbose, oldWS bool
 
 	cmd := &cobra.Command{
 		Use:           "ssh-proxy <host>",
 		Short:         "Internal OpenSSH ProxyCommand transport handler",
 		Long:          "Streams raw SSH/SFTP bytes between OpenSSH stdin/stdout and a Modalbox sandbox (auto-waking paused boxes). Never writes non-protocol bytes to stdout.",
+		Hidden:        true,
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -31,7 +30,7 @@ func newSSHProxyCmd() *cobra.Command {
 			ctx := cmd.Context()
 			host := args[0]
 
-			// Opt-in phase tracing for `modalbox bench`. OpenSSH SIGHUPs its
+			// Opt-in phase tracing for `modalbox-bench`. OpenSSH SIGHUPs its
 			// ProxyCommand when the client exits, so the trace is flushed at the
 			// first remote byte; the deferred flush only covers paths that never
 			// get there. Trace errors are ignored and nothing touches stdout/stderr.
@@ -59,6 +58,10 @@ func newSSHProxyCmd() *cobra.Command {
 				defer func() { flushTrace(retErr) }()
 			}
 
+			if oldWS {
+				fmt.Fprintln(os.Stderr, "[modalbox] ssh-proxy --ws has no effect any more; remove it from the ProxyCommand in your SSH config")
+			}
+
 			cfg, err := types.LoadConfig()
 			if err != nil {
 				return err
@@ -83,8 +86,8 @@ func newSSHProxyCmd() *cobra.Command {
 			}
 
 			// Create ModalClient only when local credentials are present; on secondary
-			// devices without Modal credentials, lifecycle stays nil so RunProxyWithOptions
-			// seamlessly falls back to the WebSocket bridge via the hub.
+			// devices without Modal credentials, lifecycle stays nil and RunProxyWithOptions
+			// connects through the hub.
 			if _, credErr := core.ResolveCredentials(cfg); credErr == nil {
 				mc, mcErr := newLifecycleClient(cfg, storeIface)
 				if mcErr == nil {
@@ -94,13 +97,10 @@ func newSSHProxyCmd() *cobra.Command {
 			}
 
 			envVerbose := isEnvTruthy("MODALBOX_VERBOSE")
-			envTransport := strings.ToLower(strings.TrimSpace(os.Getenv("MODALBOX_SSH_TRANSPORT")))
 			opts := ssh.ProxyOptions{
-				Verbose:    verbose || envVerbose,
-				FallbackWS: hub != nil || forceWS || envTransport == "ws" || envTransport == "fallback",
-				ForceWS:    forceWS || envTransport == "ws",
-				HubURL:     cfg.HubURL,
-				HubToken:   cfg.HubToken,
+				Verbose:  verbose || envVerbose,
+				HubURL:   cfg.HubURL,
+				HubToken: cfg.HubToken,
 			}
 			if flushTrace != nil {
 				opts.OnFirstByte = func() { flushTrace(nil) }
@@ -122,7 +122,10 @@ func newSSHProxyCmd() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Forward remote sshd stderr diagnostics to local stderr")
-	cmd.Flags().BoolVar(&forceWS, "ws", false, "Force WebSocket-to-SSH bridge transport instead of direct Modal exec stream")
+	// `modalbox init` never wrote --ws, but a ProxyCommand edited by hand can
+	// have it, and an unknown flag would lock its owner out of every box.
+	cmd.Flags().BoolVar(&oldWS, "ws", false, "Ignored")
+	_ = cmd.Flags().MarkHidden("ws")
 
 	return cmd
 }

@@ -142,10 +142,7 @@ func TestParseValidatesValuesLikeFlags(t *testing.T) {
 		name, src, want string
 	}{
 		{"bad name", strings.Replace(minimalRecipe, `"demo"`, `"Demo_1"`, 1), "name"},
-		{"reserved name", strings.Replace(minimalRecipe, `"demo"`, `"t3"`, 1), "reserved"},
-		{"no description", strings.Replace(minimalRecipe, `"a demo"`, `""`, 1), "description"},
 		{"bad status", strings.Replace(minimalRecipe, `"untested"`, `"works"`, 1), "status"},
-		{"no note", strings.Replace(minimalRecipe, `"never run"`, `" "`, 1), "status_note"},
 		{"unsupported gpu", minimalRecipe + "[box]\nprofile = \"gpu\"\ngpu = [\"L4\", \"RTX9090\"]\n", `gpu "RTX9090"`},
 		{"duplicate gpu", minimalRecipe + "[box]\nprofile = \"gpu\"\ngpu = [\"L4\", \"l4\"]\n", "listed twice"},
 		{"gpu needs gpu profile", minimalRecipe + "[box]\ngpu = [\"L4\"]\n", "only allowed with --profile gpu"},
@@ -154,7 +151,6 @@ func TestParseValidatesValuesLikeFlags(t *testing.T) {
 		{"bad idle", minimalRecipe + "[box]\nidle = \"soon\"\n", "box.idle"},
 		{"bad runtime", minimalRecipe + "[box]\nruntime = \"kvm\"\n", "runtime"},
 		{"port range", minimalRecipe + "[box]\nports = [70000]\n", "box.ports"},
-		{"own port", minimalRecipe + "[box]\nports = [3773]\n", "3773"},
 		{"bad volume", minimalRecipe + "[box]\nvolumes = [\"models\"]\n", "box.volumes"},
 		{"reserved mount", minimalRecipe + "[box]\nvolumes = [\"m:/usr\"]\n", "reserved"},
 		{"reserved env", minimalRecipe + "[env]\nMODALBOX_PORT = \"1\"\n", "MODALBOX_"},
@@ -217,5 +213,47 @@ func TestLoadResolvesBuiltinsAndFiles(t *testing.T) {
 	}
 	if _, err := Load(""); err == nil {
 		t.Fatal("empty ref loaded")
+	}
+}
+
+// Status and description are for the list of built-in recipes.
+func TestOnlyBuiltinRecipesMustDescribeThemselves(t *testing.T) {
+	r, err := Parse([]byte("name = \"my-job\"\n"), "my-job.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Heading(); got != `Recipe "my-job"` {
+		t.Errorf("heading = %s", got)
+	}
+
+	builtin := minimalRecipe + "licence = \"MIT\"\n"
+	for missing, src := range map[string]string{
+		"":              builtin,
+		"declares name": strings.Replace(builtin, `"demo"`, `"other"`, 1),
+		"description":   strings.Replace(builtin, `"a demo"`, `" "`, 1),
+		"status":        strings.Replace(builtin, `"untested"`, `""`, 1),
+		"status_note":   strings.Replace(builtin, `"never run"`, `" "`, 1),
+		"licence":       minimalRecipe,
+	} {
+		r, err := Parse([]byte(src), "builtin:demo")
+		if err != nil {
+			t.Fatalf("%s: %v", missing, err)
+		}
+		err = r.validateBuiltin("demo")
+		if missing == "" && err != nil || missing != "" && (err == nil || !strings.Contains(err.Error(), missing)) {
+			t.Errorf("without %q: err = %v", missing, err)
+		}
+	}
+}
+
+func TestHeading(t *testing.T) {
+	for want, r := range map[string]Recipe{
+		`Recipe "a" (untested): not run`: {Name: "a", Status: "untested", StatusNote: "not run"},
+		`Recipe "a" (validated)`:         {Name: "a", Status: "validated"},
+		`Recipe "a": slow`:               {Name: "a", StatusNote: " slow "},
+	} {
+		if got := r.Heading(); got != want {
+			t.Errorf("heading = %s, want %s", got, want)
+		}
 	}
 }

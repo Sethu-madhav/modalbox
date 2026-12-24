@@ -204,9 +204,44 @@ func TestBoxPortsAndTunnelLookup(t *testing.T) {
 		t.Fatalf("TunnelURLForPort(9999) = %q, want empty", got)
 	}
 
-	bFallback := &Box{Name: "legacy", TunnelURL: "https://legacy.modal.host"}
-	if got := bFallback.TunnelURLForPort(DefaultEncryptedPort); got != "https://legacy.modal.host" {
-		t.Fatalf("legacy TunnelURLForPort = %q", got)
+	bFallback := &Box{Name: "legacy", EncryptedPort: 3773, TunnelURL: "https://legacy.modal.host"}
+	if got := bFallback.TunnelURLForPort(3773); got != "https://legacy.modal.host" {
+		t.Fatalf("legacy TunnelURLForPort(3773) = %q", got)
+	}
+	if got := bFallback.TunnelURLForPort(0); got != "https://legacy.modal.host" {
+		t.Fatalf("legacy TunnelURLForPort(0) = %q", got)
+	}
+
+	// Box with no ports at all must not default to 3773.
+	bNoPorts := &Box{Name: "plain"}
+	if ports := bNoPorts.AllPorts(); ports != nil {
+		t.Fatalf("bNoPorts.AllPorts() = %v, want nil", ports)
+	}
+	if bNoPorts.HasPort(3773) {
+		t.Fatalf("bNoPorts.HasPort(3773) = true, want false")
+	}
+	if got := bNoPorts.TunnelURLForPort(3773); got != "" {
+		t.Fatalf("bNoPorts.TunnelURLForPort(3773) = %q, want empty", got)
+	}
+
+	// Box with only ExtraPorts (EncryptedPort == 0).
+	bExtrasOnly := &Box{
+		Name:       "preview",
+		ExtraPorts: []int{8000, 3000, 3000},
+		TunnelURLs: map[int]string{
+			3000: "https://preview-3000.modal.host",
+			8000: "https://preview-8000.modal.host",
+		},
+	}
+	extraPorts := bExtrasOnly.AllPorts()
+	if len(extraPorts) != 2 || extraPorts[0] != 3000 || extraPorts[1] != 8000 {
+		t.Fatalf("bExtrasOnly.AllPorts() = %v, want [3000 8000]", extraPorts)
+	}
+	if got := bExtrasOnly.TunnelURLForPort(3000); got != "https://preview-3000.modal.host" {
+		t.Fatalf("bExtrasOnly.TunnelURLForPort(3000) = %q", got)
+	}
+	if got := bExtrasOnly.TunnelURLForPort(0); got != "" {
+		t.Fatalf("bExtrasOnly.TunnelURLForPort(0) = %q, want empty", got)
 	}
 }
 

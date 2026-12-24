@@ -21,24 +21,16 @@ func TestReadMessage(t *testing.T) {
 	const limit = 100
 	full, over := strings.Repeat("x", limit), strings.Repeat("y", limit+1)
 	long := strings.Repeat("z", 5000) // several buffers
-	header := "x-pad: " + strings.Repeat("h", maxHeaderLineBytes)
 	for name, tc := range map[string]struct {
 		in   string
 		want []string // "!" for a skipped message
-		err  error    // that ends the input; nil for any
 	}{
-		"lines":                    {"a\n\n  \r\nb\r\n", []string{"a", "b"}, io.EOF},
-		"no newline at the end":    {"a\nb", []string{"a", "b"}, io.EOF},
-		"longest":                  {full + "\n" + full + "\r\n" + full, []string{full, full, full}, io.EOF},
-		"one byte too long":        {over + "\na\n", []string{"!", "a"}, io.EOF},
-		"far too long":             {long + "\r\na\n" + long + "\n", []string{"!", "a", "!"}, io.EOF},
-		"too long without newline": {"a\n" + long, []string{"a", "!"}, io.EOF},
-		"framed":                   {"Content-Length: 3\r\nX: y\r\n\r\na\nbCONTENT-LENGTH:1\n\nc", []string{"a\nb", "c"}, io.EOF},
-		"framed, too long":         {fmt.Sprintf("Content-Length: %d\r\n\r\n%sa\n", len(long), long), []string{"!", "a"}, io.EOF},
-		"framed, long header line": {"Content-Length: 1\n" + header + "\n\nab\n", []string{"a", "b"}, io.EOF},
-		"framed, cut off":          {"Content-Length: 5\n\nab", nil, io.ErrUnexpectedEOF},
-		"bad length":               {"Content-Length: -1\n\nab", nil, nil},
-		"length that overflows":    {"Content-Length: 99999999999999999999\n\nab", nil, nil},
+		"lines":                    {"a\n\n  \r\nb\r\n", []string{"a", "b"}},
+		"no newline at the end":    {"a\nb", []string{"a", "b"}},
+		"longest":                  {full + "\n" + full + "\r\n" + full, []string{full, full, full}},
+		"one byte too long":        {over + "\na\n", []string{"!", "a"}},
+		"far too long":             {long + "\r\na\n" + long + "\n", []string{"!", "a", "!"}},
+		"too long without newline": {"a\n" + long, []string{"a", "!"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			br := bufio.NewReaderSize(strings.NewReader(tc.in), 64)
@@ -50,8 +42,8 @@ func TestReadMessage(t *testing.T) {
 					continue
 				}
 				if err != nil {
-					if tc.err != nil && !errors.Is(err, tc.err) {
-						t.Errorf("ended with %v, want %v", err, tc.err)
+					if !errors.Is(err, io.EOF) {
+						t.Errorf("ended with %v", err)
 					}
 					break
 				}
@@ -81,17 +73,15 @@ func (e *endless) Read(p []byte) (int, error) {
 
 func TestReadMessageBoundsMemory(t *testing.T) {
 	const limit, size = 64 << 10, 256 << 20
-	for name, prefix := range map[string]string{"line": "", "framed": fmt.Sprintf("Content-Length: %d\n\n", size)} {
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		_, err := readMessage(bufio.NewReader(io.MultiReader(strings.NewReader(prefix), &endless{n: size})), limit)
-		runtime.ReadMemStats(&after)
-		if !errors.Is(err, errMessageTooLarge) {
-			t.Errorf("%s: %v", name, err)
-		}
-		if used := after.TotalAlloc - before.TotalAlloc; used > 16*limit {
-			t.Errorf("%s: allocated %d bytes for a message over the limit of %d", name, used, limit)
-		}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := readMessage(bufio.NewReader(&endless{n: size}), limit)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, errMessageTooLarge) {
+		t.Error(err)
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 16*limit {
+		t.Errorf("allocated %d bytes for a message over the limit of %d", used, limit)
 	}
 }
 

@@ -124,19 +124,7 @@ func (res *Result) problems() []string {
 		if s.Retired != "" {
 			problems = append(problems, fmt.Sprintf("%s: stopped taking items (%s)", s.Name, s.Retired))
 		}
-		if s.CollectError != "" {
-			problems = append(problems, fmt.Sprintf("%s: collect failed (%s)", s.Name, s.CollectError))
-		}
-		if s.Unsaved != nil {
-			problems = append(problems, s.Unsaved.Problem(s.Member))
-		} else if s.LostOutput != nil {
-			problems = append(problems, s.LostOutput.LostProblem(s.Member))
-		}
-		if s.AfterError != "" && s.Unsaved != nil {
-			problems = append(problems, fmt.Sprintf("%s: pausing it failed (%s)", s.Name, s.AfterError))
-		} else if s.AfterError != "" {
-			problems = append(problems, fmt.Sprintf("%s: --after %s failed (%s)", s.Name, res.After, s.AfterError))
-		}
+		problems = appendMemberAfterProblems(problems, s.Member, s.CollectError, res.After)
 	}
 	for _, it := range res.Items {
 		switch it.Status {
@@ -154,6 +142,25 @@ func (res *Result) problems() []string {
 		if it.CollectError != "" {
 			problems = append(problems, fmt.Sprintf("item #%d: collect failed (%s)", it.Index, it.CollectError))
 		}
+	}
+	return problems
+}
+
+// appendMemberAfterProblems adds what went wrong with a sandbox after its
+// command: collecting its output and applying --after.
+func appendMemberAfterProblems(problems []string, m *fanout.Member, collectErr, after string) []string {
+	if collectErr != "" {
+		problems = append(problems, fmt.Sprintf("%s: collect failed (%s)", m.Name, collectErr))
+	}
+	if m.Unsaved != nil {
+		problems = append(problems, m.Unsaved.Problem(m))
+	} else if m.LostOutput != nil {
+		problems = append(problems, m.LostOutput.LostProblem(m))
+	}
+	if m.AfterError != "" && m.Unsaved != nil {
+		problems = append(problems, fmt.Sprintf("%s: pausing it failed (%s)", m.Name, m.AfterError))
+	} else if m.AfterError != "" {
+		problems = append(problems, fmt.Sprintf("%s: --after %s failed (%s)", m.Name, after, m.AfterError))
 	}
 	return problems
 }

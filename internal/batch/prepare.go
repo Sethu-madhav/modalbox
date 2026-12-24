@@ -130,7 +130,7 @@ func Prepare(ctx context.Context, deps Deps, opts Options) (*Prepared, error) {
 		return nil, invalid("run id %q must be 1-12 lowercase letters or digits", runID)
 	}
 	console := fanout.NewConsole(deps.Out, deps.ErrOut, opts.JSON)
-	console.Progressf("Recipe %q (%s): %s", opts.recipe.Name, opts.recipe.Status, opts.recipe.StatusNote)
+	console.Progressf("%s", opts.recipe.Heading())
 	for _, n := range types.GPUNotes(opts.GPU) {
 		console.Progressf("Note: %s.", n)
 	}
@@ -249,11 +249,12 @@ func prepareCreateOpts(ctx context.Context, deps Deps, opts *Options) (types.Cre
 }
 
 // snapshotKey hashes everything that decides what setup leaves on disk: the
-// machine type, the starting image, the setup commands, the service that setup
-// installs, the recipe's env as it will be seen, the Volumes (setup may put
-// weights there), and the workspace the image lives in.
+// machine type, the starting image, the setup commands, the recipe's env as it
+// will be seen, the Volumes (setup may put weights there), and the workspace the
+// image lives in.
 //
-// Left out on purpose: the batch section, description, licence, ports, idle time and
+// Left out on purpose: the service, which setup installs too but which no batch
+// sandbox starts; the batch section, description, licence, ports, idle time and
 // GPU list of the recipe, so editing those does not cost another setup; and
 // --secret, --gpu and --env-file keys the recipe does not define, which setup
 // can see but which normally do not change what it installs.
@@ -272,10 +273,6 @@ func snapshotKey(opts *Options, c types.CreateOpts, workspace string) string {
 	if c.ImageBuild.IsSet() {
 		image = ""
 	}
-	service := ""
-	if r.Service != nil {
-		service = fmt.Sprintf("%q", []string{r.Service.Command, r.Service.Workdir})
-	}
 	data, err := json.Marshal(struct {
 		Format     int
 		Name       string
@@ -284,13 +281,12 @@ func snapshotKey(opts *Options, c types.CreateOpts, workspace string) string {
 		Image      string
 		ImageBuild types.ImageBuild
 		Setup      []string
-		Service    string
 		Env        map[string]string
 		Volumes    []string
 		Secrets    []string
 		App        string
 		Workspace  string
-	}{snapshotFormat, r.Name, c.Profile, c.Runtime, image, c.ImageBuild, r.Setup.Commands, service, env, volumes, r.Box.Secrets, c.AppName, workspace})
+	}{snapshotFormat, r.Name, c.Profile, c.Runtime, image, c.ImageBuild, r.Setup.Commands, env, volumes, r.Box.Secrets, c.AppName, workspace})
 	if err != nil {
 		panic(err) // strings, ints and maps of strings always marshal
 	}
