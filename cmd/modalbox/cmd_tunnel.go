@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"os/exec"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -50,9 +51,14 @@ Examples:
 				return err
 			}
 
+			sshBin, err := exec.LookPath("ssh")
+			if err != nil {
+				return fmt.Errorf("ssh binary not found on PATH: %w", err)
+			}
+
 			sshArgs := buildTunnelSSHArgs(name, bind, ports)
 			_, _ = fmt.Fprint(cmd.OutOrStdout(), formatTunnelBanner(name, bind, ports))
-			return runSSH(cmd, sshArgs)
+			return runSSHBin(cmd, sshBin, sshArgs)
 		},
 	}
 

@@ -347,3 +347,21 @@ func TestTunnelAndSSHRegistrationAndHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestTunnelMissingSSHPrintsNoBanner(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+
+	c := newRootCmd()
+	var stdout, stderr bytes.Buffer
+	c.SetOut(&stdout)
+	c.SetErr(&stderr)
+	c.SetArgs([]string{"tunnel", "studio", "8188"})
+
+	err := c.Execute()
+	if err == nil || !strings.Contains(err.Error(), "ssh binary not found on PATH") {
+		t.Fatalf("expected ssh not found error, got: %v", err)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("expected no forwarding banner on stdout when ssh is missing, got: %q", stdout.String())
+	}
+}

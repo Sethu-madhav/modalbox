@@ -822,6 +822,7 @@ func codexNotCarriedOver(entry map[string]any) []string {
 		val := entry[key]
 		switch {
 		case key == "command" || key == "args":
+		case key == "type" && val == "stdio":
 		case isEmptyTOMLValue(val):
 		case key == "env":
 			if env, ok := val.(map[string]any); ok {

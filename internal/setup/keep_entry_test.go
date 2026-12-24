@@ -304,6 +304,25 @@ url = "https://example.com/mcp"
 		t.Errorf("url entry: %v, warned %q", err, warned)
 	}
 
+	// Explicit type = "stdio" does not emit a spurious `loses type` warning when
+	// replacing command/args (e.g. updating --allow-dir), whereas non-stdio type does.
+	write(`[mcp_servers.modalbox]
+type = "stdio"
+command = "/old/modalbox"
+args = ["mcp"]
+`)
+	if _, err := run(true); err != nil || len(warned) != 0 {
+		t.Errorf("stdio type entry should not warn: err=%v, warned=%q", err, warned)
+	}
+	write(`[mcp_servers.modalbox]
+type = "http"
+command = "/new/modalbox"
+args = ["mcp"]
+`)
+	if _, err := run(true); err != nil || len(warned) != 1 || !strings.Contains(warned[0], "loses type.") {
+		t.Errorf("non-stdio type entry should warn: err=%v, warned=%q", err, warned)
+	}
+
 	// Unreadable/malformed config.toml warns lostUnread before invoking CLI.
 	write("[[broken toml\n")
 	if _, err := run(false); err != nil || len(warned) != 1 || !strings.Contains(warned[0], lostUnread) || strings.Join(calls, ",") != "warn,add,/new/modalbox mcp" {

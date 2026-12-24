@@ -65,7 +65,10 @@ func runSSH(cmd *cobra.Command, sshArgs []string) error {
 	if err != nil {
 		return fmt.Errorf("ssh binary not found on PATH: %w", err)
 	}
+	return runSSHBin(cmd, sshBin, sshArgs)
+}
 
+func runSSHBin(cmd *cobra.Command, sshBin string, sshArgs []string) error {
 	// When attached directly to OS stdio on Unix, exec ssh directly so TTY
 	// signals (Ctrl-C, SIGWINCH, job control) are handled natively. On
 	// platforms without execve (e.g. Windows), fall through to exec.CommandContext.
