@@ -180,19 +180,30 @@ type terminateCall struct {
 	hasRecorder bool
 }
 
+// deleteImageCall records what DeleteImage saw.
+type deleteImageCall struct {
+	imageID     string
+	ctxErr      error
+	hasDeadline bool
+}
+
+var _ types.ImageDeleter = (*fakeLifecycle)(nil)
+
 // fakeLifecycle is a types.LifecycleClient that records sub-phases into the
 // context recorder like the real client.
 type fakeLifecycle struct {
-	mu           sync.Mutex
-	log          *eventLog
-	sandboxPfx   string // "sx-" (persistent) or "sb-" (snapshot)
-	created      int
-	authErr      error
-	createErr    error // returned together with a box (a half-created sandbox)
-	pauseErr     error
-	onPause      func() // runs when Pause is called
-	terminateErr error
-	terminates   []terminateCall
+	mu             sync.Mutex
+	log            *eventLog
+	sandboxPfx     string // "sx-" (persistent) or "sb-" (snapshot)
+	created        int
+	authErr        error
+	createErr      error // returned together with a box (a half-created sandbox)
+	pauseErr       error
+	onPause        func() // runs when Pause is called
+	terminateErr   error
+	deleteImageErr error
+	terminates     []terminateCall
+	deletedImages  []deleteImageCall
 }
 
 func newFakeLifecycle(log *eventLog) *fakeLifecycle {
@@ -243,6 +254,9 @@ func (f *fakeLifecycle) Pause(ctx context.Context, box *types.Box) (*types.Box, 
 	}
 	out := cloneBox(box)
 	out.Status = types.StatusPaused
+	if !out.IsPersistent() {
+		out.SnapshotImageID = "im-pause-" + out.SandboxID
+	}
 	return out, nil
 }
 
@@ -267,6 +281,25 @@ func (f *fakeLifecycle) terminateCalls() []terminateCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]terminateCall(nil), f.terminates...)
+}
+
+func (f *fakeLifecycle) DeleteImage(ctx context.Context, imageID string) error {
+	_, hasDeadline := ctx.Deadline()
+	f.mu.Lock()
+	f.deletedImages = append(f.deletedImages, deleteImageCall{
+		imageID:     imageID,
+		ctxErr:      ctx.Err(),
+		hasDeadline: hasDeadline,
+	})
+	f.mu.Unlock()
+	f.log.add("lc.DeleteImage %s", imageID)
+	return f.deleteImageErr
+}
+
+func (f *fakeLifecycle) deleteImageCalls() []deleteImageCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]deleteImageCall(nil), f.deletedImages...)
 }
 
 func (f *fakeLifecycle) ExecStream(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error) {

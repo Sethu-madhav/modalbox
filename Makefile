@@ -62,7 +62,8 @@ smoke: build
 	./scripts/smoke-test.sh
 
 bench: build
-	./bin/$(BINARY) bench
+	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o bin/modalbox-bench ./cmd/modalbox-bench
+	./bin/modalbox-bench --modalbox-bin ./bin/modalbox
 
 clean:
 	rm -rf bin dist

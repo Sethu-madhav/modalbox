@@ -114,10 +114,11 @@ type runner struct {
 
 // boxGuard tracks one bench box so cleanup knows what exists.
 type boxGuard struct {
-	name   string
-	box    *types.Box // as last known in this process; may be stale after a wake
-	stored bool       // saved to the store
-	done   bool       // terminated and removed
+	name            string
+	box             *types.Box // as last known in this process; may be stale after a wake
+	stored          bool       // saved to the store
+	done            bool       // terminated and removed
+	pauseSnapshotID string     // NoExpiry pause snapshot taken on a snapshot-backed run
 }
 
 func (r *runner) logf(format string, args ...any) {
@@ -128,7 +129,7 @@ func (r *runner) logf(format string, args ...any) {
 
 func (r *runner) run(ctx context.Context) error {
 	o := r.opts
-	r.logf("modalbox bench: creates real, billed Modal sandboxes (profile %s, %d run(s)) and removes them when done; Ctrl-C stops and cleans up.",
+	r.logf("modalbox-bench: creates real, billed Modal sandboxes (profile %s, %d run(s)) and removes them when done; Ctrl-C stops and cleans up.",
 		r.report.Options.Profile, o.Runs)
 
 	rec := timing.NewRecorder()
@@ -314,6 +315,9 @@ func (r *runner) runOnce(ctx context.Context, label string, warmup bool) (err er
 		updated.Status = types.StatusPaused
 	}
 	g.box = updated
+	if !updated.IsPersistent() && strings.TrimSpace(updated.SnapshotImageID) != "" {
+		g.pauseSnapshotID = strings.TrimSpace(updated.SnapshotImageID)
+	}
 	if err := r.store.UpdateBox(ctx, updated); err != nil {
 		return fmt.Errorf("pause: update box state: %w", err)
 	}
@@ -541,6 +545,21 @@ func (r *runner) terminate(ctx context.Context, g *boxGuard, rec *timing.Recorde
 		}
 	}
 	g.done = true
+
+	snapID := strings.TrimSpace(g.pauseSnapshotID)
+	if snapID == "" && target != nil && !target.IsPersistent() {
+		snapID = strings.TrimSpace(target.SnapshotImageID)
+	}
+	if snapID != "" {
+		if deleter, ok := r.lc.(types.ImageDeleter); ok {
+			if delErr := deleter.DeleteImage(cctx, snapID); delErr != nil {
+				r.logf("warning: could not delete bench pause snapshot %s on Modal: %v (it does not expire; an hour from now `modalbox snapshot prune --older-than 1h` lists it, and --delete removes what is listed)",
+					snapID, delErr)
+			} else {
+				g.pauseSnapshotID = ""
+			}
+		}
+	}
 	return d, nil
 }
 

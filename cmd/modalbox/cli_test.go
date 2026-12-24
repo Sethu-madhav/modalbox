@@ -45,7 +45,6 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 		"pair":      nil,
 		"mcp":       nil,
 		"doctor":    nil,
-		"bench":     {"profile", "gpu", "runtime", "image", "runs", "size", "idle", "warmup", "json"},
 	}
 
 	found := make(map[string]bool)
@@ -60,6 +59,10 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 				t.Errorf("command %q missing expected flag --%s", sub.Name(), flagName)
 			}
 		}
+	}
+
+	if found["bench"] {
+		t.Errorf("root command must not expose internal bench subcommand")
 	}
 
 	for name := range expectedSubcommands {

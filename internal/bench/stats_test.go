@@ -142,9 +142,12 @@ func TestOptionsValidate(t *testing.T) {
 		{name: "dev profile", opts: Options{Profile: types.ProfileDev}},
 		{name: "gpu with idle in range", opts: Options{Profile: types.ProfileGPU, GPU: "T4", IdleSecs: 300}},
 		{name: "gpu default bench idle is within limits", opts: Options{Profile: types.ProfileGPU, GPU: "T4"}},
+		{name: "gpu implies gpu profile", opts: Options{GPU: "L4"}},
 		{name: "gpu idle too short", opts: Options{Profile: types.ProfileGPU, GPU: "T4", IdleSecs: 60}, wantErr: true},
+		{name: "gpu implied idle too short", opts: Options{GPU: "L4", IdleSecs: 60}, wantErr: true},
 		{name: "gpu without gpu", opts: Options{Profile: types.ProfileGPU}, wantErr: true},
-		{name: "gpu flag on lite", opts: Options{GPU: "T4"}, wantErr: true},
+		{name: "gpu flag on explicit lite", opts: Options{Profile: types.ProfileLite, GPU: "T4"}, wantErr: true},
+		{name: "gpu flag on explicit dev", opts: Options{Profile: types.ProfileDev, GPU: "T4"}, wantErr: true},
 		{name: "bad runtime", opts: Options{Runtime: "docker"}, wantErr: true},
 		{name: "unknown profile", opts: Options{Profile: "huge"}, wantErr: true},
 		{name: "negative runs", opts: Options{Runs: -1}, wantErr: true},
@@ -175,5 +178,17 @@ func TestOptionsDefaultsAndCreateOpts(t *testing.T) {
 	if copts.Name != "bench-abc123" || copts.Runtime != types.RuntimeGVisor || copts.IdleSecs != 300 ||
 		copts.SSHPubKey != "ssh-ed25519 AAAA test" || copts.InitScript != "init" || copts.DockerLazyScript != "lazy" {
 		t.Errorf("unexpected create opts: %+v", copts)
+	}
+
+	gpuOpts := Options{GPU: "L4"}.withDefaults()
+	if gpuOpts.Profile != types.ProfileGPU {
+		t.Fatalf("Options{GPU: L4}.withDefaults().Profile = %q, want %q", gpuOpts.Profile, types.ProfileGPU)
+	}
+	gpuCopts, err := gpuOpts.resolveCreateOpts("bench-gpu001", "ssh-ed25519 AAAA test")
+	if err != nil {
+		t.Fatalf("resolveCreateOpts(gpu): %v", err)
+	}
+	if gpuCopts.Profile != types.ProfileGPU || gpuCopts.GPU != "L4" || gpuCopts.Runtime != types.RuntimeGVisor {
+		t.Errorf("unexpected gpu create opts: %+v", gpuCopts)
 	}
 }

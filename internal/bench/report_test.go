@@ -60,7 +60,7 @@ func TestRenderTable(t *testing.T) {
 	}
 	out := buf.String()
 	for _, want := range []string{
-		"modalbox bench  2026-12-12T10:00:00Z  (modalbox v1.2.3)",
+		"modalbox-bench  2026-12-12T10:00:00Z  (modalbox v1.2.3)",
 		"profile:      lite",
 		"runtime:      gvisor",
 		"native persistent sandbox (sx-)",

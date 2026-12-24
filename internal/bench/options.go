@@ -57,7 +57,11 @@ type Options struct {
 
 func (o Options) withDefaults() Options {
 	if strings.TrimSpace(string(o.Profile)) == "" {
-		o.Profile = types.ProfileLite
+		if strings.TrimSpace(o.GPU) != "" {
+			o.Profile = types.ProfileGPU
+		} else {
+			o.Profile = types.ProfileLite
+		}
 	}
 	if o.IdleSecs == 0 {
 		o.IdleSecs = int(DefaultIdle / time.Second)
