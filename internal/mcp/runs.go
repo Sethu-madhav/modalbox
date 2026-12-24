@@ -311,7 +311,7 @@ func (m *runManager) logKept(r *managedRun, k keptBox) {
 func runtimeLimitNote(boxes ...*types.Box) string {
 	for _, b := range boxes {
 		if b.IsPersistent() {
-			return "Do not rely on the maximum runtime to end it: modalbox asked Modal for that, but cannot confirm it for persistent (sx-) sandboxes"
+			return "Modal pauses a persistent (sx-) sandbox at its maximum runtime, but does not remove it"
 		}
 	}
 	return "Modal ends it at its maximum runtime"

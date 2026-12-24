@@ -16,7 +16,7 @@ modalbox run --from ml --gpu L4 -n 4 --collect ./out -- \
 
 `job.py` stands for your own script, left in `/home/dev/workspace` on the box. Each sandbox writes to its own `$MODALBOX_OUTPUT`, and the files arrive in `./out/<run id>/<sandbox>/`.
 
-`run`, recipes and GPU preference lists have been tested against fakes but **not yet against Modal**. See [What is unverified](#what-is-unverified).
+`run` and GPU preference lists have been tried on Modal with one or two small sandboxes. **The built-in recipes have not run there.** See [What is unverified](#what-is-unverified).
 
 ## When to use this, and when to use Modal Functions
 
@@ -83,7 +83,7 @@ modalbox run --from ml --gpu L4,A10G,A100 -n 3 --items images.txt --retries 1 \
 ### How sandboxes get shut down
 
 1. Each sandbox is removed as soon as its own work ends, whether it succeeded, failed or timed out. The exception is one that still [holds output](#batch-runs), which is paused. Ctrl-C, closing the terminal, or ending the program that the output is piped to stops the commands and removes the sandboxes, except those with finished output that isn't copied yet, which are paused. Pausing can take many minutes; press Ctrl-C again to see what is left, and once more to exit without waiting. Start the run with `nohup` if it should survive a closed terminal.
-2. `--max-runtime` (default 1 hour) is set as the sandbox's timeout on Modal, so a sandbox ends even if your machine disappears. On persistent `sx-` sandboxes, which only non-GPU profiles use, modalbox requests this limit but can't confirm that Modal applies it.
+2. `--max-runtime` (default 1 hour) is set as the sandbox's timeout on Modal, so a sandbox ends even if your machine disappears. A persistent `sx-` sandbox, which only non-GPU profiles use, is paused instead: the command stops, and the box stays until you remove it.
 3. If a sandbox can't be terminated, its box stays in `modalbox ls`, and `modalbox rm <box>` tries again. Pass `--yes` (`-y`) to skip the confirmation prompt in scripts while still keeping the local record if termination fails. `rm --force` (`-f`) skips confirmation and drops the record even if termination fails, warning that the sandbox may still be billed.
 4. `modalbox reap` lists running modalbox sandboxes that no local box refers to, and `modalbox reap --yes` terminates those created on this machine. It skips boxes that this machine is still creating or waking. It can't see `sx-` sandboxes, which carry no tags, or creates in progress on other machines, so be careful with `--all-hosts`.
 
@@ -141,7 +141,7 @@ modalbox snapshot prune                      # lists images nothing here uses; -
 
 ## Upload speed
 
-In Modal's Go SDK v0.12.0, each write to an exec's stdin is one unary RPC that the caller waits for (`cpStdin.Write` calls `TaskExecStdinWrite`). SFTP hands modalbox 32 KiB at a time. At about 35 ms per round trip that allows roughly 0.9 MiB/s, and the benchmark below measured 0.79 MiB/s up against 7.06 MiB/s down.
+In Modal's Go SDK v0.12.1, each write to an exec's stdin is one unary RPC that the caller waits for (`cpStdin.Write` calls `TaskExecStdinWrite`). SFTP hands modalbox 32 KiB at a time. At about 35 ms per round trip that allows roughly 0.9 MiB/s, and the benchmark below measured 0.79 MiB/s up against 7.06 MiB/s down.
 
 modalbox now keeps one write in flight and sends whatever arrived meanwhile as the next one, up to 256 KiB. A single keystroke is still sent at once. **The effect has not been measured on Modal.** To compare, in a checkout:
 
@@ -176,10 +176,11 @@ For other settings, run `./bin/modalbox-bench` yourself: `--profile`, `--gpu`, `
 
 ## What is unverified
 
-- **The current images.** The smaller `lite`, `gpu` and recipe images, and SSH host keys that each box makes for itself, have not been built or started on Modal.
-- **Everything added since the benchmark**, including `run`, recipes, `cost`, `reap`, `snapshot prune`, GPU preference lists and the MCP run tools, has unit tests with fakes but has not run against Modal.
-- **Idle timeout during a long command.** GPU boxes have an idle timeout of 5 to 10 minutes. Whether Modal counts a running command as activity is unknown. If it doesn't, a longer job can be stopped partway. Try one with your real job length before you start many.
-- **Limits on persistent sandboxes.** modalbox passes idle and session limits as experimental options that the SDK forwards without interpreting. Modal accepting them does not show that they take effect.
+On 2026-12-24 the `lite`, `dev` (VM and gVisor) and `gpu` (T4) images were built and started on Modal, and create, SSH, SFTP, pause, wake, `run`, `fork --collect`, `cost`, listing with `reap`, and idle and session limits worked, each tried once or a few times. This is still open:
+
+- **The built-in recipes** and the images they build.
+- **`reap --yes`, `snapshot prune --delete`, the MCP run tools, and runs with many sandboxes** have unit tests with fakes but have not run against Modal.
+- **Idle timeout during a long command.** GPU boxes have an idle timeout of 5 to 10 minutes. In one test, a T4 sandbox with a 5-minute timeout ran a silent 7.5-minute command to its end, so a running command seems to count as activity. Modal doesn't document this, and `dev` and `lite` boxes were not tested. Try one job of your real length before you start many.
 - **Snapshots of large disks.** modalbox allows 20 minutes for a snapshot. How long a box with many gigabytes installed takes has not been measured. Keep model weights on a Volume.
 - **Expired images.** How Modal reports a snapshot that has expired, as opposed to one that was deleted, has not been observed.
 

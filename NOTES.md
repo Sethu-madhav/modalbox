@@ -198,7 +198,7 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 - One type is sent as `SandboxCreateParams.GPU` and a preference list as `GPUs`. The SDK doesn't allow both.
 - The SDK drops the control plane's `TaskInfo.gpu_type`, so the granted GPU is not exposed. For preference lists, modalbox runs `nvidia-smi` in the sandbox with a 20-second limit. If that fails, the type stays unknown and the cost estimate is an upper bound.
 - Prices in `internal/types` were copied from modal.com/pricing on 2026-12-13.
-- Whether a running exec counts as activity for a sandbox's idle timeout is unknown. The SDK's documentation doesn't say.
+- A running exec seems to count as activity for the idle timeout of a V1 (`sb-`) sandbox. With 5 minutes, a T4 sandbox running one silent `sleep 450` finished it, and one without an exec or connection was stopped within 5m48s of its last connection closing (observed once each, 2026-12-24). The SDK's documentation doesn't say. For `sx-` sandboxes it is unknown.
 
 ## 9. Images
 

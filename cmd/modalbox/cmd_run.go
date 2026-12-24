@@ -64,8 +64,8 @@ Stopping early:
 
 If this machine crashes or goes offline:
   Modal ends gpu sandboxes, and any others that are not persistent, after
-  --max-runtime. For persistent ones (IDs starting with sx-, profiles dev and lite)
-  modalbox requests the same limit but cannot confirm that Modal applies it.
+  --max-runtime. It pauses persistent ones (IDs starting with sx-, profiles dev and
+  lite) instead, which stops the command and the billing.
   'modalbox ls' shows sandboxes that were left behind and 'modalbox rm' removes them.
 
 Recipes:
@@ -150,8 +150,8 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.Image, "image", "", "Container image ref or Modal image ID (im-...) instead of the default image")
 	f.StringVarP(&opts.Profile, "profile", "p", "", "Machine profile: dev, lite, or gpu (default dev, or gpu with --gpu)")
 	f.StringVar(&opts.GPU, "gpu", "", types.GPUHelp+"; per sandbox, implies --profile gpu")
-	f.StringVar(&opts.Idle, "idle", "", "Idle timeout (gpu profile: 5m-10m, default 10m). UNVERIFIED: whether a long-running command counts as activity "+
-		"for Modal's idle timer has not been confirmed; if it does not, a gpu sandbox can be stopped mid-command after this long")
+	f.StringVar(&opts.Idle, "idle", "", "Idle timeout (gpu profile: 5m-10m, default 10m). In one test, a gpu sandbox running a silent command "+
+		"was not stopped by a 5m idle timeout; Modal does not document this, so suspect it first if a command is cut off after this long")
 	f.StringArrayVar(&opts.Secrets, "secret", nil, "Modal named secret to attach (repeatable)")
 	f.StringArrayVar(&opts.Volumes, "volume", nil, "Mount a Modal Volume as <name>:</abs/path> (repeatable); the place for large inputs such as model weights")
 	f.StringVar(&opts.EnvFile, "env-file", "", "Path to a .env file whose variables are injected into every sandbox")
@@ -168,7 +168,7 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.Workdir, "workdir", core.WorkspaceDir, "Directory the command runs in. With --recipe the default is its batch.workdir")
 	f.StringVar(&opts.After, "after", fanout.AfterRm, "What to do with each sandbox when its work is done, failed, or interrupted: rm, pause, or keep (rm pauses a sandbox that has the only copy of finished output)")
 	f.DurationVar(&opts.Timeout, "timeout", 0, "Time limit per command run (per item with items) in whole seconds, e.g. 30m; default none")
-	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h). Modal enforces it for gpu sandboxes even if this process dies; for persistent ones (dev, lite) it is only requested")
+	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h). Modal enforces it even if this process dies; persistent sandboxes (dev, lite) are then paused, not removed")
 	f.BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
 	return cmd
 }

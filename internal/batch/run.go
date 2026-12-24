@@ -342,7 +342,7 @@ func orphanHint(profile types.ProfileName, after string) string {
 	if profile == types.ProfileGPU {
 		return fmt.Sprintf(" Modal ends such a sandbox by itself after %s.", after)
 	}
-	return fmt.Sprintf(" modalbox asked Modal to end such a sandbox after %s, but cannot confirm that it does so for persistent ones.", after)
+	return fmt.Sprintf(" After %s, Modal pauses such a sandbox if it is persistent (sx-), and otherwise ends it.", after)
 }
 
 func noneCreated(members []*fanout.Member) bool {
@@ -396,7 +396,7 @@ func (r *runner) printPlan(names []string, first types.CreateOpts, hourly float6
 		console.Progressf("Note: %s.", n)
 	}
 	if first.Profile == types.ProfileGPU {
-		console.Progressf("Note: gpu sandboxes have a %s idle timeout. Whether a running command counts as activity for it is unverified; if a long command is cut off early, this is the first suspect.", shortDuration(time.Duration(first.IdleSecs)*time.Second))
+		console.Progressf("Note: gpu sandboxes have a %s idle timeout. In one test a running command kept the sandbox alive past it, but Modal does not document this; if a long command is cut off early, this is the first suspect.", shortDuration(time.Duration(first.IdleSecs)*time.Second))
 	}
 }
 
