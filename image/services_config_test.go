@@ -178,6 +178,23 @@ func (b *initBox) config(t *testing.T) string {
 // What a snapshot of a box with a service has on record.
 const recordedService = "MODALBOX_AUTH_TOKEN='old'\nMODALBOX_SERVICES='comfyui'\nMODALBOX_PORT=''\nMODALBOX_RUNTIME='gvisor'\n"
 
+// On a VM, /run is empty whenever the sandbox starts, so /var/lock, a link to
+// /run/lock in the image, leads nowhere.
+func TestInitScriptStartsWithAnEmptyRun(t *testing.T) {
+	b := newInitBox(t)
+	if err := os.MkdirAll(filepath.Join(b.dir, "var"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(b.dir, "run/lock"), filepath.Join(b.dir, "var/lock")); err != nil {
+		t.Fatal(err)
+	}
+	b.boot(t)
+	b.bootstrap(t)
+	if !b.exists("var/lock/modalbox") {
+		t.Error("the lock directory of docker-lazy.sh is missing")
+	}
+}
+
 func TestInitScriptEmptyServicesClearTheRecord(t *testing.T) {
 	for _, none := range []string{"", ","} { // "," is what modalbox sends
 		b := newInitBox(t)

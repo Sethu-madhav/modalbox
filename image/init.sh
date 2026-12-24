@@ -162,6 +162,9 @@ setup_ssh() {
 }
 
 ensure_workspace_dirs() {
+    # /var/lock is a link to /run/lock, which is missing on a VM: /run is empty
+    # each time one starts.
+    mkdir -p -m 1777 /run/lock
     mkdir -p /var/lock/modalbox
     chmod 0775 /var/lock/modalbox
     if id -u "$DEV_USER" >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then

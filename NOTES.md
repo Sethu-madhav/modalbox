@@ -30,6 +30,8 @@ Each platform statement has one of these sources:
 
 **Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. On each resume, `modalbox-init` reads `config.env` again.
 
+**`/run` is empty on a VM** at every start (observed 2026-12-24), whatever the image has there. `/var/lock` is a link to `/run/lock`, so `init.sh` creates that first. In v0.2.0 and older it doesn't, and exits, so `dev` boxes on the VM runtime can't start as persistent sandboxes. `lite` boxes on gVisor were not affected.
+
 **Whose configuration is it?** A clone starts with the `config.env` of its source and runs with it until its own bootstrap. If PID 1 started services in that time, the clone would run what only its source should. With the `init.sh` of v0.2.0 and older, the source's token would also open T3 and SSH in the clone. So `Create` puts a random `--box-id` into the sandbox's command and sends the same value to the bootstrap as `MODALBOX_BOX_ID`, which saves it in `config.env`. While the two differ, PID 1 starts no services. Without `--box-id` it starts them.
 
 - We assume that a resumed sandbox gets the same command again (not observed). If it didn't, its services would start without this check, or not at all if the id were different.
