@@ -3,11 +3,14 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -323,5 +326,58 @@ func TestRunToolsAreListedWithBillingNotice(t *testing.T) {
 	}
 	if len(props) != 0 {
 		t.Errorf("described but not understood: %v", props)
+	}
+}
+
+// The recipe decides where an input without a remote path goes, and a recipe
+// that cannot be read is an error, not a reason to guess.
+func TestRunInputsFollowTheRecipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	h := newRunHarness(t)
+	close(h.release)
+	file, link, toml := filepath.Join(h.dir, "a:b.png"), filepath.Join(h.dir, "link.png"), filepath.Join(h.dir, "r.toml")
+	write := func(p, text string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(file, "x")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	recipe := "name = \"r\"\ndescription = \"d\"\nstatus = \"untested\"\nstatus_note = \"n\"\n" +
+		"[batch]\ncommand = \"user-command\"\noutput_dir = \"/srv/out\"\ninput_dir = \"/srv/in\"\n"
+	write(toml, recipe)
+	var mu sync.Mutex
+	var uploads []string
+	var env string
+	exec := h.lc.execStreamF
+	h.lc.execStreamF = func(ctx context.Context, box *types.Box, cmd []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
+		mu.Lock()
+		if i := slices.Index(cmd, "modalbox-run-input"); i >= 0 {
+			uploads = append(uploads, cmd[i+1])
+		}
+		if opts != nil && opts.Env["MODALBOX_INPUT"] != "" {
+			env = opts.Env["MODALBOX_INPUT"]
+		}
+		mu.Unlock()
+		return exec(ctx, box, cmd, opts)
+	}
+	args := map[string]any{"recipe": toml, "count": 1, "inputs": []map[string]any{{"local": link}, {"local": file, "remote": "/srv/other/x"}}}
+	id := h.start(t, args)
+	if st := h.waitDone(t, id); st["state"] != runSucceeded {
+		t.Fatalf("status = %v", st)
+	}
+	if fmt.Sprint(uploads) != "[/srv/in /srv/other]" || env != "/srv/in" {
+		t.Errorf("uploads to %v, MODALBOX_INPUT %q", uploads, env)
+	}
+
+	write(toml, recipe+"input_dri = \"/x\"\n")
+	args["dry_run"] = true
+	if _, errText := h.call(t, toolNameRun, args); !strings.Contains(errText, "input_dri") {
+		t.Errorf("broken recipe: %q", errText)
 	}
 }

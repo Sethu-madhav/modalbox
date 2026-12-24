@@ -99,7 +99,7 @@ func TestParseFullRecipe(t *testing.T) {
 	if len(r.VolumeMounts) != 1 || r.VolumeMounts[0] != (types.VolumeMount{Name: "models", MountPath: "/models"}) {
 		t.Errorf("volumes = %+v", r.VolumeMounts)
 	}
-	if r.Service.Workdir != "/home/dev/app" || r.Batch.Workdir != DefaultWorkdir || r.Batch.OutputDir != "/home/dev/out" {
+	if r.Service.Workdir != "/home/dev/app" || r.Batch.Workdir != DefaultWorkdir || r.Batch.OutputDir != "/home/dev/out" || r.Batch.InputDir != "/home/dev/inputs" {
 		t.Errorf("service %+v batch %+v", r.Service, r.Batch)
 	}
 	m, err := Parse([]byte(minimalRecipe), "m.toml")
@@ -172,6 +172,12 @@ func TestParseValidatesValuesLikeFlags(t *testing.T) {
 		{"service port unlisted", minimalRecipe + "[box]\nports = [80]\n[service]\ncommand = \"x\"\nport = 81\n", "box.ports"},
 		{"service relative workdir", minimalRecipe + "[box]\nports = [80]\n[service]\ncommand = \"x\"\nport = 80\nworkdir = \"app\"\n", "service.workdir"},
 		{"batch no output", minimalRecipe + "[batch]\ncommand = \"x\"\n", "batch.output_dir"},
+		{"batch relative input", minimalRecipe + "[batch]\ncommand = \"x\"\noutput_dir = \"/srv/a\"\ninput_dir = \"in\"\n", "batch.input_dir"},
+		{"batch input is output", minimalRecipe + "[batch]\ncommand = \"x\"\noutput_dir = \"/srv/a\"\ninput_dir = \"/srv/b/../a/\"\n", "overlap"},
+		{"batch input in output", minimalRecipe + "[batch]\ncommand = \"x\"\noutput_dir = \"/srv/a\"\ninput_dir = \"/srv/a/in\"\n", "overlap"},
+		{"batch output in input", minimalRecipe + "[batch]\ncommand = \"x\"\noutput_dir = \"/srv/a/out\"\ninput_dir = \"/srv/a\"\n", "overlap"},
+		{"batch output in default input", minimalRecipe + "[batch]\ncommand = \"x\"\noutput_dir = \"/home/dev/inputs/out\"\n", "overlap"},
+		{"batch input is root", minimalRecipe + "[batch]\ncommand = \"x\"\noutput_dir = \"/srv/a\"\ninput_dir = \"/\"\n", "overlap"},
 		{"batch relative output", minimalRecipe + "[batch]\ncommand = \"x\"\noutput_dir = \"out\"\n", "batch.output_dir"},
 	}
 	for _, tc := range cases {

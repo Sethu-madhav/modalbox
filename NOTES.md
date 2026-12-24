@@ -141,6 +141,8 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
 - `RetryTransfer` tries three times. Wrap an error in `fanout.Permanent` if another try can't help, such as a full local disk.
+- The `--collect` directory is created before anything is billed, so that a wrong path costs nothing. It is removed again if the run ends before its sandboxes.
+- The output directory is emptied before each item, so it must not overlap `MODALBOX_INPUT` or contain an input. `Options.normalizePaths` and the recipe's validation check this.
 - If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. If there is no output directory, `Unsaved` stays unset and `--after` applies as usual.
 
 ### Interrupts
@@ -148,7 +150,7 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 The first Ctrl-C cancels the context. The output of a command that was still running isn't copied, but one that had finished counts as above: if its output isn't completely copied, `Unsaved` is set.
 
 - `fanout.Live` knows at any moment what each sandbox is doing and, from the exit of a command until its output is copied, that it has the only copy (`Hold`, `Release`).
-- `finishOrQuit` in `cmd/modalbox/interrupt.go` handles further Ctrl-Cs in `run` and `fork`. The second lists what is still going on. The third exits with status 130, leaves the rest as it is, and prints how to save or remove each sandbox. It is ignored within a second of the list, so that pressing the keys several times in a row doesn't leave sandboxes behind.
+- `finishOrQuit` in `cmd/modalbox/interrupt.go` handles further Ctrl-Cs in `run`, `fork`, `recipe prepare` and `up`. The second lists what is still going on. The third exits with status 130, leaves the rest as it is, and prints how to save or remove each sandbox. It is ignored within a second of the list, so that pressing the keys several times in a row doesn't leave sandboxes behind.
 - When the MCP server stops, its client may kill it within seconds. `beginStop` therefore removes the sandboxes at once, except those with the only copy of an output, which are paused. `pauseToKeep` sets `keep` on a sandbox before it pauses it, and the mark stays even if the pause fails. `removeOnce` refuses a sandbox that is marked or held in `Live`; both are checked under one lock. The server waits up to 5 minutes, and `types.PauseTimeout` longer for such a pause. It logs these sandboxes first, in case it is killed.
 
 ## 7. Tags, listing and cost

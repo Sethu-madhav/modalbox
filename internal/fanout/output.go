@@ -12,6 +12,21 @@ import (
 // otherwise.
 const DefaultOutputDir = "/home/dev/outputs"
 
+// DefaultInputDir is where a run's inputs go, and what its commands get as
+// MODALBOX_INPUT, unless told otherwise.
+const DefaultInputDir = "/home/dev/inputs"
+
+// within reports whether the clean path p is dir or below it.
+func within(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
+}
+
+// Overlap reports whether one of two directories is the other or contains it.
+func Overlap(a, b string) bool {
+	a, b = path.Clean(a), path.Clean(b)
+	return within(a, b) || within(b, a)
+}
+
 // protectedOutputPaths may never be an output directory, which is emptied.
 var protectedOutputPaths = map[string]bool{
 	"/": true, "/home": true, "/home/dev": true, "/root": true, "/tmp": true, "/etc": true, "/usr": true,
@@ -32,7 +47,6 @@ func ValidateOutputDir(field, out, workdir string, volumes []types.VolumeMount) 
 		return fmt.Errorf("%w: %s must be an absolute path inside the sandbox (got %q)", types.ErrInvalidConfig, field, out)
 	}
 	clean := path.Clean(out)
-	within := func(p, dir string) bool { return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/") }
 	if protectedOutputPaths[clean] {
 		return fmt.Errorf("%w: %s %s cannot be used: modalbox empties the output directory, so it must be a directory of its own (e.g. %s)", types.ErrInvalidConfig, field, clean, DefaultOutputDir)
 	}

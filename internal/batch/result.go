@@ -105,8 +105,8 @@ func (res *Result) problems() []string {
 	if res.Interrupted {
 		problems = append(problems, "interrupted")
 	}
-	if res.Prepared != nil && res.Prepared.CleanupError != "" {
-		problems = append(problems, res.Prepared.CleanupError)
+	if res.Prepared != nil {
+		problems = append(problems, res.Prepared.problems()...)
 	}
 	for _, s := range res.Sandboxes {
 		if s.CreateError != "" {

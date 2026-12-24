@@ -36,7 +36,7 @@ func newBatchSandbox(t *testing.T, name string) *batchSandbox {
 	}
 	b := &batchSandbox{r: r, root: t.TempDir()}
 	b.replace = []string{"/home/dev", b.root + "/home", "/work/in", b.root + "/work/in"}
-	for _, d := range []string{"home/batch-in", "work/in", "bin", "stubs"} {
+	for _, d := range []string{"home/indir", "work/in", "bin", "stubs"} {
 		if err := os.MkdirAll(filepath.Join(b.root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -69,7 +69,7 @@ func (b *batchSandbox) run(t *testing.T, env ...string) (files []string, log str
 	cmd := exec.Command(argv[0], argv[1], strings.NewReplacer(b.replace...).Replace(argv[2]))
 	cmd.Dir = workdir
 	cmd.Env = append(os.Environ(), "PATH="+b.root+"/bin:"+os.Getenv("PATH"), "PYTHONPATH="+b.root+"/stubs",
-		"PYTHONDONTWRITEBYTECODE=1", "MODALBOX_OUTPUT="+out)
+		"PYTHONDONTWRITEBYTECODE=1", "MODALBOX_INPUT="+filepath.Join(b.root, "home", "indir"), "MODALBOX_OUTPUT="+out)
 	cmd.Env = append(cmd.Env, env...)
 	data, err := cmd.CombinedOutput()
 	_ = filepath.Walk(out, func(p string, fi os.FileInfo, err error) error {
@@ -100,7 +100,7 @@ func TestBuiltinBatchOutputDirsAreLocal(t *testing.T) {
 		if err := fanout.ValidateOutputDir("x", r.Batch.OutputDir, r.Batch.Workdir, r.VolumeMounts); err != nil {
 			t.Error(err)
 		}
-		for _, v := range []string{"MODALBOX_OUTPUT", "MODALBOX_RUN_INDEX", "MODALBOX_RUN_COUNT", "MODALBOX_ITEM"} {
+		for _, v := range []string{"MODALBOX_INPUT", "MODALBOX_OUTPUT", "MODALBOX_RUN_INDEX", "MODALBOX_RUN_COUNT", "MODALBOX_ITEM"} {
 			if !strings.Contains(r.Batch.Command, v) {
 				t.Errorf("%s: batch command does not use %s", r.Name, v)
 			}
@@ -139,7 +139,7 @@ echo x > "${o/\#\#\#\#/0001}.png"
 	if _, log, ok := b.run(t); ok || !strings.Contains(log, "no .blend files") {
 		t.Errorf("no inputs: ok=%v %s", ok, log)
 	}
-	b.file(t, "home/batch-in/a b.blend", "", 0o644)
+	b.file(t, "home/indir/a b.blend", "", 0o644)
 	b.file(t, "work/in/c.blend", "", 0o644)
 
 	files, log, ok := b.run(t)
@@ -201,7 +201,7 @@ func TestImageTo3DBatchCommands(t *testing.T) {
 				t.Errorf("no inputs: ok=%v %s", ok, log)
 			}
 			for _, f := range []string{"a.png", "b.png", "c.png"} {
-				b.file(t, "home/batch-in/"+f, "", 0o644)
+				b.file(t, "home/indir/"+f, "", 0o644)
 			}
 			if files, log, ok := b.run(t); !ok || fmt.Sprint(files) != want("a", "b", "c") {
 				t.Errorf("all: ok=%v %v\n%s", ok, files, log)
@@ -219,7 +219,10 @@ func TestImageTo3DBatchCommands(t *testing.T) {
 	}
 }
 
-func TestComfyUIBatchCommand(t *testing.T) {
+// comfySandbox has a stand-in for ComfyUI that says in $root/booted when it was
+// started. A workflow {"id": ID} ends with an error if ID is "bad", and takes
+// the server down if it is "crash".
+func comfySandbox(t *testing.T) *batchSandbox {
 	b := newBatchSandbox(t, "comfyui")
 	var ports []string
 	for range 2 {
@@ -230,17 +233,24 @@ func TestComfyUIBatchCommand(t *testing.T) {
 		defer l.Close()
 		_, p, _ := net.SplitHostPort(l.Addr().String())
 		ports = append(ports, p)
-		l.Close()
 	}
 	b.replace = append(b.replace, "8188", ports[0], "8189", ports[1])
 	b.file(t, "home/ComfyUI/.venv/bin/python", "#!/bin/bash\nexec python3 \"$@\"\n", 0o755)
-	b.file(t, "home/ComfyUI/main.py", `import json, sys
+	b.file(t, "home/ComfyUI/main.py", `import json, os, signal, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+def stop(*_):
+    time.sleep(0.5) # unloading takes a moment
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+with open("`+b.root+`/booted", "a") as f: f.write("%d\n" % os.getpid())
 class H(BaseHTTPRequestHandler):
     def send(self, b):
         self.send_response(200); self.end_headers(); self.wfile.write(b)
     def do_POST(self):
         p = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["prompt"]
+        if p["id"] == "crash":
+            print("CUDA out of memory", file=sys.stderr, flush=True)
+            os._exit(1)
         self.send(json.dumps({"prompt_id": p["id"]}).encode())
     def do_GET(self):
         if self.path.startswith("/history/"):
@@ -251,20 +261,75 @@ class H(BaseHTTPRequestHandler):
             self.send(b"png")
 HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
 `, 0o644)
-	if _, log, ok := b.run(t); ok || !strings.Contains(log, "no API-format workflows") {
-		t.Errorf("no inputs: ok=%v %s", ok, log)
+	return b
+}
+
+// boots returns the process IDs of the servers started so far.
+func (b *batchSandbox) boots() []string {
+	data, _ := os.ReadFile(filepath.Join(b.root, "booted"))
+	return strings.Fields(string(data))
+}
+
+func TestComfyUIBatchCommand(t *testing.T) {
+	b := comfySandbox(t)
+	for _, n := range []string{"a", "b 2", "c"} {
+		b.file(t, "home/indir/"+n+".json", `{"id": "`+n[:1]+`"}`, 0o644)
 	}
-	for _, n := range []string{"a", "b", "c"} {
-		b.file(t, "home/batch-in/"+n+".json", `{"id": "`+n+`"}`, 0o644)
-	}
-	if files, log, ok := b.run(t, shard(1, 2)...); !ok || fmt.Sprint(files) != "[b-o.png comfyui-server.log]" {
+	if files, log, ok := b.run(t, shard(1, 2)...); !ok || fmt.Sprint(files) != "[b 2-o.png]" {
 		t.Errorf("shard: ok=%v %v\n%s", ok, files, log)
 	}
-	if files, log, ok := b.run(t, "MODALBOX_ITEM=c.json"); !ok || fmt.Sprint(files) != "[c-o.png comfyui-server.log]" {
+	if files, log, ok := b.run(t, "MODALBOX_ITEM=c.json"); !ok || fmt.Sprint(files) != "[c-o.png]" {
 		t.Errorf("item: ok=%v %v\n%s", ok, files, log)
 	}
-	b.file(t, "home/batch-in/bad.json", `{"id": "bad"}`, 0o644)
-	if _, _, ok := b.run(t, "MODALBOX_ITEM=bad.json"); ok {
-		t.Error("a failed workflow must fail the command")
+	if files, log, ok := b.run(t, "MODALBOX_ITEM="+b.root+"/home/indir/b 2.json"); !ok || fmt.Sprint(files) != "[b 2-o.png]" {
+		t.Errorf("absolute item: ok=%v %v\n%s", ok, files, log)
+	}
+	for _, pid := range b.boots() {
+		if exec.Command("/bin/bash", "-c", "kill -0 "+pid).Run() == nil {
+			t.Errorf("server %s still runs after the command", pid)
+		}
+	}
+}
+
+// Starting ComfyUI takes minutes of GPU time, so a sandbox without work must not.
+func TestComfyUIWithoutWorkDoesNotStartTheServer(t *testing.T) {
+	b := comfySandbox(t)
+	if _, log, ok := b.run(t); ok || !strings.Contains(log, "no API-format workflows in "+b.root+"/home/indir") {
+		t.Errorf("no inputs: ok=%v %s", ok, log)
+	}
+	b.file(t, "home/indir/a.json", `{"id": "a"}`, 0o644)
+	if _, log, ok := b.run(t, "MODALBOX_ITEM=zz.json"); ok || !strings.Contains(log, "no such workflow") {
+		t.Errorf("missing item: ok=%v %s", ok, log)
+	}
+	if files, log, ok := b.run(t, shard(3, 4)...); !ok || len(files) != 0 || !strings.Contains(log, "nothing to do here") {
+		t.Errorf("empty shard: ok=%v %v %s", ok, files, log)
+	}
+	if n := len(b.boots()); n != 0 {
+		t.Errorf("the server was started %d times", n)
+	}
+}
+
+// The log is not a result, but after a failure it is the only explanation, and
+// the sandbox is about to be removed.
+func TestComfyUIFailureKeepsTheServerLog(t *testing.T) {
+	for name, want := range map[string]string{"bad": "bad.json error", "crash": "CUDA out of memory"} {
+		b := comfySandbox(t)
+		b.file(t, "home/indir/"+name+".json", `{"id": "`+name+`"}`, 0o644)
+		files, log, ok := b.run(t)
+		if ok || !strings.Contains(log, want) || !strings.Contains(fmt.Sprint(files), "comfyui-server.log") {
+			t.Errorf("%s: ok=%v %v\n%s", name, ok, files, log)
+		}
+	}
+}
+
+func TestComfyUIServerThatDiesAtStartFailsAtOnce(t *testing.T) {
+	b := comfySandbox(t)
+	b.file(t, "home/ComfyUI/main.py", "import sys\nsys.exit('No module named torch')\n", 0o644)
+	b.file(t, "home/indir/a.json", `{"id": "a"}`, 0o644)
+	// Give up on waiting after a few rounds instead of the script's 600.
+	b.file(t, "bin/sleep", "#!/bin/bash\necho >> '"+b.root+"/sleeps'\n[ $(wc -l < '"+b.root+"/sleeps') -lt 200 ] || kill $PPID\nexec /bin/sleep 0.05\n", 0o755)
+	_, log, ok := b.run(t)
+	if ok || !strings.Contains(log, "exited before it was ready") || !strings.Contains(log, "No module named torch") {
+		t.Errorf("ok=%v\n%s", ok, log)
 	}
 }

@@ -76,6 +76,17 @@ type Prepared struct {
 	member *fanout.Member
 }
 
+// problems lists what went wrong although the recipe was prepared.
+func (p *Prepared) problems() []string {
+	var problems []string
+	for _, e := range []string{p.CleanupError, p.SaveError} {
+		if e != "" {
+			problems = append(problems, e)
+		}
+	}
+	return problems
+}
+
 // needsPrepare reports whether the run has to start from a prepared snapshot.
 func (o *Options) needsPrepare() bool {
 	return o.recipe != nil && !o.SkipSetup && len(o.recipe.Setup.Commands) > 0
@@ -127,11 +138,8 @@ func Prepare(ctx context.Context, deps Deps, opts Options) (*Prepared, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch {
-	case p.SaveError != "":
-		return p, errors.New(p.SaveError)
-	case p.CleanupError != "":
-		return p, errors.New(p.CleanupError)
+	if problems := p.problems(); len(problems) > 0 {
+		return p, errors.New(strings.Join(problems, "; "))
 	}
 	return p, nil
 }

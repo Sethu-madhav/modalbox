@@ -76,7 +76,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 				"THIS COSTS MONEY: every sandbox, with its GPU, is billed by Modal from creation to removal. Call with dry_run: true first; it checks the arguments and returns the machine, the count, the list-price estimate and whether the recipe must first be prepared (one more billed sandbox, once), and creates nothing.\n" +
 				"Returns at once with a run_id; follow it with modalbox_run_status and stop it with modalbox_run_cancel. The run does not depend on this request, but it does depend on this server: when the client disconnects or the server stops, the run is cancelled as with modalbox_run_cancel. If the server is killed outright, Modal ends each gpu sandbox after max_runtime_secs; for dev and lite sandboxes that is requested but not confirmed, so remove those with `modalbox rm`. " +
 				fmt.Sprintf("At most %d runs and %d sandboxes at a time.\n", maxActiveRuns, maxActiveSandboxes) +
-				"The command gets MODALBOX_OUTPUT (write results there), MODALBOX_RUN_INDEX and MODALBOX_RUN_COUNT (to split the work), and with items MODALBOX_ITEM and MODALBOX_ITEM_INDEX.\n" +
+				"The command gets MODALBOX_INPUT (where inputs are placed), MODALBOX_OUTPUT (write results there), MODALBOX_RUN_INDEX and MODALBOX_RUN_COUNT (to split the work), and with items MODALBOX_ITEM and MODALBOX_ITEM_INDEX.\n" +
 				"Local paths (recipe file, inputs, env_file, collect_dir) must be absolute and, after resolving symlinks, inside a directory this server allows. " + dirs +
 				" Outputs only ever go into a new directory collect_dir/<run_id>; no existing file is changed. " +
 				"A sandbox whose outputs cannot be copied there is paused instead of removed, which costs nothing, and modalbox_run_status reports it with unsaved_output: where they are and the command that copies them.",
@@ -97,7 +97,7 @@ func runToolDefinitions(allowedDirs []string) []toolDefinition {
 				"profile":          map[string]any{"type": "string", "enum": []string{"dev", "lite", "gpu"}, "description": "Machine profile. Default gpu if gpu is given, else the recipe's, else dev."},
 				"from":             str("Start from a box (snapshotted once), a saved snapshot, or a Modal image ID (im-...)."),
 				"image":            str("Start from this container image or Modal image ID."),
-				"inputs":           map[string]any{"type": "array", "description": "Local files or directories to copy into every sandbox before work starts. Slow for large data; use a volume for that.", "items": object(map[string]any{"local": str("Absolute local path."), "remote": str("Absolute path in the sandbox. Default " + batch.DefaultInputDir + "/<name>.")}, "local")},
+				"inputs":           map[string]any{"type": "array", "description": "Local files or directories to copy into every sandbox before work starts. Slow for large data; use a volume for that.", "items": object(map[string]any{"local": str("Absolute local path."), "remote": str("Absolute path in the sandbox. Default " + batch.DefaultInputDir + "/<name>, or <name> in the recipe's batch.input_dir.")}, "local")},
 				"collect_dir":      str("Local directory for outputs: each sandbox's (or item's) go to collect_dir/<run_id>/<sandbox or item>. Created if missing. Without it, everything in the sandboxes is lost when they are removed."),
 				"output_path":      str("Directory in the sandbox that is collected (MODALBOX_OUTPUT). It is emptied before work starts. Default " + fanout.DefaultOutputDir + " or the recipe's."),
 				"workdir":          str("Directory in the sandbox the command runs in."),
@@ -231,11 +231,11 @@ func (a runArgs) options(paths localPaths) (batch.Options, error) {
 		}
 	}
 	for _, in := range a.Inputs {
-		spec, err := inputSpec(paths, in)
+		f, err := inputFile(paths, in)
 		if err != nil {
 			return o, err
 		}
-		o.Inputs = append(o.Inputs, spec)
+		o.InputFiles = append(o.InputFiles, f)
 	}
 	if err := o.Normalize(); err != nil {
 		return o, fmt.Errorf("%w (names starting with -- are the matching flags of `modalbox run`)", err)
@@ -243,22 +243,21 @@ func (a runArgs) options(paths localPaths) (batch.Options, error) {
 	return o, nil
 }
 
-// inputSpec builds the LOCAL:REMOTE form batch takes. The remote part is
-// always given and has no colon, so that batch splits it where it was joined
-// and opens the local path that was checked.
-func inputSpec(paths localPaths, in runInput) (string, error) {
+// inputFile checks the local path of in. It uses batch.Input rather than the
+// LOCAL:REMOTE form, so that batch opens the path that was checked and decides
+// itself where an input without a remote path goes, which depends on the recipe.
+func inputFile(paths localPaths, in runInput) (batch.Input, error) {
 	local, _, err := paths.existing("inputs", in.Local)
 	if err != nil {
-		return "", err
+		return batch.Input{}, err
 	}
 	remote := in.Remote
 	if remote == "" {
-		remote = batch.DefaultInputDir + "/" + filepath.Base(filepath.Clean(in.Local))
+		remote = filepath.Base(filepath.Clean(in.Local)) // of the link, if it is one
+	} else if !strings.HasPrefix(remote, "/") || strings.Contains(remote, ":") {
+		return batch.Input{}, fmt.Errorf("inputs: remote path %q must be absolute and must not contain a colon", remote)
 	}
-	if !strings.HasPrefix(remote, "/") || strings.Contains(remote, ":") {
-		return "", fmt.Errorf("inputs: remote path %q must be absolute and must not contain a colon", remote)
-	}
-	return local + ":" + remote, nil
+	return batch.Input{Local: local, Remote: remote}, nil
 }
 
 // runPlan describes a run before it starts, from arguments and local state.

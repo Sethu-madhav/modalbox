@@ -279,3 +279,113 @@ func TestFinishOrQuitReturnsTheResult(t *testing.T) {
 		cancel()
 	}
 }
+
+// quitWhile runs start, waits until the sandbox is being ended after an
+// interrupt, and presses Ctrl-C twice more. It returns what was printed.
+func quitWhile(t *testing.T, ending <-chan struct{}, progress *syncBuffer, status string,
+	start func(repeated func() (<-chan os.Signal, func()), closeAll func()) error, release chan struct{}) {
+	t.Helper()
+	signals := make(chan os.Signal)
+	closed := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- start(func() (<-chan os.Signal, func()) { return signals, func() {} }, func() { close(closed) })
+	}()
+	wait := func(what string, c <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-c:
+		case err := <-result:
+			t.Fatalf("ended before %s: %v\n%s", what, err, progress)
+		case <-time.After(20 * time.Second):
+			t.Fatalf("no %s\n%s", what, progress)
+		}
+	}
+	wait("the end of the sandbox", ending)
+	press := func() {
+		t.Helper()
+		select {
+		case signals <- os.Interrupt:
+		case <-time.After(20 * time.Second):
+			t.Fatal("nobody listens for another Ctrl-C")
+		}
+	}
+	press()
+	time.Sleep(quitDelay + 100*time.Millisecond)
+	select {
+	case <-closed:
+		t.Error("the store and client were closed while still in use")
+	default:
+	}
+	if !strings.Contains(progress.String(), status) {
+		t.Errorf("status lacks %q:\n%s", status, progress)
+	}
+	press()
+	var exit *types.ExitError
+	if err := <-result; !errors.As(err, &exit) || exit.Code != 130 {
+		t.Errorf("err = %v", err)
+	}
+	close(release)
+	<-closed
+}
+
+func TestRepeatedCtrlCDuringRecipePrepare(t *testing.T) {
+	h := newRecipeRunHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.rl.onSetup = cancel
+	deps, progress := h.deps(), &syncBuffer{}
+	deps.ErrOut = progress
+	removing, release := make(chan struct{}), make(chan struct{})
+	deps.Remove = func(context.Context, *types.Box, io.Writer) error {
+		close(removing)
+		<-release
+		return nil
+	}
+	quitWhile(t, removing, progress, ": being removed", func(repeated func() (<-chan os.Signal, func()), closeAll func()) error {
+		return recipePrepareOrQuit(ctx, deps, runOptions{Recipe: h.path}, closeAll, repeated)
+	}, release)
+	if !strings.Contains(progress.String(), "modalbox rm prep-demo-") {
+		t.Errorf("no way to remove it:\n%s", progress)
+	}
+}
+
+// slowPause is a recipeFakeLifecycle whose Pause takes until release is closed.
+type slowPause struct {
+	*recipeFakeLifecycle
+	pausing, release chan struct{}
+}
+
+func (s slowPause) Pause(ctx context.Context, b *types.Box) (*types.Box, error) {
+	close(s.pausing)
+	<-s.release
+	return s.recipeFakeLifecycle.Pause(ctx, b)
+}
+
+func TestRepeatedCtrlCDuringUpRecipe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &recipeFakeLifecycle{execResult: func(argv []string) (int, string, error) {
+		if execKind(argv) == "setup" {
+			cancel()
+			return 0, "", context.Canceled
+		}
+		return 0, "", nil
+	}}
+	lc := slowPause{f, make(chan struct{}), make(chan struct{})}
+	st := newForkTestStore(t)
+	progress := &syncBuffer{}
+	quitWhile(t, lc.pausing, progress, "b: being paused", func(repeated func() (<-chan os.Signal, func()), closeAll func()) error {
+		return upOrQuit(ctx, upDeps{lc: lc, st: st, cfg: &types.Config{}, out: io.Discard, errOut: progress},
+			upRequest{opts: types.CreateOpts{Name: "b", Profile: types.ProfileGPU, GPU: "L4"}, recipe: mustRecipe(t, testRecipe)}, closeAll, repeated)
+	}, lc.release)
+	for _, want := range []string{"modalbox pause b", "modalbox rm b"} {
+		if !strings.Contains(progress.String(), want) {
+			t.Errorf("leftovers lack %q:\n%s", want, progress)
+		}
+	}
+	// Whoever waits gets the pause to its end.
+	if got, err := st.GetBox(context.Background(), "b"); err != nil || got.Status != types.StatusPaused {
+		t.Errorf("box = %+v, %v", got, err)
+	}
+}

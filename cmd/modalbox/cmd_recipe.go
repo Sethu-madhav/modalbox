@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"text/tabwriter"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Sethu-madhav/modalbox/internal/batch"
 	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -99,7 +101,7 @@ func newRecipePrepareCmd() *cobra.Command {
 			"delete it with `modalbox snapshot rm`; a replaced one is kept under another ID until then. `modalbox run` finds it when the recipe and the options below are the same: a " +
 			"different --profile, --image, --from, --volume, or a different value for one of the recipe's [env] keys means a separate " +
 			"snapshot; --gpu, --secret, --tag and other --env-file keys do not.\n\n" +
-			"If setup fails, nothing is saved and the sandbox is removed. To look into a failure, `modalbox up NAME --recipe X` keeps the box, paused.",
+			"If setup fails or you press Ctrl-C, nothing is saved and the sandbox is removed. Press Ctrl-C again to see what is still going on, and once more to exit without waiting. To look into a failure, `modalbox up NAME --recipe X` keeps the box, paused.",
 		Args: cobra.ExactArgs(1),
 	}
 	var tagSpecs []string
@@ -117,8 +119,7 @@ func newRecipePrepareCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		defer closeDeps()
-		return runRecipePrepare(cmd.Context(), deps, opts)
+		return recipePrepareOrQuit(cmd.Context(), deps, opts, closeDeps, repeatedSignals)
 	}
 	f := cmd.Flags()
 	f.BoolVar(&opts.Rebuild, "rebuild", false, "Prepare again even if a usable snapshot exists, and replace it")
@@ -132,6 +133,16 @@ func newRecipePrepareCmd() *cobra.Command {
 	f.StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp)
 	f.BoolVar(&opts.JSON, "json", false, "Print the result as JSON on stdout (setup output and progress go to stderr)")
 	return cmd
+}
+
+// recipePrepareOrQuit is runRecipePrepare for a user who may press Ctrl-C again
+// (see finishOrQuit). It calls closeAll once the work is over.
+func recipePrepareOrQuit(ctx context.Context, deps runDeps, opts runOptions, closeAll func(), repeated func() (<-chan os.Signal, func())) error {
+	deps.Live = &fanout.Live{}
+	return finishOrQuit(ctx, deps.ErrOut, deps.Live, repeated, func() error {
+		defer closeAll()
+		return runRecipePrepare(ctx, deps, opts)
+	})
 }
 
 func runRecipePrepare(ctx context.Context, deps runDeps, opts runOptions) error {
