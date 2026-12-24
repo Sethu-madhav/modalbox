@@ -12,12 +12,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
+	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 func newWakeCmd() *cobra.Command {
 	var acceptOlder bool
+	var gpu string
 
 	cmd := &cobra.Command{
 		Use:   "wake <name>",
@@ -28,7 +30,12 @@ When such a box stopped by itself (idle, session limit), its last state is in a
 snapshot that Modal takes at that moment. If Modal cannot say whether that
 snapshot exists, wake fails instead of quietly continuing from an older one, and
 can be tried again. --accept-older-snapshot continues from the older one when the
-last state cannot be had; what changed after it is lost.`,
+last state cannot be had; what changed after it is lost.
+
+A GPU box starts on the GPU type it was created with, and waits while Modal has
+none free. --gpu gives it another type, or a list in order of preference
+(L4,A10G,A100) that Modal chooses from by availability. The box keeps the new
+setting for later wakes, also those by ssh. Pause a running box first.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -48,6 +55,9 @@ last state cannot be had; what changed after it is lost.`,
 			if hub := newHubClient(cfg); hub != nil {
 				if acceptOlder {
 					return fmt.Errorf("--accept-older-snapshot is not available through a hub (%s); run it on the hub host", cfg.HubURL)
+				}
+				if gpu != "" {
+					return fmt.Errorf("--gpu is not available through a hub (%s); run it on the hub host", cfg.HubURL)
 				}
 				updated, err = hub.WakeBox(ctx, name)
 				if err != nil {
@@ -72,11 +82,10 @@ last state cannot be had; what changed after it is lost.`,
 				defer lifecycle.Close()
 
 				before := *box
-				if acceptOlder {
-					updated, err = lifecycle.WakeFromOlderSnapshot(ctx, box)
-				} else {
-					updated, err = lifecycle.EnsureRunning(ctx, box)
+				for _, note := range types.GPUNotes(gpu) {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Note: %s.\n", note)
 				}
+				updated, err = lifecycle.WakeWith(ctx, box, core.WakeOpts{AcceptOlder: acceptOlder, GPU: gpu})
 				if err != nil {
 					_ = st.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("wake failed: %v", err))
 					return err
@@ -105,6 +114,7 @@ last state cannot be had; what changed after it is lost.`,
 	}
 
 	cmd.Flags().BoolVar(&acceptOlder, "accept-older-snapshot", false, "If the last state of the box cannot be had, continue from its older snapshot and lose what changed after it")
+	cmd.Flags().StringVar(&gpu, "gpu", "", "Wake a paused GPU box on this GPU type instead, or on the first available of a list (L4,A10G,A100); later wakes use it too")
 
 	return cmd
 }

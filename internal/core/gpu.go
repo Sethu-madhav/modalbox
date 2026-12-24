@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -35,6 +36,17 @@ func gpuParams(spec string) (gpu string, gpus []string) {
 
 func isGPUPreferenceList(spec string) bool {
 	return len(types.SplitGPUList(spec)) > 1
+}
+
+// capacityHint is what to add to the error of a wake that failed because Modal
+// has no GPU of the types in spec free. It is empty for other errors.
+func capacityHint(err error, boxName, spec string) string {
+	var full modal.ResourceExhaustedError
+	if spec == "" || !errors.As(err, &full) {
+		return ""
+	}
+	return fmt.Sprintf(" Modal has no %s free right now. The files of the box are safe in its snapshot; `modalbox wake %s --gpu %s,<other types>` also accepts other GPUs, and `modalbox run --help` lists them",
+		strings.Join(types.SplitGPUList(spec), " or "), boxName, spec)
 }
 
 // probeGrantedGPU asks nvidia-smi inside the sandbox which GPU it has. Modal

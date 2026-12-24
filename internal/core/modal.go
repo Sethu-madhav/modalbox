@@ -1053,13 +1053,43 @@ func repoDirName(repoURL string) string {
 // It fails with types.ErrExitSnapshotUnknown instead of waking a box from a
 // snapshot that may not be its last state; see WakeFromOlderSnapshot.
 func (c *ModalClient) EnsureRunning(ctx context.Context, box *types.Box) (*types.Box, error) {
-	return c.ensureRunning(ctx, box, false)
+	return c.WakeWith(ctx, box, WakeOpts{})
 }
 
-func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, acceptOlder bool) (*types.Box, error) {
+// WakeOpts changes how WakeWith wakes a box. The zero value is EnsureRunning.
+type WakeOpts struct {
+	// AcceptOlder is WakeFromOlderSnapshot.
+	AcceptOlder bool
+	// GPU, if set, replaces the GPU type or preference list of the box, for this
+	// wake and, if it succeeds, for later ones.
+	GPU string
+}
+
+// WakeWith is EnsureRunning with options. It fails if opts.GPU differs from
+// what a running box was started with, because only a new sandbox can get
+// another GPU.
+func (c *ModalClient) WakeWith(ctx context.Context, box *types.Box, opts WakeOpts) (*types.Box, error) {
 	if box == nil {
 		return nil, fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
 	}
+	if opts.GPU != "" {
+		if box.Profile != types.ProfileGPU {
+			return nil, fmt.Errorf("%w: box %q has no GPU (profile %s), and a wake cannot add one; `modalbox up <name> --gpu ... --from %s` makes a GPU box with its files", types.ErrInvalidConfig, box.Name, box.Profile, box.Name)
+		}
+		gpus, err := NormalizeGPUList(opts.GPU)
+		if err != nil {
+			return nil, err
+		}
+		opts.GPU = strings.Join(gpus, ",")
+	}
+	woken, err := c.ensureRunning(ctx, box, opts)
+	if err == nil && opts.GPU != "" && woken.GPU != opts.GPU {
+		return nil, fmt.Errorf("%w: box %q is already running with --gpu %s; `modalbox pause %s` first, then wake it with --gpu %s", types.ErrInvalidConfig, woken.Name, woken.GPU, woken.Name, opts.GPU)
+	}
+	return woken, err
+}
+
+func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, opts WakeOpts) (*types.Box, error) {
 	if box.SandboxID == "" && box.SnapshotImageID == "" {
 		return nil, fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, box.Name)
 	}
@@ -1088,7 +1118,7 @@ func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, acceptO
 	if cur.IsPersistent() {
 		return c.ensurePersistentRunning(ctx, backend, cur)
 	}
-	return c.ensureGPURunning(ctx, backend, cur, acceptOlder)
+	return c.ensureGPURunning(ctx, backend, cur, opts)
 }
 
 func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandboxBackend, cur *types.Box) (*types.Box, error) {
@@ -1166,7 +1196,8 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 // ensureGPURunning wakes a box that is paused as a filesystem snapshot. With
 // acceptOlder it settles for an older snapshot when the last state of the box
 // cannot be had.
-func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBackend, cur *types.Box, acceptOlder bool) (*types.Box, error) {
+func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBackend, cur *types.Box, opts WakeOpts) (*types.Box, error) {
+	acceptOlder := opts.AcceptOlder
 	// olderImageID and olderInfo are the box's snapshot before an exit snapshot
 	// replaced it.
 	var olderImageID string
@@ -1283,7 +1314,13 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 
 	ports := cur.AllPorts()
 	env := buildBootstrapEnv("", cur.AuthToken, cur.Services, cur.EncryptedPort, rt, nil)
-	gpu, gpus := gpuParams(cur.GPU)
+	// cur keeps its own GPU until the new sandbox exists: a wake that fails must
+	// not change what the next one asks for.
+	wantGPU := cur.GPU
+	if opts.GPU != "" {
+		wantGPU = opts.GPU
+	}
+	gpu, gpus := gpuParams(wantGPU)
 	req := sandboxCreateRequest{
 		AppName: appName,
 		Image:   imageSpec{ImageID: cur.SnapshotImageID},
@@ -1295,7 +1332,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 			Runtime:                modalRuntimeFromType(rt),
 			GPU:                    gpu,
 			GPUs:                   gpus,
-			Tags:                   buildSandboxTags(cur.Name, cur.Profile, cur.GPU, cur.Tags, time.Now()),
+			Tags:                   buildSandboxTags(cur.Name, cur.Profile, wantGPU, cur.Tags, time.Now()),
 			IdleTimeout:            time.Duration(idleSecs) * time.Second,
 			Timeout:                time.Duration(sessionSecs) * time.Second,
 			EncryptedPorts:         ports,
@@ -1343,7 +1380,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	if err != nil {
 		goneImageID := cur.SnapshotImageID
 		if !isImageGoneError(err, goneImageID) {
-			return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w", goneImageID, err)
+			return nil, fmt.Errorf("recreate gpu sandbox from snapshot %s: %w%s", goneImageID, err, capacityHint(err, cur.Name, wantGPU))
 		}
 		goneErr := wakeImageGoneError(cur, cur.SnapshotInfo, goneImageID, olderImageID, time.Now(), err)
 		if olderImageID != "" {
@@ -1362,6 +1399,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		return nil, discardSandbox(ctx, newSB, fmt.Errorf("fetch tunnel url for recreated gpu sandbox %s: %w", newSB.ID(), err))
 	}
 
+	cur.GPU, cur.GPUGranted = wantGPU, ""
 	if isGPUPreferenceList(cur.GPU) {
 		// The recreated sandbox may land on a different preference entry.
 		cur.GPUGranted, _ = probeGrantedGPU(ctx, newSB, "ensure.gpu_probe")
