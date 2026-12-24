@@ -174,6 +174,7 @@ For other settings, run `./bin/modalbox-bench` yourself: `--profile`, `--gpu`, `
 
 ## What is unverified
 
+- **The current images.** The smaller `lite`, `gpu` and recipe images, and SSH host keys that each box makes for itself, have not been built or started on Modal.
 - **Everything added since the benchmark**, including `run`, recipes, `cost`, `reap`, `snapshot prune`, GPU preference lists and the MCP run tools, has unit tests with fakes but has not run against Modal.
 - **Idle timeout during a long command.** GPU boxes have an idle timeout of 5 to 10 minutes. Whether Modal counts a running command as activity is unknown. If it doesn't, a longer job can be stopped partway. Try one with your real job length before you start many.
 - **Limits on persistent sandboxes.** modalbox passes idle and session limits as experimental options that the SDK forwards without interpreting. Modal accepting them does not show that they take effect.
@@ -193,7 +194,7 @@ modalbox ls --refresh                        # status and estimated hourly rate
 modalbox pause --all
 ```
 
-SSH and SFTP run over Modal's exec stream into an on-demand `sshd -i`, so no SSH port is open. The default image is Ubuntu 24.04 with `claude`, `codex`, `t3`, Go, Node.js 22, Python 3, `gh`, `ripgrep`, `fd` and `tmux`. On `dev` boxes, Docker starts on first use.
+SSH and SFTP run over Modal's exec stream into an on-demand `sshd -i`, so no SSH port is open. Every box has Ubuntu 24.04, Python 3 and `git`. `dev` boxes also have `claude`, `codex`, Go, Node.js 22, `gh`, a C compiler, `ripgrep`, `fd` and `tmux`, and Docker, which starts on first use. `lite` and `gpu` boxes leave these out so that their image stays small; install what a job needs with `sudo apt-get install` (`build-essential python3-dev` for Python packages that compile), and Python packages in a virtual environment (`python3 -m venv`).
 
 | Profile | Runtime | CPU / memory floor | Idle timeout | How it pauses |
 | :--- | :--- | :--- | :--- | :--- |

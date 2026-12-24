@@ -168,11 +168,27 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 
 ## 9. Images
 
-The default image is `ubuntu:24.04` plus `DefaultImageCommands`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step.
+The default image is `ubuntu:24.04` plus `DefaultImageLayers`, built on Modal. No local Docker is needed. Keep `internal/core/image.go`, `image/Dockerfile`, `image/init.sh` and `image/docker-lazy.sh` in step; a test compares the packages, the Go version and the `sshd` settings of the first two.
+
+| Box | Layers |
+| :--- | :--- |
+| `lite`, `gpu` | Slim base, scripts |
+| `dev` on gVisor | Slim base, developer tools, scripts |
+| Any box on the VM runtime | Slim base, developer tools with Docker, scripts |
+
+Docker is left out on gVisor because `dockerd` doesn't work there. **The scripts, `init.sh` and `docker-lazy.sh`, are always the last layer.** Each `DockerfileCommands` call is cached as a layer of its own, so an edit to a script doesn't rebuild the packages or a recipe's CUDA extensions. Don't put anything after them.
 
 A recipe image is built in this order:
 
 1. **The recipe's base**, which must be Ubuntu 22.04 or 24.04; the first step checks this and fails the build otherwise.
-2. **The portable modalbox layer.** It clears `ENTRYPOINT`, because Modal replaces only `CMD` and an entrypoint in the base would wrap `modalbox-init`. It keeps the base image's `PATH` and picks the Docker apt suite from `/etc/os-release`.
+2. **The slim base in its portable form.** It clears `ENTRYPOINT`, because Modal replaces only `CMD` and an entrypoint in the base would wrap `modalbox-init`, and it keeps the base image's `PATH`. It has no compiler and no Node.js, so a recipe installs what it needs.
 3. **The recipe's commands**, one `DockerfileCommands` call each, so that each is cached as its own layer. Only `RUN`, `ENV` and `WORKDIR` are allowed. Modal ignores `USER` and builds as root.
 4. **Environment capture** into `/etc/profile.d/00-modalbox-image-env.sh`. SSH logins and `sudo` don't inherit the container's `ENV`, so without this a CUDA image's `PATH` and `LD_LIBRARY_PATH` would be missing.
+5. **`init.sh`.**
+
+**SSH host keys** are not in the image, because every box built from it would share them. `init.sh` makes them on the first start. PID 1 and `--bootstrap` can do that at the same time, so the ed25519 key is made under another name and hard-linked into place, which only one of them can do. PID 1 alone makes the other types, last, because an RSA key can take seconds.
+
+- A snapshot keeps the keys, so a woken box, a clone and a box made with `--from` have the key of their source. `known_hosts` has one entry per box name, so that causes no warning.
+- A new box under an old name has a new key, and `accept-new` refuses a changed one. `boxops.PersistCreated` and `Forget` therefore drop the name from `known_hosts`. That reaches only this machine: a hub client that connected to the earlier box has to remove the entry itself.
+
+**Older versions of `init.sh`** are in snapshots and on the disks of persistent boxes, and never get replaced. `image/testdata/init-v0.2.0.sh` is the last one with the auth proxy. `image/compat_test.go` runs it with what this version sends, and runs the current script on a filesystem that it left behind.
