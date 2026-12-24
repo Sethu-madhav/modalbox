@@ -32,7 +32,7 @@ Before you push, run `make check`, `make build-all` and the Windows vet. CI runs
 | `internal/setup`, `internal/userfile` | Setting up desktop clients; safe edits of files the user owns |
 | `internal/store` | SQLite state (`state.db`) |
 | `internal/types` | Shared types and interfaces, GPU list, prices |
-| `image/` | What runs inside a box: `init.sh` (PID 1, auth proxy), Dockerfile |
+| `image/` | What runs inside a box: `init.sh` (PID 1, SSH host keys, recipe services), Dockerfile |
 | `recipes/` | Built-in workloads as TOML, embedded in the binary |
 
 ## Rules that are easy to break
