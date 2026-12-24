@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -55,9 +57,13 @@ func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.S
 	fmt.Fprintf(errOut, "Pausing box %q, which keeps its disk and stops the billing. This can take many minutes if a lot was installed...\n", box.Name)
 	paused, perr := lc.Pause(cctx, box)
 	if perr == nil {
-		if paused != nil {
-			_ = st.UpdateBox(cctx, paused)
-		}
+		_, perr = boxops.SavePaused(cctx, st, lc, box, paused)
+	}
+	if errors.Is(perr, types.ErrPausedNotSaved) {
+		// Terminating the sandbox could delete the files.
+		return fmt.Errorf("recipe %s: setup failed on box %q: %v; %w", r.Name, box.Name, cause, perr)
+	}
+	if perr == nil {
 		_ = st.LogEvent(cctx, box.Name, types.EventPaused, "after recipe setup failure")
 		fmt.Fprintf(errOut, "The box %q is kept and paused ($0/hr) so you can see what went wrong.\n\n", box.Name)
 		fmt.Fprintf(errOut, "  Get in:     modalbox ssh %s   (wakes it)\n", box.Name)
@@ -73,7 +79,12 @@ func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.S
 			fmt.Fprintf(errOut, "Could not terminate sandbox %s either: %v\n", box.SandboxID, terr)
 			fmt.Fprintf(errOut, "It keeps billing until its idle timeout (%s). Remove it with: modalbox rm %s\n", formatDurationShort(box.IdleSecs), box.Name)
 		} else {
-			_ = st.UpdateBoxStatus(cctx, box.Name, types.StatusStopped, time.Now().UTC())
+			if cur, err := st.GetBox(cctx, box.Name); err == nil && cur.SameBox(box) {
+				box = cur // the failed pause can have saved a snapshot
+			}
+			if err := st.UpdateBoxStatus(cctx, box, types.StatusStopped, time.Now().UTC()); err != nil {
+				fmt.Fprintf(errOut, "Warning: could not record that box %q is stopped: %v\n", box.Name, err)
+			}
 			_ = st.LogEvent(cctx, box.Name, types.EventError, "sandbox terminated after recipe setup failure")
 			fmt.Fprintf(errOut, "Sandbox terminated. Remove the record with: modalbox rm %s\n", box.Name)
 		}

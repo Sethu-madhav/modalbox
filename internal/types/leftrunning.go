@@ -11,9 +11,22 @@ import (
 // and that no local record points at.
 const SandboxCleanupTimeout = 2 * time.Minute
 
-// ErrSandboxLeftRunning is wrapped by errors after which a sandbox without a
-// local record may still be running and billing.
+// ErrSandboxLeftRunning is wrapped by errors after which a sandbox that should
+// have ended may still be running and billing. Most have no local record.
 var ErrSandboxLeftRunning = errors.New("a sandbox may still be running and billing")
+
+// ErrPausedNotSaved is wrapped by errors after which a box is paused on Modal,
+// but its local record does not say so. The error names what holds its files.
+var ErrPausedNotSaved = errors.New("the box was paused, but its record could not be saved")
+
+// PausedNotSavedError reports that box was paused but not saved because of err.
+func PausedNotSavedError(box *Box, err error) error {
+	files := fmt.Sprintf("its files are in sandbox %s", box.SandboxID)
+	if !box.IsPersistent() && box.SnapshotImageID != "" {
+		files = fmt.Sprintf("its files are in image %s, from which `modalbox up <new-box> --from %s` starts a box", box.SnapshotImageID, box.SnapshotImageID)
+	}
+	return fmt.Errorf("%w: box %q, sandbox %s: %w; %s", ErrPausedNotSaved, box.Name, box.SandboxID, err, files)
+}
 
 // LeftRunningError reports that sandboxID, which has no local record, could not
 // be terminated because of err.

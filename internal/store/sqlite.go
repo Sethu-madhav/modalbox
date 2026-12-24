@@ -215,7 +215,8 @@ CREATE TABLE IF NOT EXISTS boxes (
 	tags_json TEXT NOT NULL DEFAULT '{}',
 	source_image_id TEXT NOT NULL DEFAULT '',
 	tags_rejected INTEGER NOT NULL DEFAULT 0,
-	exit_snapshot_rejected INTEGER NOT NULL DEFAULT 0
+	exit_snapshot_rejected INTEGER NOT NULL DEFAULT 0,
+	revision INTEGER NOT NULL DEFAULT 1
 );`
 
 	if _, err := s.db.Exec(createBoxesSQL); err != nil {
@@ -237,16 +238,11 @@ CREATE TABLE IF NOT EXISTS boxes (
 		{"source_image_id", `ALTER TABLE boxes ADD COLUMN source_image_id TEXT NOT NULL DEFAULT '';`},
 		{"tags_rejected", `ALTER TABLE boxes ADD COLUMN tags_rejected INTEGER NOT NULL DEFAULT 0;`},
 		{"exit_snapshot_rejected", `ALTER TABLE boxes ADD COLUMN exit_snapshot_rejected INTEGER NOT NULL DEFAULT 0;`},
+		{"revision", `ALTER TABLE boxes ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;`},
 	}
 	for _, col := range boxColumns {
-		hasCol, err := s.tableHasColumn("boxes", col.name)
-		if err != nil {
+		if err := s.addColumn("boxes", col.name, col.ddl); err != nil {
 			return err
-		}
-		if !hasCol {
-			if _, err := s.db.Exec(col.ddl); err != nil {
-				return fmt.Errorf("add %s column to boxes: %w", col.name, err)
-			}
 		}
 	}
 
@@ -275,14 +271,8 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_box_name_created_at
 		return fmt.Errorf("create snapshot_images table: %w", err)
 	}
 	for _, col := range snapshotImageColumns {
-		hasCol, err := s.tableHasColumn("snapshot_images", col.name)
-		if err != nil {
+		if err := s.addColumn("snapshot_images", col.name, col.ddl); err != nil {
 			return err
-		}
-		if !hasCol {
-			if _, err := s.db.Exec(col.ddl); err != nil {
-				return fmt.Errorf("add %s column to snapshot_images: %w", col.name, err)
-			}
 		}
 	}
 
@@ -307,6 +297,21 @@ CREATE INDEX IF NOT EXISTS idx_events_box_name_created_at
 		return fmt.Errorf("create events index: %w", err)
 	}
 
+	return nil
+}
+
+// addColumn runs ddl unless table already has the column. Several processes can
+// open an old database at once, so another one may add the column first.
+func (s *SQLiteStore) addColumn(table, column, ddl string) error {
+	if has, err := s.tableHasColumn(table, column); err != nil || has {
+		return err
+	}
+	if _, err := s.db.Exec(ddl); err != nil {
+		if has, checkErr := s.tableHasColumn(table, column); checkErr == nil && has {
+			return nil
+		}
+		return fmt.Errorf("add %s column to %s: %w", column, table, err)
+	}
 	return nil
 }
 
@@ -391,9 +396,10 @@ INSERT INTO boxes (
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
 	gpu_granted, tags_json, source_image_id,
-	tags_rejected, exit_snapshot_rejected
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+	tags_rejected, exit_snapshot_rejected, revision
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
 
+	const initialRevision int64 = 1
 	_, err = s.db.ExecContext(
 		ctx,
 		query,
@@ -422,6 +428,7 @@ INSERT INTO boxes (
 		box.SourceImageID,
 		box.TagsRejected,
 		box.ExitSnapshotRejected,
+		initialRevision,
 	)
 	if err != nil {
 		if isUniqueConstraintError(err) {
@@ -429,6 +436,7 @@ INSERT INTO boxes (
 		}
 		return fmt.Errorf("insert box %q: %w", box.Name, err)
 	}
+	box.Revision = initialRevision
 	return nil
 }
 
@@ -442,7 +450,7 @@ SELECT
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
 	gpu_granted, tags_json, source_image_id,
-	tags_rejected, exit_snapshot_rejected
+	tags_rejected, exit_snapshot_rejected, revision
 FROM boxes
 WHERE name = ?;`
 
@@ -470,7 +478,7 @@ SELECT
 	services_json, secrets_json, volumes_json, repo_url,
 	status, snapshot_image_id, created_at, last_active_at,
 	gpu_granted, tags_json, source_image_id,
-	tags_rejected, exit_snapshot_rejected
+	tags_rejected, exit_snapshot_rejected, revision
 FROM boxes
 ORDER BY name ASC;`
 
@@ -497,9 +505,8 @@ ORDER BY name ASC;`
 	return boxes, nil
 }
 
-// UpdateBox updates all mutable fields of an existing box. Returns
-// types.ErrBoxNotFound if it is missing or the name belongs to another box by now
-// (see types.Box.SameBox).
+// UpdateBox implements types.Store. On success it advances box.Revision, so box
+// can be changed and saved again.
 func (s *SQLiteStore) UpdateBox(ctx context.Context, box *types.Box) error {
 	if box == nil {
 		return fmt.Errorf("%w: box must not be nil", types.ErrInvalidConfig)
@@ -564,11 +571,9 @@ UPDATE boxes SET
 	tags_json = ?,
 	source_image_id = ?,
 	tags_rejected = ?,
-	exit_snapshot_rejected = ?
-WHERE name = ? AND (
-	(sandbox_id <> '' AND sandbox_id = ?) OR
-	CASE WHEN auth_token <> '' AND ? <> '' THEN auth_token = ? ELSE created_at = ? END
-);`
+	exit_snapshot_rejected = ?,
+	revision = revision + 1
+WHERE name = ? AND revision = ? AND ` + sameBoxSQL + `;`
 
 	res, err := s.db.ExecContext(
 		ctx,
@@ -598,6 +603,7 @@ WHERE name = ? AND (
 		box.TagsRejected,
 		box.ExitSnapshotRejected,
 		box.Name,
+		box.Revision,
 		box.SandboxID, box.AuthToken, box.AuthToken, formatTime(createdAt),
 	)
 	if err != nil {
@@ -609,30 +615,63 @@ WHERE name = ? AND (
 		return fmt.Errorf("check updated rows for %q: %w", box.Name, err)
 	}
 	if affected == 0 {
-		return fmt.Errorf("%w: %s", types.ErrBoxNotFound, box.Name)
+		return s.changedBoxError(ctx, box)
 	}
+	box.Revision++
 	return nil
 }
 
-// UpdateBoxStatus updates a box's status and last_active_at timestamp.
-// Returns types.ErrBoxNotFound if no box matches name.
-func (s *SQLiteStore) UpdateBoxStatus(ctx context.Context, name string, status types.BoxStatus, lastActive time.Time) error {
+// sameBoxSQL is types.Box.SameBox for a row of boxes. Its parameters are the
+// sandbox ID, the auth token twice, and the creation time.
+const sameBoxSQL = `(
+	(sandbox_id <> '' AND sandbox_id = ?) OR
+	CASE WHEN auth_token <> '' AND ? <> '' THEN auth_token = ? ELSE created_at = ? END
+)`
+
+// changedBoxError says why an update of box matched no row.
+func (s *SQLiteStore) changedBoxError(ctx context.Context, box *types.Box) error {
+	cur, err := s.GetBox(ctx, box.Name)
+	switch {
+	case err != nil:
+		return err
+	case !cur.SameBox(box):
+		return fmt.Errorf("%w: %s", types.ErrBoxNotFound, box.Name)
+	}
+	return fmt.Errorf("%w: %s (read at revision %d with sandbox %q and status %s, now %d with %q and %s)", types.ErrBoxConflict,
+		box.Name, box.Revision, box.SandboxID, box.Status, cur.Revision, cur.SandboxID, cur.Status)
+}
+
+// UpdateBoxStatus implements types.Store. It does not advance the revision:
+// callers hold no lock, and a pause or wake that is under way must still be able
+// to save its result. If only the activity is new, the revision may also have
+// advanced, since a snapshot saved meanwhile does not make that wrong.
+func (s *SQLiteStore) UpdateBoxStatus(ctx context.Context, box *types.Box, status types.BoxStatus, lastActive time.Time) error {
+	if box == nil || strings.TrimSpace(box.Name) == "" {
+		return fmt.Errorf("%w: box and box name are required", types.ErrInvalidConfig)
+	}
 	if lastActive.IsZero() {
 		lastActive = time.Now().UTC()
 	}
 
-	const query = `UPDATE boxes SET status = ?, last_active_at = ? WHERE name = ?;`
-	res, err := s.db.ExecContext(ctx, query, string(status), formatTime(lastActive), name)
-	if err != nil {
-		return fmt.Errorf("update status for box %q: %w", name, err)
+	unchanged, seen := "revision = ?", any(box.Revision)
+	if status == box.Status {
+		unchanged, seen = "status = ?", string(box.Status)
 	}
-
+	res, err := s.db.ExecContext(ctx, `
+UPDATE boxes SET status = ?, last_active_at = ?
+WHERE name = ? AND sandbox_id = ? AND `+unchanged+` AND `+sameBoxSQL+`;`,
+		string(status), formatTime(lastActive),
+		box.Name, box.SandboxID, seen,
+		box.SandboxID, box.AuthToken, box.AuthToken, formatTime(box.CreatedAt))
+	if err != nil {
+		return fmt.Errorf("update status for box %q: %w", box.Name, err)
+	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("check updated status rows for %q: %w", name, err)
+		return fmt.Errorf("check updated status rows for %q: %w", box.Name, err)
 	}
 	if affected == 0 {
-		return fmt.Errorf("%w: %s", types.ErrBoxNotFound, name)
+		return s.changedBoxError(ctx, box)
 	}
 	return nil
 }
@@ -920,6 +959,7 @@ func scanBox(r rowScanner) (*types.Box, error) {
 		&box.SourceImageID,
 		&box.TagsRejected,
 		&box.ExitSnapshotRejected,
+		&box.Revision,
 	)
 	if err != nil {
 		return nil, err

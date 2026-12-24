@@ -243,15 +243,6 @@ func TestRecipeImageLayers(t *testing.T) {
 	}
 }
 
-func TestFallbackInitScriptNoDefault3773AndGeneratesHostKeys(t *testing.T) {
-	if strings.Contains(fallbackInitScript, "3773") {
-		t.Error("fallbackInitScript must not default MODALBOX_PORT to 3773")
-	}
-	if !strings.Contains(fallbackInitScript, "ssh-keygen -A") {
-		t.Error("fallbackInitScript must generate SSH host keys when missing")
-	}
-}
-
 func TestBuildImageSpecPrefersImageBuild(t *testing.T) {
 	opts := types.CreateOpts{Image: "ghcr.io/org/dev:latest", ImageBuild: types.ImageBuild{Commands: []string{"RUN true"}}}
 	spec := buildImageSpec(opts)

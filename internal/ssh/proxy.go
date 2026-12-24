@@ -263,9 +263,12 @@ func resolveAndWakeBox(
 	metadataChanged := updated.SandboxID != prevSandboxID || updated.TunnelURL != prevTunnelURL ||
 		!maps.Equal(updated.TunnelURLs, prevTunnelURLs)
 
+	// As boxops.SaveWoken, which this package cannot import.
 	if statusChanged || metadataChanged {
-		if err := store.UpdateBox(ctx, updated); err != nil {
-			_, _ = fmt.Fprintf(stderr, "[modalbox] warning: persist updated box %s: %v\n", updated.Name, err)
+		if !types.PersistsTo(lifecycle, store) {
+			if err := store.UpdateBox(ctx, updated); err != nil {
+				_, _ = fmt.Fprintf(stderr, "[modalbox] warning: persist updated box %s: %v\n", updated.Name, err)
+			}
 		}
 		if prevStatus != types.StatusRunning && updated.Status == types.StatusRunning {
 			detail := fmt.Sprintf("woken via ssh (%s -> %s, sandbox=%s)", prevStatus, updated.Status, updated.SandboxID)
@@ -274,7 +277,8 @@ func resolveAndWakeBox(
 			}
 		}
 	} else {
-		if err := store.UpdateBoxStatus(ctx, updated.Name, updated.Status, updated.LastActiveAt); err != nil {
+		err := store.UpdateBoxStatus(ctx, updated, updated.Status, updated.LastActiveAt)
+		if err != nil && !errors.Is(err, types.ErrBoxConflict) {
 			_, _ = fmt.Fprintf(stderr, "[modalbox] warning: update box status for %s: %v\n", updated.Name, err)
 		}
 	}

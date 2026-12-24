@@ -73,6 +73,13 @@ func (l *Live) ended(name string) {
 	}
 }
 
+// Creating, Pausing and Ended are for a command that handles its sandbox itself,
+// without a Fleet. They record that the sandbox may exist from now on, that it is
+// to be paused, and that it is not of interest any more.
+func (l *Live) Creating(name string) { l.set(name, doingCreate) }
+func (l *Live) Pausing(name string)  { l.set(name, doingPause) }
+func (l *Live) Ended(name string)    { l.ended(name) }
+
 // Hold records that a command in the sandbox has finished and that its output
 // exists only there.
 func (l *Live) Hold(name string, u *Unsaved) {

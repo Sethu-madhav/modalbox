@@ -407,6 +407,115 @@ func TestCoalescingWriterAbortReleasesBlockedWriter(t *testing.T) {
 	}
 }
 
+// Abort during a write returns at once, and dst is closed after that write.
+func TestDirectStdinAbortDuringWrite(t *testing.T) {
+	t.Setenv(ExecStdinChunkEnv, "off")
+	dst := &slowStdin{gate: make(chan struct{}), started: make(chan struct{}, 1)}
+	w := WrapExecStdin(dst)
+	inFlight, queued := make(chan error, 1), make(chan error, 1)
+	write := func(res chan<- error) { _, err := w.Write([]byte("x")); res <- err }
+	go write(inFlight)
+	waitDone(t, dst.started, "the first write")
+	go write(queued)
+
+	reason := errors.New("session ended")
+	step := make(chan struct{})
+	go func() {
+		defer close(step)
+		w.Abort(reason)
+		if _, err := w.Write([]byte("late")); !errors.Is(err, reason) {
+			t.Errorf("Write after Abort = %v", err)
+		}
+		w.Abort(nil) // the first reason stays
+	}()
+	waitDone(t, step, "Abort and a later Write, which must not wait for the write in flight")
+	closed := make(chan error, 1)
+	go func() { closed <- w.Close() }()
+	select {
+	case <-w.Done():
+		t.Error("Done before the write in flight has returned")
+	case <-time.After(20 * time.Millisecond):
+	}
+	if n := dst.closes.Load(); n != 0 {
+		t.Errorf("dst.Close called %d times during a write", n)
+	}
+
+	close(dst.gate)
+	waitDone(t, w.Done(), "dst.Close after the write")
+	if err := <-inFlight; err != nil {
+		t.Errorf("the write in flight = %v", err)
+	}
+	if err := <-queued; !errors.Is(err, reason) {
+		t.Errorf("the waiting write = %v", err)
+	}
+	if err := <-closed; !errors.Is(err, reason) {
+		t.Errorf("Close = %v", err)
+	}
+	if dst.writes.Load() != 1 || dst.closes.Load() != 1 || dst.overlap.Load() {
+		t.Errorf("%d writes, %d closes, overlap %v", dst.writes.Load(), dst.closes.Load(), dst.overlap.Load())
+	}
+}
+
+// unlockedStdin counts bytes without a lock, like the SDK's exec stdin, so the
+// race detector sees calls that are not serialized.
+type unlockedStdin struct{ offset, closes int }
+
+func (u *unlockedStdin) Write(p []byte) (int, error) {
+	if u.closes > 0 {
+		return 0, io.ErrClosedPipe
+	}
+	u.offset += len(p)
+	return len(p), nil
+}
+
+func (u *unlockedStdin) Close() error { u.offset++; u.closes++; return nil }
+
+func TestDirectStdinSerializesCalls(t *testing.T) {
+	t.Setenv(ExecStdinChunkEnv, "0")
+	for i := range 200 {
+		dst := &unlockedStdin{}
+		w := WrapExecStdin(dst)
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for {
+					if _, err := w.Write([]byte("abc")); err != nil {
+						return
+					}
+				}
+			})
+		}
+		wg.Go(func() { _ = w.Close() })
+		if i%2 == 0 {
+			wg.Go(func() { w.Abort(nil) })
+		}
+		wg.Wait()
+		waitDone(t, w.Done(), "dst.Close")
+		if dst.closes != 1 || dst.offset%3 != 1 {
+			t.Fatalf("closed %d times, offset %d", dst.closes, dst.offset)
+		}
+	}
+}
+
+func TestDirectStdinCloseReturnsItsError(t *testing.T) {
+	t.Setenv(ExecStdinChunkEnv, "off")
+	broken := errors.New("no such exec")
+	w := WrapExecStdin(failingClose{broken})
+	for range 2 {
+		if err := w.Close(); !errors.Is(err, broken) {
+			t.Errorf("Close = %v", err)
+		}
+	}
+	if _, err := w.Write(nil); err == nil {
+		t.Error("Write after Close succeeded")
+	}
+}
+
+type failingClose struct{ err error }
+
+func (failingClose) Write(p []byte) (int, error) { return len(p), nil }
+func (f failingClose) Close() error              { return f.err }
+
 func TestCoalescingWriterBackpressureBoundsMemory(t *testing.T) {
 	const maxChunk = 32 * 1024
 	gate := make(chan struct{})

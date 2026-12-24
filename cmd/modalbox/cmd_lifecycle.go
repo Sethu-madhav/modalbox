@@ -89,7 +89,7 @@ last state cannot be had; what changed after it is lost.`,
 				}
 				updated.LastActiveAt = time.Now().UTC()
 
-				if err := boxops.SaveWoken(ctx, st, before, updated); err != nil {
+				if err := boxops.SaveWoken(ctx, st, lifecycle, before, updated); err != nil {
 					return fmt.Errorf("update box state: %w", err)
 				}
 				_ = st.LogEvent(ctx, updated.Name, types.EventWoken, fmt.Sprintf("sandbox=%s", updated.SandboxID))
@@ -304,14 +304,52 @@ func pauseAllBoxes(
 	return errors.Join(errs...)
 }
 
+type rmDeps struct {
+	openStore    func() (types.Store, error)
+	newLifecycle func(cfg *types.Config, st types.Store) (types.LifecycleClient, func(), error)
+	closeSSH     func(ctx context.Context, host string) error
+}
+
+func defaultRmDeps() rmDeps {
+	return rmDeps{
+		openStore: func() (types.Store, error) {
+			return openLocalStore()
+		},
+		newLifecycle: func(cfg *types.Config, st types.Store) (types.LifecycleClient, func(), error) {
+			mc, err := newLifecycleClient(cfg, st)
+			if err != nil {
+				return nil, nil, err
+			}
+			return mc, mc.Close, nil
+		},
+		closeSSH: ssh.CloseControlMaster,
+	}
+}
+
 func newRmCmd() *cobra.Command {
-	var force bool
+	return newRmCmdWith(defaultRmDeps())
+}
+
+func newRmCmdWith(deps rmDeps) *cobra.Command {
+	var (
+		yes   bool
+		force bool
+	)
 
 	cmd := &cobra.Command{
 		Use:     "rm <name>",
 		Aliases: []string{"remove", "delete"},
 		Short:   "Terminate and remove a devbox",
-		Args:    cobra.ExactArgs(1),
+		Long: `Terminates the box's Modal sandbox and deletes its local record.
+
+If terminating the sandbox fails, the command returns an error and keeps the
+local record so you can retry with 'modalbox rm <name>' instead of losing track
+of a running sandbox.
+
+Use --yes (-y) to skip the confirmation prompt in scripts while keeping this
+safety check. Use --force (-f) only when you want to drop the local record even
+if the sandbox could not be terminated.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			out := cmd.OutOrStdout()
@@ -330,7 +368,7 @@ func newRmCmd() *cobra.Command {
 				return fmt.Errorf("cannot run `modalbox rm` against secondary hub client (%s): removing boxes must be run on the hub host to avoid split-brain state.db", cfg.HubURL)
 			}
 
-			st, err := openLocalStore()
+			st, err := deps.openStore()
 			if err != nil {
 				return err
 			}
@@ -341,7 +379,7 @@ func newRmCmd() *cobra.Command {
 				return err
 			}
 
-			if !force {
+			if !yes && !force {
 				fmt.Fprintf(errOut, "Terminate and remove box %q (sandbox %s)? [y/N]: ", box.Name, box.SandboxID)
 				reader := bufio.NewReader(cmd.InOrStdin())
 				line, readErr := reader.ReadString('\n')
@@ -357,17 +395,21 @@ func newRmCmd() *cobra.Command {
 			}
 
 			// Close any lingering local SSH ControlMaster mux socket before terminating.
-			_ = ssh.CloseControlMaster(ctx, box.SSHHost())
+			if deps.closeSSH != nil {
+				_ = deps.closeSSH(ctx, box.SSHHost())
+			}
 
 			var lifecycle types.LifecycleClient
-			modalClient, lcErr := newLifecycleClient(cfg, st)
+			lc, closeLC, lcErr := deps.newLifecycle(cfg, st)
 			if lcErr != nil {
 				if !force {
 					return lcErr
 				}
 			} else {
-				defer modalClient.Close()
-				lifecycle = modalClient
+				if closeLC != nil {
+					defer closeLC()
+				}
+				lifecycle = lc
 			}
 
 			left := false
@@ -388,6 +430,7 @@ func newRmCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Skip the confirmation prompt while still keeping the local record if terminating the sandbox fails")
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation, and drop the local record even if the sandbox could not be terminated and may still be running and billing")
 
 	return cmd

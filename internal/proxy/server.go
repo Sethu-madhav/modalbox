@@ -101,6 +101,7 @@ type Server struct {
 	// authLimiter throttles failed hub-token attempts from remote clients
 	// across the login form, header credentials and the session cookie.
 	authLimiter *authLimiter
+	pauses      pauseTracker
 }
 
 // NewServer constructs a new reverse proxy and hub API server.
@@ -232,18 +233,21 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	select {
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+			err = nil
 		}
-		return err
+		s.pauses.stop()
+		return errors.Join(err, s.pauses.wait(types.SandboxCleanupTimeout))
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		s.pauses.stop()
 		_ = httpSrv.Shutdown(shutdownCtx)
 		err := <-errCh
-		if err == nil || errors.Is(err, http.ErrServerClosed) {
-			return nil
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
 		}
-		return err
+		// The caller closes the store and the Modal client next.
+		return errors.Join(err, s.pauses.wait(types.SandboxCleanupTimeout))
 	}
 }
 
@@ -556,23 +560,26 @@ func (s *Server) handlePauseBox(w http.ResponseWriter, r *http.Request, name str
 		return
 	}
 
-	updated, err := s.lifecycle.Pause(r.Context(), box)
+	// A client that hangs up must not end the pause halfway.
+	pauseCtx, done, ok := s.pauses.start(r.Context(), box.Name)
+	if !ok {
+		writeJSONError(w, http.StatusServiceUnavailable, "the hub is shutting down")
+		return
+	}
+	defer func() { done(err) }()
+
+	_ = closeControlMaster(pauseCtx, box.SSHHost())
+
+	var updated *types.Box
+	if updated, err = s.lifecycle.Pause(pauseCtx, box); err == nil {
+		updated, err = boxops.SavePaused(pauseCtx, s.store, s.lifecycle, box, updated)
+	}
 	if err != nil {
-		_ = s.store.LogEvent(r.Context(), box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
+		_ = s.store.LogEvent(context.WithoutCancel(pauseCtx), box.Name, types.EventError, fmt.Sprintf("pause failed: %v", err))
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("pause box %q: %v", name, err))
 		return
 	}
-	if updated == nil {
-		updated = box
-	}
-	if updated.Status == "" {
-		updated.Status = types.StatusPaused
-	}
-	if err := s.store.UpdateBox(r.Context(), updated); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("update box: %v", err))
-		return
-	}
-	_ = s.store.LogEvent(r.Context(), updated.Name, types.EventPaused, "paused via hub api")
+	_ = s.store.LogEvent(context.WithoutCancel(pauseCtx), updated.Name, types.EventPaused, "paused via hub api")
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -853,7 +860,7 @@ func (s *Server) ensureBoxRunning(ctx context.Context, box *types.Box, detail st
 		updated.Status = types.StatusRunning
 	}
 	updated.LastActiveAt = time.Now().UTC()
-	if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
+	if err := boxops.SaveWoken(ctx, s.store, s.lifecycle, before, updated); err != nil {
 		if updated.Warning != "" {
 			err = fmt.Errorf("%w (warning: %s)", err, updated.Warning)
 		}

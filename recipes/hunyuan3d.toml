@@ -82,28 +82,30 @@ port = 8080
 command = "exec .venv/bin/python gradio_app.py --model_path tencent/Hunyuan3D-2.1 --subfolder hunyuan3d-dit-v2-1 --texgen_model_path tencent/Hunyuan3D-2.1 --host 0.0.0.0 --port 8080"
 
 [batch]
-# ~/batch-in/*.png|jpg|webp -> output_dir/<name>.glb (untextured shape) and
-# <name>_textured.glb, following upstream demo.py.
+# ~/inputs/*.png|jpg|webp (MODALBOX_INPUT) -> output_dir/<name>.glb (untextured
+# shape) and <name>_textured.glb, following upstream demo.py.
 # With several sandboxes (`modalbox run -n 4`) each takes every 4th file.
 # MODALBOX_ITEM (`--item NAME`) names one file instead, but then the model is
 # loaded again for every item.
 workdir = "/home/dev/Hunyuan3D-2.1"
+input_dir = "/home/dev/inputs"
 output_dir = "/home/dev/batch-out"
 command = '''
 set -euo pipefail
 mkdir -p "${MODALBOX_OUTPUT:-/home/dev/batch-out}"
 .venv/bin/python - <<'PY'
 import glob, os, sys
+in_dir = os.environ.get("MODALBOX_INPUT", "/home/dev/inputs")
 out_dir = os.environ.get("MODALBOX_OUTPUT", "/home/dev/batch-out")
 item = os.environ.get("MODALBOX_ITEM")
 if item:
-    files = [os.path.join("/home/dev/batch-in", item)]
+    files = [os.path.join(in_dir, item)]
     if not os.path.isfile(files[0]):
         sys.exit("no such image: " + files[0])
 else:
-    files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
+    files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob(os.path.join(in_dir, "*." + ext)))
     if not files:
-        sys.exit("no images in /home/dev/batch-in")
+        sys.exit("no images in " + in_dir)
     files = files[int(os.environ.get("MODALBOX_RUN_INDEX", "0"))::int(os.environ.get("MODALBOX_RUN_COUNT", "1"))]
     if not files:
         print("fewer images than sandboxes; nothing to do here")

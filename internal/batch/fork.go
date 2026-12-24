@@ -279,6 +279,22 @@ func Fork(ctx context.Context, deps Deps, opts ForkOptions) (*ForkResult, error)
 
 	console := fanout.NewConsole(deps.Out, deps.ErrOut, opts.JSON)
 
+	collectRoot, started := "", false
+	var collector Collector
+	if opts.CollectDir != "" {
+		// Before anything is billed: the patches need a place to go to.
+		collectRoot = filepath.Join(opts.CollectDir, runID)
+		if err := os.MkdirAll(collectRoot, 0o755); err != nil {
+			return nil, fmt.Errorf("create collect directory: %w", err)
+		}
+		collector = &patchCollector{deps: deps, console: console, collectRoot: collectRoot}
+		defer func() {
+			if !started {
+				_ = os.Remove(collectRoot) // only if empty
+			}
+		}()
+	}
+
 	mode := "no command"
 	if len(opts.Command) > 0 {
 		mode = "command: " + strings.Join(opts.Command, " ")
@@ -297,6 +313,7 @@ func Fork(ctx context.Context, deps Deps, opts ForkOptions) (*ForkResult, error)
 		m.Opts.Image = imageID
 	}
 
+	started = true
 	res := &ForkResult{
 		RunID:             runID,
 		Tags:              tags,
@@ -305,18 +322,9 @@ func Fork(ctx context.Context, deps Deps, opts ForkOptions) (*ForkResult, error)
 		SnapshotImageID:   imageID,
 		Command:           opts.Command,
 		After:             opts.After,
+		CollectDir:        collectRoot,
 		EstHourlyUSD:      hourly,
 		Clones:            clones,
-	}
-
-	var collector Collector
-	if opts.CollectDir != "" {
-		collectRoot := filepath.Join(opts.CollectDir, runID)
-		res.CollectDir = collectRoot
-		if err := os.MkdirAll(collectRoot, 0o755); err != nil {
-			return nil, fmt.Errorf("create collect directory: %w", err)
-		}
-		collector = &patchCollector{deps: deps, console: console, collectRoot: collectRoot}
 	}
 
 	repoDir := ""

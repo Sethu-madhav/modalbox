@@ -40,6 +40,11 @@ Dividing the work:
   command runs once per item, which is in MODALBOX_ITEM (its index in
   MODALBOX_ITEM_INDEX) and replaces every {} in the arguments.
 
+Inputs:
+  --input ./scene.blend goes to scene.blend in the directory MODALBOX_INPUT, which
+  is /home/dev/inputs or the recipe's batch.input_dir. It exists without --input
+  too, and cannot overlap --output.
+
 Results:
   Write them to MODALBOX_OUTPUT (--output). modalbox empties that directory before
   work starts and before each item, so it cannot be on a Volume. Without --collect
@@ -94,7 +99,7 @@ func newRunCmd() *cobra.Command {
 			"  modalbox run --from hunyuan-base --gpu A100,H100 -n 3 --items images.txt --retries 1 \\\n" +
 			"    --input ./images:/home/dev/images --collect ./meshes -- python gen.py --image {} --out /home/dev/outputs\n\n" +
 			"  # A recipe's own batch command, sharded over 4 GPUs; the first run prepares the recipe\n" +
-			"  modalbox run --recipe blender -n 4 --input ./scene.blend:/home/dev/batch-in/scene.blend --collect ./renders",
+			"  modalbox run --recipe blender -n 4 --input ./scene.blend --collect ./renders",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -156,7 +161,7 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.ItemsFile, "items", "", "File with one work item per line (blank lines and # comments skipped); sandboxes pull items from one queue")
 	f.StringArrayVar(&opts.Items, "item", nil, "A work item (repeatable; added after --items)")
 	f.IntVar(&opts.Retries, "retries", 0, fmt.Sprintf("Re-queue a failed item up to K times, preferably onto another sandbox (0-%d; needs items)", batch.MaxRetries))
-	f.StringArrayVar(&opts.Inputs, "input", nil, "Copy LOCAL[:REMOTE] (file or directory) into every sandbox before work starts (default REMOTE: "+batch.DefaultInputDir+"/<name>). "+
+	f.StringArrayVar(&opts.Inputs, "input", nil, "Copy LOCAL[:REMOTE] (file or directory) into every sandbox before work starts (default REMOTE: "+batch.DefaultInputDir+"/<name>, or <name> in the recipe's batch.input_dir). "+
 		"Sent as a tar stream over the exec channel, which is slow for big data: put large inputs on a Modal Volume (--volume) instead")
 	f.StringVar(&opts.CollectDir, "collect", "", "Fetch --output from each sandbox (or after each item) into DIR/<run id>/<sandbox or item>/")
 	f.StringVar(&opts.OutputPath, "output", fanout.DefaultOutputDir, "Output directory inside each sandbox (MODALBOX_OUTPUT), not on a Volume. modalbox owns it: it is emptied before work starts and before each item. With --recipe the default is its batch.output_dir")
@@ -228,13 +233,8 @@ func newBatchDeps(cfg *types.Config, st types.Store, lifecycle types.LifecycleCl
 			DockerLazyScript: image.DockerLazyScript,
 		},
 		Workspace: workspace,
-		Pause: func(ctx context.Context, b *types.Box) (*types.Box, error) {
+		BeforeTeardown: func(ctx context.Context, b *types.Box) {
 			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
-			return pauseLocalBox(ctx, b, st, lifecycle)
-		},
-		Remove: func(ctx context.Context, b *types.Box, errOut io.Writer) error {
-			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
-			return removeLocalBox(ctx, b, st, lifecycle, false, errOut)
 		},
 	}
 }

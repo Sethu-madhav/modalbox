@@ -120,6 +120,9 @@ type Service struct {
 type Batch struct {
 	Command string `toml:"command"`
 	Workdir string `toml:"workdir"`
+	// InputDir is MODALBOX_INPUT, where `modalbox run --input LOCAL` puts
+	// files (default fanout.DefaultInputDir). It must not overlap OutputDir.
+	InputDir string `toml:"input_dir"`
 	// OutputDir is the default MODALBOX_OUTPUT. As with `run --output`,
 	// modalbox owns the directory and empties it before the command runs, so
 	// it must be on the sandbox's own disk, not on a Volume
@@ -565,6 +568,15 @@ func (r *Recipe) validateBatch() error {
 		return err
 	}
 	b.OutputDir = out
+	if strings.TrimSpace(b.InputDir) == "" {
+		b.InputDir = fanout.DefaultInputDir
+	}
+	if b.InputDir, err = absDir("batch.input_dir", b.InputDir); err != nil {
+		return err
+	}
+	if fanout.Overlap(b.InputDir, out) {
+		return invalid("batch.input_dir %s and batch.output_dir %s overlap, and modalbox empties the output directory", b.InputDir, out)
+	}
 	return nil
 }
 

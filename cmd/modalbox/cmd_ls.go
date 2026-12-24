@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -130,7 +131,13 @@ func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store,
 			lastActive = now
 		}
 		if st != nil {
-			_ = st.UpdateBoxStatus(ctx, b.Name, liveStatus, lastActive)
+			// If the box changed meanwhile, its record is newer than liveStatus.
+			if errors.Is(st.UpdateBoxStatus(ctx, b, liveStatus, lastActive), types.ErrBoxConflict) {
+				if latest, err := st.GetBox(ctx, b.Name); err == nil {
+					*b = *latest
+					continue
+				}
+			}
 		}
 		b.Status = liveStatus
 		b.LastActiveAt = lastActive

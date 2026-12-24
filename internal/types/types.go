@@ -92,6 +92,7 @@ func ProfileFloor(profile ProfileName) (cpuCores float64, memoryMiB int) {
 var (
 	ErrBoxNotFound      = errors.New("box not found")
 	ErrBoxExists        = errors.New("box already exists")
+	ErrBoxConflict      = errors.New("box was modified concurrently")
 	ErrSnapshotNotFound = errors.New("snapshot not found")
 	ErrSnapshotExists   = errors.New("snapshot already exists")
 	ErrSnapshotExpired  = errors.New("snapshot expired or was deleted")
@@ -156,7 +157,7 @@ type Box struct {
 	ExtraPorts      []int          `json:"extra_ports,omitempty"`
 	TunnelURL       string         `json:"tunnel_url"`
 	TunnelURLs      map[int]string `json:"tunnel_urls,omitempty"`
-	AuthToken       string         `json:"auth_token"`
+	AuthToken       string         `json:"-"`
 	Services        []string       `json:"services"`
 	Secrets         []string       `json:"secrets,omitempty"`
 	Volumes         []VolumeMount  `json:"volumes,omitempty"`
@@ -193,6 +194,9 @@ type Box struct {
 	// Warning is something the user should know about the wake or pause that
 	// returned this box. It is not stored.
 	Warning string `json:"warning,omitempty"`
+	// Revision counts the calls of Store.UpdateBox for this box. UpdateBox only
+	// replaces the revision it was read at.
+	Revision int64 `json:"-"`
 }
 
 // GPUPreferences returns the box's GPU request as an ordered preference list
@@ -340,7 +344,7 @@ type CreateOpts struct {
 	RepoURL          string            `json:"repo_url,omitempty"`
 	EnvVars          map[string]string `json:"-"`
 	SSHPubKey        string            `json:"ssh_pub_key,omitempty"`
-	AuthToken        string            `json:"auth_token,omitempty"`
+	AuthToken        string            `json:"-"`
 	Image            string            `json:"image,omitempty"`
 	ImageBuild       ImageBuild        `json:"image_build,omitempty"` // recipe image layers; overrides Image when set
 	AppName          string            `json:"app_name,omitempty"`
@@ -422,8 +426,15 @@ type Store interface {
 	CreateBox(ctx context.Context, box *Box) error
 	GetBox(ctx context.Context, name string) (*Box, error)
 	ListBoxes(ctx context.Context) ([]*Box, error)
+	// UpdateBox replaces the record of box. It fails with ErrBoxConflict if the
+	// record was replaced since box was read, and with ErrBoxNotFound if it is
+	// gone or belongs to another box with the same name.
 	UpdateBox(ctx context.Context, box *Box) error
-	UpdateBoxStatus(ctx context.Context, name string, status BoxStatus, lastActive time.Time) error
+	// UpdateBoxStatus records the status seen on Modal for box, whose own Status
+	// must still be the one it was read with. It fails like UpdateBox if the
+	// record was replaced meanwhile, but never makes someone else's UpdateBox
+	// fail, so it needs no lock.
+	UpdateBoxStatus(ctx context.Context, box *Box, status BoxStatus, lastActive time.Time) error
 	DeleteBox(ctx context.Context, name string) error
 	CreateSnapshot(ctx context.Context, snap *Snapshot) error
 	GetSnapshot(ctx context.Context, idOrImageID string) (*Snapshot, error)
@@ -454,6 +465,21 @@ type LifecycleClient interface {
 	ExecStream(ctx context.Context, box *Box, cmd []string, opts *ExecOpts) (*ExecPipes, error)
 	RefreshStatus(ctx context.Context, box *Box) (BoxStatus, error)
 	CheckAuth(ctx context.Context) error
+}
+
+// BoxStatePersister is an optional LifecycleClient capability. If PersistsTo is
+// true, a wake or pause that succeeded has saved the box to st while it held the
+// box's lock, and one that could not save it returned an error.
+type BoxStatePersister interface {
+	PersistsTo(st Store) bool
+}
+
+// PersistsTo reports whether lc saves the boxes it wakes and pauses to st itself.
+// The caller must then not write the box again: it no longer holds the lock, so
+// that could undo what another process did meanwhile.
+func PersistsTo(lc LifecycleClient, st Store) bool {
+	p, ok := lc.(BoxStatePersister)
+	return ok && p.PersistsTo(st)
 }
 
 // HubClient delegates box lookup and lifecycle operations from a secondary Mac

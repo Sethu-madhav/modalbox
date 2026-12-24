@@ -23,11 +23,15 @@ const (
 	protocolVersion    = "2024-11-05"
 	serverName         = "modalbox"
 	serverVersion      = "0.1.0"
-	maxExecOutputBytes = 4 << 20 // 4 MiB per stream
+	maxMessageBytes    = 16 << 20 // 16 MiB
+	maxExecOutputBytes = 4 << 20  // 4 MiB per stream
 	defaultEventLimit  = 20
 
 	stdioQueueLen         = 64
 	maxConcurrentRequests = 16
+	// defaultAnswerWait is how long a stopping server lets answers in progress
+	// finish. One that is written to a client that no longer reads never does.
+	defaultAnswerWait = 5 * time.Second
 )
 
 // Standard JSON-RPC 2.0 error codes.
@@ -69,6 +73,7 @@ type Server struct {
 	pubKeyProvider PublicKeyProvider
 	runs           *runManager // nil unless WithRuns
 	writeMu        sync.Mutex
+	answerWait     time.Duration
 }
 
 // NewServer constructs an MCP server backed by store, lifecycle, and cfg.
@@ -90,6 +95,7 @@ func NewServerWithOptions(store types.Store, lifecycle types.LifecycleClient, cf
 		cfg:            cfg,
 		version:        serverVersion,
 		pubKeyProvider: defaultPublicKeyProvider,
+		answerWait:     defaultAnswerWait,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -170,7 +176,25 @@ type toolCallResult struct {
 // runs are stopped at once, and ServeStdio returns after their sandboxes are
 // removed (see StopRuns). When ctx is done it returns without waiting for a
 // blocked read of in.
+//
+// A message over maxMessageBytes is skipped and answered with an error. It does
+// not end the server, because that would end the runs as well.
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	// concurrent counts the requests answered besides the main loop. Once closing
+	// is set nothing is added to it, as Add must not race with Wait.
+	var (
+		concurrentMu sync.Mutex
+		concurrent   sync.WaitGroup
+		closing      bool
+	)
+	// Deferred first, so it runs after StopRuns, which ends the status calls that
+	// wait for a run and must not be held up by a client that stopped reading.
+	defer func() {
+		concurrentMu.Lock()
+		closing = true
+		concurrentMu.Unlock()
+		waitAtMost(&concurrent, s.answerWait)
+	}()
 	defer s.StopRuns()
 	// Not only on return: a request in progress can hold that up.
 	defer context.AfterFunc(ctx, s.runs.beginStop)()
@@ -183,11 +207,7 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 	writeFailed := make(chan error, 1)
 	quit := make(chan struct{})
 	defer close(quit)
-	answer := func(payload []byte) error {
-		respBytes, shouldReply := s.HandleRequest(ctx, payload)
-		if !shouldReply {
-			return nil
-		}
+	write := func(respBytes []byte) error {
 		// One Write under a lock per response, so responses never mix.
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
@@ -197,42 +217,55 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		}
 		return nil
 	}
+	answer := func(payload []byte) error {
+		respBytes, shouldReply := s.HandleRequest(ctx, payload)
+		if !shouldReply {
+			return nil
+		}
+		return write(respBytes)
+	}
 
-	var concurrent sync.WaitGroup
 	slots := make(chan struct{}, maxConcurrentRequests)
+	// answerNow starts answering payload unless too much is going on already.
+	answerNow := func(payload []byte) bool {
+		select {
+		case slots <- struct{}{}:
+		default:
+			return false
+		}
+		concurrentMu.Lock()
+		defer concurrentMu.Unlock()
+		if closing {
+			return false
+		}
+		concurrent.Go(func() {
+			defer func() { <-slots }()
+			if err := answer(payload); err != nil {
+				select {
+				case writeFailed <- err:
+				default:
+				}
+			}
+		})
+		return true
+	}
 	go func() {
 		br := bufio.NewReaderSize(in, 64*1024)
 		for {
-			payload, err := readMessage(br)
-			if err != nil {
+			payload, err := readMessage(br, maxMessageBytes)
+			fatal := err != nil && !errors.Is(err, errMessageTooLarge)
+			if fatal {
 				// The client is gone, so nobody can follow or cancel its runs.
 				s.runs.beginStop()
-			} else if len(payload) == 0 {
+			} else if err == nil && (len(payload) == 0 || s.answersConcurrently(payload) && answerNow(payload)) {
 				continue
-			} else if s.answersConcurrently(payload) {
-				select {
-				case slots <- struct{}{}:
-					concurrent.Add(1)
-					go func() {
-						defer concurrent.Done()
-						defer func() { <-slots }()
-						if err := answer(payload); err != nil {
-							select {
-							case writeFailed <- err:
-							default:
-							}
-						}
-					}()
-					continue
-				default: // too many at once: queue it like any other
-				}
 			}
 			select {
 			case queue <- message{payload, err}:
 			case <-quit:
 				return
 			}
-			if err != nil {
+			if fatal {
 				return
 			}
 		}
@@ -248,18 +281,37 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		case err := <-writeFailed:
 			return err
 		case msg := <-queue:
-			if msg.err != nil {
-				// Stopping ended the status calls that were waiting for a run.
-				concurrent.Wait()
-				if errors.Is(msg.err, io.EOF) {
-					return nil
-				}
+			var err error
+			switch {
+			case errors.Is(msg.err, errMessageTooLarge):
+				// Its id is unknown, because the message was not kept.
+				err = write(marshalError(nil, errCodeInvalidRequest, msg.err.Error()))
+			case errors.Is(msg.err, io.EOF):
+				return nil
+			case msg.err != nil:
 				return msg.err
+			default:
+				err = answer(msg.payload)
 			}
-			if err := answer(msg.payload); err != nil {
+			if err != nil {
 				return err
 			}
 		}
+	}
+}
+
+// waitAtMost waits for wg, but no longer than d.
+func waitAtMost(wg *sync.WaitGroup, d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 
@@ -285,23 +337,58 @@ func (s *Server) answersConcurrently(payload []byte) bool {
 	return false
 }
 
-// readMessage returns the next line that is not blank.
-func readMessage(br *bufio.Reader) ([]byte, error) {
+// errMessageTooLarge is returned by readMessage for a message that it skipped.
+// The next one can still be read.
+var errMessageTooLarge = errors.New("message too large")
+
+// readMessage returns the next line that is not blank, of at most limit bytes.
+// It keeps no more than that in memory.
+func readMessage(br *bufio.Reader, limit int) ([]byte, error) {
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readLine(br, limit+len("\r\n"))
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
-
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			if errors.Is(err, io.EOF) {
-				return nil, io.EOF
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			if err != nil {
+				return nil, err
 			}
 			continue
 		}
+		if len(line) > limit {
+			return nil, tooLarge(limit)
+		}
+		return line, nil
+	}
+}
 
-		return []byte(trimmed), nil
+func tooLarge(limit int) error {
+	return fmt.Errorf("%w: the limit is %d bytes", errMessageTooLarge, limit)
+}
+
+// readLine reads through the next newline. At the end of the input it returns
+// what is left along with io.EOF. It skips a line of more than limit bytes and
+// returns errMessageTooLarge.
+func readLine(br *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	skip := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if skip = skip || len(line)+len(frag) > limit; skip {
+			line = nil
+		} else {
+			line = append(line, frag...)
+		}
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+		case err != nil && !errors.Is(err, io.EOF):
+			return nil, err
+		case skip:
+			return nil, tooLarge(limit) // after an EOF, the next read reports that
+		default:
+			return line, err
+		}
 	}
 }
 
@@ -446,8 +533,9 @@ func toolDefinitions() []toolDefinition {
 			Name:        "modalbox_list",
 			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, preview URLs of exposed ports, and last active timestamp.",
 			InputSchema: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -463,12 +551,11 @@ func toolDefinitions() []toolDefinition {
 					"profile": map[string]any{
 						"type":        "string",
 						"enum":        []string{"dev", "lite", "gpu"},
-						"default":     "dev",
-						"description": "Machine profile: dev (VM persistent), lite (gVisor persistent), or gpu (gVisor + GPU).",
+						"description": "Machine profile: dev (VM persistent), lite (gVisor persistent), or gpu (gVisor + GPU). Default: gpu if gpu is given, otherwise dev.",
 					},
 					"gpu": map[string]any{
 						"type":        "string",
-						"description": "For the gpu profile: " + types.GPUHelp + ".",
+						"description": "GPU to attach; implies the gpu profile. " + types.GPUHelp + ".",
 					},
 					"idle_secs": map[string]any{
 						"type":        "integer",
@@ -503,7 +590,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "Optional git repository URL to clone into /home/dev/workspace.",
 					},
 				},
-				"required": []string{"name"},
+				"required":             []string{"name"},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -517,7 +605,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "Name of the box to wake.",
 					},
 				},
-				"required": []string{"name"},
+				"required":             []string{"name"},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -531,7 +620,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "Name of the box to pause.",
 					},
 				},
-				"required": []string{"name"},
+				"required":             []string{"name"},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -565,7 +655,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "Optional command timeout in seconds.",
 					},
 				},
-				"required": []string{"name", "command"},
+				"required":             []string{"name", "command"},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -583,7 +674,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "Maximum number of recent lifecycle events to return (default 20).",
 					},
 				},
-				"required": []string{"name"},
+				"required":             []string{"name"},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -605,7 +697,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "Optional description for the snapshot.",
 					},
 				},
-				"required": []string{"name"},
+				"required":             []string{"name"},
+				"additionalProperties": false,
 			},
 		},
 		{
@@ -627,7 +720,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "If true, drop the local record even if the sandbox could not be terminated. The sandbox may then keep running and billing with nothing on record to find it by; the result has a warning with its ID, which the user must be told. Try without force first.",
 					},
 				},
-				"required": []string{"name", "confirm"},
+				"required":             []string{"name", "confirm"},
+				"additionalProperties": false,
 			},
 		},
 	}
@@ -650,7 +744,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	}
 	switch name {
 	case "modalbox_list":
-		return s.toolList(ctx)
+		return s.toolList(ctx, rawArgs)
 	case "modalbox_create":
 		return s.toolCreate(ctx, rawArgs)
 	case "modalbox_wake":
@@ -736,7 +830,11 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 	}
 }
 
-func (s *Server) toolList(ctx context.Context) toolCallResult {
+func (s *Server) toolList(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
+	var args struct{}
+	if err := unmarshalArgs(rawArgs, &args); err != nil {
+		return toolErrorResult(fmt.Sprintf("invalid arguments: %v", err))
+	}
 	if s.store == nil {
 		return toolErrorResult("store is not configured")
 	}
@@ -795,7 +893,11 @@ func (s *Server) toolCreate(ctx context.Context, rawArgs json.RawMessage) toolCa
 
 	profile := types.ProfileName(strings.ToLower(strings.TrimSpace(args.Profile)))
 	if profile == "" {
-		profile = types.ProfileDev
+		if strings.TrimSpace(args.GPU) != "" {
+			profile = types.ProfileGPU
+		} else {
+			profile = types.ProfileDev
+		}
 	}
 	switch profile {
 	case types.ProfileDev, types.ProfileLite, types.ProfileGPU:
@@ -954,7 +1056,7 @@ func (s *Server) toolWake(ctx context.Context, rawArgs json.RawMessage) toolCall
 		updated.Status = types.StatusRunning
 	}
 	updated.LastActiveAt = time.Now().UTC()
-	if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
+	if err := boxops.SaveWoken(ctx, s.store, s.lifecycle, before, updated); err != nil {
 		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err)), boxWarnings(updated))
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventWoken, "woken via mcp")
@@ -989,14 +1091,9 @@ func (s *Server) toolPause(ctx context.Context, rawArgs json.RawMessage) toolCal
 		_ = s.store.LogEvent(ctx, box.Name, types.EventError, fmt.Sprintf("mcp pause failed: %v", err))
 		return toolErrorResult(fmt.Sprintf("pause box %q: %v", name, err))
 	}
-	if updated == nil {
-		updated = box
-	}
-	if updated.Status == "" {
-		updated.Status = types.StatusPaused
-	}
-	if err := s.store.UpdateBox(ctx, updated); err != nil {
-		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", updated.Name, err)), boxWarnings(updated))
+	paused := updated
+	if updated, err = boxops.SavePaused(ctx, s.store, s.lifecycle, box, updated); err != nil {
+		return withWarnings(toolErrorResult(fmt.Sprintf("update box %q: %v", name, err)), boxWarnings(paused))
 	}
 	_ = s.store.LogEvent(ctx, updated.Name, types.EventPaused, "paused via mcp")
 
@@ -1108,7 +1205,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		}
 		updated.LastActiveAt = time.Now().UTC()
 		warnings = boxWarnings(updated)
-		if err := boxops.SaveWoken(ctx, s.store, before, updated); err != nil {
+		if err := boxops.SaveWoken(ctx, s.store, s.lifecycle, before, updated); err != nil {
 			res := withWarnings(toolErrorResult(fmt.Sprintf("update woken box %q: %v", updated.Name, err)), warnings)
 			return nil, &res
 		}
@@ -1194,7 +1291,7 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 		}
 	}
 
-	_ = s.store.UpdateBoxStatus(ctx, box.Name, box.Status, time.Now().UTC())
+	_ = s.store.UpdateBoxStatus(ctx, box, box.Status, time.Now().UTC())
 
 	return toolJSONResult(execOutput{
 		Box:      box.Name,
@@ -1244,10 +1341,11 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 		return toolErrorResult(fmt.Sprintf("refresh status for box %q: %v", name, err))
 	}
 	if liveStatus != "" && liveStatus != box.Status {
-		box.Status = liveStatus
-		if err := s.store.UpdateBoxStatus(ctx, box.Name, liveStatus, box.LastActiveAt); err != nil {
+		// After a conflict, the record is newer than liveStatus, and is read below.
+		if err := s.store.UpdateBoxStatus(ctx, box, liveStatus, box.LastActiveAt); err != nil && !errors.Is(err, types.ErrBoxConflict) {
 			return toolErrorResult(fmt.Sprintf("persist status for box %q: %v", name, err))
 		}
+		box.Status = liveStatus
 	}
 	// A refresh can also record a new snapshot for the box.
 	if latest, err := s.store.GetBox(ctx, name); err == nil {
@@ -1469,10 +1567,22 @@ func isRecoverableExecStateError(err error) bool {
 	return false
 }
 
+// unmarshalArgs decodes the arguments of a tool call. It rejects unknown names:
+// a misspelled dry_run must not start a run, nor a misspelled gpu a box without
+// one. Only the arguments are this strict; a client may add its own fields, such
+// as _meta, to the request around them.
 func unmarshalArgs(raw json.RawMessage, dst any) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil
 	}
-	return json.Unmarshal(trimmed, dst)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after the arguments")
+	}
+	return nil
 }

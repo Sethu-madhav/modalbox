@@ -29,6 +29,8 @@ type forkFake struct {
 	paused     []string
 	terminated []string
 
+	snapshots int
+
 	onCreate  func(ctx context.Context, name string) error
 	command   func(ctx context.Context, name string) *types.ExecPipes
 	patch     func(name string) (string, error) // what arrives, and how it ends
@@ -111,8 +113,11 @@ type errReader struct{ err error }
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 func (f *forkFake) EnsureRunning(_ context.Context, b *types.Box) (*types.Box, error) { return b, nil }
-func (f *forkFake) Snapshot(context.Context, *types.Box) (string, error)              { return "im-src", nil }
-func (f *forkFake) CheckAuth(context.Context) error                                   { return nil }
+func (f *forkFake) Snapshot(context.Context, *types.Box) (string, error) {
+	f.snapshots++
+	return "im-src", nil
+}
+func (f *forkFake) CheckAuth(context.Context) error { return nil }
 func (f *forkFake) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
 	return types.StatusRunning, nil
 }
@@ -329,6 +334,84 @@ func TestForkKeepsACloneWhoseChangesWereNotCopied(t *testing.T) {
 				t.Errorf("an incomplete patch was saved: %v", entries)
 			}
 		})
+	}
+}
+
+func TestForkChecksCollectDirectoryFirst(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, lc := forkStore(t, "dev1"), &forkFake{}
+	_, err := Fork(context.Background(), forkDeps(st, lc, "r1"), forkOpts(1, filepath.Join(file, "out")))
+	if err == nil || !strings.Contains(err.Error(), "create collect directory") {
+		t.Errorf("err = %v", err)
+	}
+	if lc.snapshots != 0 || len(lc.opts) != 0 {
+		t.Errorf("%d snapshots, %d clones", lc.snapshots, len(lc.opts))
+	}
+}
+
+// failingSnapshot is a client whose snapshot of the source fails.
+type failingSnapshot struct{ *forkFake }
+
+func (failingSnapshot) Snapshot(context.Context, *types.Box) (string, error) {
+	return "", errors.New("no snapshot")
+}
+
+func TestForkThatDoesNotStartLeavesNoCollectDirectory(t *testing.T) {
+	deps, dir := forkDeps(forkStore(t, "dev1"), &forkFake{}, "r1"), t.TempDir()
+	deps.Lifecycle = failingSnapshot{&forkFake{}}
+	if _, err := Fork(context.Background(), deps, forkOpts(1, dir)); err == nil {
+		t.Error("no error")
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+}
+
+// savingFork saves a pause itself, as core.ModalClient does. By the time Pause
+// returns, another process has woken the clone.
+type savingFork struct {
+	*forkFake
+	st types.Store
+}
+
+func (l savingFork) PersistsTo(st types.Store) bool { return l.st == st }
+
+func (l savingFork) Pause(ctx context.Context, b *types.Box) (*types.Box, error) {
+	paused, err := l.forkFake.Pause(ctx, b)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.st.UpdateBox(ctx, paused); err != nil {
+		return nil, err
+	}
+	later, err := l.st.GetBox(ctx, b.Name)
+	if err != nil {
+		return nil, err
+	}
+	later.Status, later.SandboxID = types.StatusRunning, "sb-later"
+	return paused, l.st.UpdateBox(ctx, later)
+}
+
+// The clone's new sandbox is billed, so its record must go on pointing at it.
+func TestForkDoesNotWriteACloneAfterItsPause(t *testing.T) {
+	st := forkStore(t, "dev1")
+	deps := forkDeps(st, nil, "r1")
+	deps.Lifecycle = savingFork{&forkFake{}, st}
+	var closed []string
+	deps.BeforeTeardown = func(_ context.Context, b *types.Box) { closed = append(closed, b.Name) }
+	opts := forkOpts(1, t.TempDir())
+	opts.After = fanout.AfterPause
+	if _, err := Fork(context.Background(), deps, opts); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := st.GetBox(context.Background(), "dev1-f1"); err != nil || b.SandboxID != "sb-later" || b.Status != types.StatusRunning {
+		t.Errorf("record = %+v, %v", b, err)
+	}
+	if fmt.Sprint(closed) != "[dev1-f1]" {
+		t.Errorf("SSH connections closed for %v", closed)
 	}
 }
 

@@ -94,25 +94,90 @@ func WrapExecStdin(dst io.WriteCloser) StdinPipe {
 	return &directStdin{dst: dst, done: make(chan struct{})}
 }
 
-// directStdin is the uncoalesced path: one dst.Write per Write.
+// directStdin is the uncoalesced path: one dst.Write per Write. Like
+// CoalescingWriter it never calls dst.Write and dst.Close at the same time: exec
+// stdin counts a byte offset without a lock, and an EOF sent during a write
+// would carry the wrong one.
 type directStdin struct {
 	dst  io.WriteCloser
-	once sync.Once
-	err  error
 	done chan struct{}
+
+	ioMu sync.Mutex // held during dst.Write and dst.Close
+
+	mu      sync.Mutex // never held during dst calls, so Abort does not wait
+	closing bool       // dst.Close has been called or is about to be
+	err     error      // the Abort reason, or else dst.Close's error
 }
 
-func (d *directStdin) Write(p []byte) (int, error) { return d.dst.Write(p) }
-
-func (d *directStdin) Close() error {
-	d.once.Do(func() {
-		d.err = d.dst.Close()
-		close(d.done)
-	})
+// writable returns why nothing more may be written, if so.
+func (d *directStdin) writable() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closing && d.err == nil {
+		return io.ErrClosedPipe
+	}
 	return d.err
 }
 
-func (d *directStdin) Abort(error) { _ = d.Close() }
+func (d *directStdin) Write(p []byte) (int, error) {
+	// Before ioMu too, so that a Write after Abort does not wait for one in flight.
+	if err := d.writable(); err != nil {
+		return 0, err
+	}
+	d.ioMu.Lock()
+	defer d.ioMu.Unlock()
+	if err := d.writable(); err != nil {
+		return 0, err
+	}
+	return d.dst.Write(p)
+}
+
+// beginClose reports whether the caller is the first to close, and so has to
+// call closeDst.
+func (d *directStdin) beginClose(reason error) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closing {
+		return false
+	}
+	d.closing, d.err = true, reason
+	return true
+}
+
+func (d *directStdin) closeDst() {
+	defer close(d.done)
+	d.ioMu.Lock()
+	err := d.dst.Close()
+	d.ioMu.Unlock()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.err == nil {
+		d.err = err
+	}
+}
+
+func (d *directStdin) Close() error {
+	if d.beginClose(nil) {
+		d.closeDst()
+	}
+	<-d.done
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.err
+}
+
+// Abort leaves dst.Close to a goroutine that waits for the Write in flight. If
+// that never returns, neither does the goroutine and Done stays open, as with
+// CoalescingWriter; callers bound how long they wait for Done.
+func (d *directStdin) Abort(reason error) {
+	if reason == nil {
+		reason = ErrAborted
+	}
+	if d.beginClose(reason) {
+		go d.closeDst()
+	}
+}
 
 func (d *directStdin) Done() <-chan struct{} { return d.done }
 

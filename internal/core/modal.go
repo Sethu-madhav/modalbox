@@ -34,8 +34,12 @@ const (
 	modalboxInitPath           = "/usr/local/bin/modalbox-init"
 )
 
-// Compile-time check that ModalClient implements types.LifecycleClient.
-var _ types.LifecycleClient = (*ModalClient)(nil)
+// Compile-time checks that ModalClient implements types.LifecycleClient and
+// optional lifecycle capabilities.
+var (
+	_ types.LifecycleClient   = (*ModalClient)(nil)
+	_ types.BoxStatePersister = (*ModalClient)(nil)
+)
 
 type sandboxHandle interface {
 	ID() string
@@ -391,6 +395,13 @@ func NewModalClient(cfg *types.Config, opts ...ModalOption) (*ModalClient, error
 		}
 	}
 	return c, nil
+}
+
+// PersistsTo implements types.BoxStatePersister. EnsureRunning and Pause save the
+// box or fail. The one exception is a wake that did not wait for a snapshot (see
+// lockToWake), which leaves the new activity time to the caller.
+func (c *ModalClient) PersistsTo(st types.Store) bool {
+	return st != nil && c.store == st
 }
 
 // Close shuts down the underlying Modal SDK client if it was initialized.
@@ -1038,15 +1049,11 @@ func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, acceptO
 
 	// The box may have been removed while this waited for the lock. box must not
 	// be used then: it would start a sandbox that no record points at.
-	switch _, err := c.storedBox(ctx, box); {
-	case errors.Is(err, types.ErrBoxNotFound):
-		c.recentBoxes.Delete(box.Name)
-		return nil, fmt.Errorf("box %q was not woken, because it was removed: %w", box.Name, err)
-	case err != nil:
-		return nil, err
-	}
 	cur, err := c.refreshLatestBox(ctx, box)
 	if err != nil {
+		if errors.Is(err, types.ErrBoxNotFound) {
+			return nil, fmt.Errorf("box %q was not woken, because it was removed: %w", box.Name, err)
+		}
 		return nil, err
 	}
 
@@ -1068,7 +1075,7 @@ func (c *ModalClient) ensurePersistentRunning(ctx context.Context, backend sandb
 	if err != nil {
 		if isNotFoundError(err) {
 			cur.Status = types.StatusStopped
-			_ = c.persistBox(ctx, cur)
+			_ = c.persistBox(ctx, cur) // only the status, which the next look finds again
 			return nil, fmt.Errorf("%w: %s", types.ErrSandboxStopped, cur.SandboxID)
 		}
 		return nil, fmt.Errorf("load persistent sandbox %s: %w", cur.SandboxID, err)
@@ -1195,6 +1202,8 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 						olderImageID, olderInfo = cur.SnapshotImageID, cur.SnapshotInfo
 						c.setSnapshot(ctx, cur, exitImageInfo(exitID, cur))
 						cur.Status = types.StatusPaused
+						// Saved again after the create. If that fails, the sandbox
+						// ID on record still leads to this image.
 						_ = c.persistBox(ctx, cur)
 					}
 				case ctx.Err() != nil:
@@ -1316,7 +1325,9 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 		goneErr := wakeImageGoneError(cur, cur.SnapshotInfo, goneImageID, olderImageID, time.Now(), err)
 		if olderImageID != "" {
 			cur.SnapshotImageID, cur.SnapshotInfo = olderImageID, olderInfo
-			_ = c.persistBox(ctx, cur)
+			if err := c.persistBox(ctx, cur); err != nil {
+				return nil, fmt.Errorf("%w; saving %s as the snapshot of the box failed: %w", goneErr, olderImageID, err)
+			}
 		}
 		return nil, goneErr
 	}
@@ -1340,7 +1351,7 @@ func (c *ModalClient) ensureGPURunning(ctx context.Context, backend sandboxBacke
 	cur.Status = types.StatusRunning
 	cur.LastActiveAt = time.Now().UTC()
 	c.recordRefused(ctx, cur, refused)
-	if err := c.saveRunning(ctx, cur); err != nil {
+	if err := c.saveBox(ctx, cur, prevSandboxID); err != nil {
 		if errors.Is(err, types.ErrBoxNotFound) {
 			err = fmt.Errorf("box %q was removed while it was being woken, so its new sandbox %s was discarded: %w", cur.Name, newSB.ID(), err)
 		}
@@ -1395,18 +1406,8 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		if err != nil && !isSandboxPausedError(err) {
 			return nil, fmt.Errorf("pause persistent sandbox %s: %w", cur.SandboxID, err)
 		}
-		cur.Status = types.StatusPaused
 		cur.LastActiveAt = time.Now().UTC()
-		if cur.Name != "" {
-			c.recentBoxes.Store(cur.Name, cachedBoxTransition{
-				prevSandboxID: cur.SandboxID,
-				box:           cloneBox(cur),
-			})
-		}
-		if err := c.persistBox(ctx, cur); err != nil {
-			return nil, err
-		}
-		return cur, nil
+		return c.savePaused(ctx, cur)
 	}
 
 	// Non-persistent GPU box: treat already-paused boxes with a snapshot as
@@ -1458,19 +1459,60 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 	if err != nil {
 		return nil, fmt.Errorf("snapshot gpu sandbox %s: %w", cur.SandboxID, err)
 	}
+
+	// The image exists now, so finish even if the caller has given up: until the
+	// sandbox ends it bills, and until the image is saved nothing leads to it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+	defer cancel()
+
 	info := takenImageInfo(snapshotID, types.ImageKindPause, cur, requestedAt, modal.NoExpiryTTL)
 	c.recordImage(ctx, info)
 	stop = timing.Start(ctx, "pause.terminate")
 	_, err = sb.Terminate(ctx, true)
 	stop()
 	if err != nil && !isNotFoundError(err) {
-		return nil, fmt.Errorf("terminate gpu sandbox %s after snapshot %s: %w", cur.SandboxID, snapshotID, err)
+		return nil, c.pauseLeftRunning(ctx, cur, info, err)
 	}
 
 	cur.SnapshotImageID = snapshotID
 	cur.SnapshotInfo = info
 	cur.LastActiveAt = time.Now().UTC()
 	return c.savePaused(ctx, cur)
+}
+
+// pauseLeftRunning saves the snapshot info of a box whose sandbox could not be
+// terminated afterwards because of err, and returns the error for that.
+func (c *ModalClient) pauseLeftRunning(ctx context.Context, box *types.Box, info *types.ImageInfo, err error) error {
+	// The sandbox may go on and change its files. As a pause image, info would
+	// count as their last state (see types.Box.SnapshotIsFinal), and the next
+	// wake would lose those changes. The first record of an image wins, so the
+	// one from before has to go.
+	if images, ok := c.store.(types.SnapshotImageStore); ok {
+		_ = images.ForgetSnapshotImage(ctx, info.ImageID)
+	}
+	saved := *info
+	saved.Kind = types.ImageKindSaved
+	c.setSnapshot(ctx, box, &saved)
+	box.Status = types.StatusRunning
+	c.rememberBox(box)
+	unsaved := ""
+	if saveErr := c.persistBox(ctx, box); saveErr != nil {
+		unsaved = fmt.Sprintf(" (which could not be saved as the snapshot of the box: %v)", saveErr)
+	}
+	remedy := "stop it in the Modal dashboard"
+	if box.Name != "" {
+		remedy = fmt.Sprintf("run `modalbox pause %s` again, remove it with `modalbox rm %s`, or stop it in the Modal dashboard", box.Name, box.Name)
+	}
+	return fmt.Errorf("%w: sandbox %s of box %q could not be terminated after its snapshot %s was taken%s: %w; %s",
+		types.ErrSandboxLeftRunning, box.SandboxID, box.Name, info.ImageID, unsaved, err, remedy)
+}
+
+// rememberBox keeps the state of box for later calls of this client that have
+// no store to read it from.
+func (c *ModalClient) rememberBox(box *types.Box) {
+	if box.Name != "" {
+		c.recentBoxes.Store(box.Name, cachedBoxTransition{prevSandboxID: box.SandboxID, box: cloneBox(box)})
+	}
 }
 
 // Snapshot captures a reusable Modal filesystem snapshot image (im-...) for box
@@ -1622,21 +1664,7 @@ func (c *ModalClient) snapshotV1(ctx context.Context, backend sandboxBackend, cu
 	}
 
 	info := takenImageInfo(imgID, types.ImageKindSaved, cur, requestedAt, ttl)
-	if ttl != modal.NoExpiryTTL {
-		c.recordImage(ctx, info)
-		return imgID, nil
-	}
-	c.setSnapshot(ctx, cur, info)
-	if err := c.persistBox(ctx, cur); err != nil {
-		return "", err
-	}
-	if cur.Name != "" {
-		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
-			prevSandboxID: cur.SandboxID,
-			box:           cloneBox(cur),
-		})
-	}
-	return imgID, nil
+	return c.saveTaken(ctx, cur, info, ttl)
 }
 
 func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBackend, cur *types.Box, ttl time.Duration) (string, error) {
@@ -1671,21 +1699,24 @@ func (c *ModalClient) snapshotPersistent(ctx context.Context, backend sandboxBac
 	}
 
 	info := takenImageInfo(imgID, types.ImageKindSaved, cur, requestedAt, ttl)
+	return c.saveTaken(ctx, cur, info, ttl)
+}
+
+// saveTaken records an image just taken of the running box, even if ctx was
+// cancelled, and returns its ID. The box adopts an image without an expiry.
+func (c *ModalClient) saveTaken(ctx context.Context, box *types.Box, info *types.ImageInfo, ttl time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), types.SandboxCleanupTimeout)
+	defer cancel()
 	if ttl != modal.NoExpiryTTL {
 		c.recordImage(ctx, info)
-		return imgID, nil
+		return info.ImageID, nil
 	}
-	c.setSnapshot(ctx, cur, info)
-	if err := c.persistBox(ctx, cur); err != nil {
-		return "", err
+	c.setSnapshot(ctx, box, info)
+	if err := c.persistBox(ctx, box); err != nil {
+		return "", fmt.Errorf("snapshot %s of box %q was taken, but could not be saved: %w; `modalbox up <new-box> --from %s` starts a box from it", info.ImageID, box.Name, err, info.ImageID)
 	}
-	if cur.Name != "" {
-		c.recentBoxes.Store(cur.Name, cachedBoxTransition{
-			prevSandboxID: cur.SandboxID,
-			box:           cloneBox(cur),
-		})
-	}
-	return imgID, nil
+	c.rememberBox(box)
+	return info.ImageID, nil
 }
 
 // Terminate stops and permanently terminates the box's sandbox: the one box
@@ -1705,7 +1736,7 @@ func (c *ModalClient) TerminateThen(ctx context.Context, box *types.Box, then fu
 	}
 
 	key := boxLockKey(box)
-	if _, err := c.refreshLatestBox(ctx, box); err != nil && box.SandboxID != "" {
+	if _, err := c.refreshLatestBox(ctx, box); errors.Is(err, errNameReused) && box.SandboxID != "" {
 		key = box.SandboxID // the name's lock belongs to the other box
 	}
 	unlock, err := c.lockBox(ctx, key)
@@ -1717,7 +1748,8 @@ func (c *ModalClient) TerminateThen(ctx context.Context, box *types.Box, then fu
 	cur, err := c.refreshLatestBox(ctx, box)
 	switch {
 	case err != nil:
-		// The name belongs to another box, whose sandbox must be left alone.
+		// The name belongs to another box, whose sandbox must be left alone, or
+		// box has no record, or that could not be read.
 		cur = cloneBox(box)
 	case cur.Name != "":
 		c.recentBoxes.Delete(cur.Name)
@@ -1863,11 +1895,18 @@ func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.
 // refreshLatestBox returns the latest known state of box, which another request
 // or process may have woken, paused or snapshotted since box was read. It fails
 // with errNameReused if the name now belongs to a different box: acting on that
-// one would hit the wrong sandbox, and saving box would overwrite its record.
+// one would hit the wrong sandbox, and saving box would overwrite its record. It
+// also fails if the box was removed or its record cannot be read, because box
+// itself may be out of date.
 func (c *ModalClient) refreshLatestBox(ctx context.Context, box *types.Box) (*types.Box, error) {
-	if stored, err := c.storedBox(ctx, box); errors.Is(err, errNameReused) {
-		return nil, err
-	} else if err == nil && stored != nil {
+	if c.store != nil && box.Name != "" {
+		stored, err := c.storedBox(ctx, box)
+		if err != nil {
+			if errors.Is(err, types.ErrBoxNotFound) {
+				c.recentBoxes.Delete(box.Name)
+			}
+			return nil, err
+		}
 		return stored, nil
 	}
 	cur := cloneBox(box)
@@ -1898,17 +1937,43 @@ func (c *ModalClient) storedBox(ctx context.Context, box *types.Box) (*types.Box
 	return cloneBox(stored), nil
 }
 
-// saveRunning is persistBox for a box with a running sandbox, for which it is an
-// error to have no record.
-func (c *ModalClient) saveRunning(ctx context.Context, box *types.Box) error {
-	if c.store == nil || box.Name == "" {
+// maxSaveTries bounds the attempts of saveBox.
+const maxSaveTries = 5
+
+// saveBox writes box to the store. The caller holds the lock of the box and read
+// it, with sandbox ID from, after it got the lock.
+//
+// Its result is therefore newer than anything saved since without the lock, by
+// an older modalbox or a caller of Store.UpdateBox, and replaces that. If the
+// record has another sandbox than from, the lock did not work (see
+// resolveLockDir). saveBox then fails with types.ErrBoxConflict instead of
+// dropping what may be the only trace of that sandbox.
+func (c *ModalClient) saveBox(ctx context.Context, box *types.Box, from string) error {
+	if c.store == nil || box == nil || box.Name == "" {
 		return nil
 	}
-	err := c.store.UpdateBox(ctx, box)
-	if errors.Is(err, types.ErrBoxNotFound) {
-		c.recentBoxes.Delete(box.Name)
+	for try := 1; ; try++ {
+		err := c.store.UpdateBox(ctx, box)
+		if errors.Is(err, types.ErrBoxNotFound) {
+			c.recentBoxes.Delete(box.Name)
+		}
+		if !errors.Is(err, types.ErrBoxConflict) || try == maxSaveTries {
+			return err
+		}
+		stored, getErr := c.store.GetBox(ctx, box.Name)
+		if getErr != nil {
+			return fmt.Errorf("%w; reading it again failed: %w", err, getErr)
+		}
+		if stored.SandboxID != from {
+			return err
+		}
+		box.Revision = stored.Revision
 	}
-	return err
+}
+
+// saveRunning is saveBox for a box whose sandbox was found running.
+func (c *ModalClient) saveRunning(ctx context.Context, box *types.Box) error {
+	return c.saveBox(ctx, box, box.SandboxID)
 }
 
 // foundRunningError explains err from saveRunning for a sandbox that was not
@@ -1916,16 +1981,15 @@ func (c *ModalClient) saveRunning(ctx context.Context, box *types.Box) error {
 // knows that it runs.
 func foundRunningError(box *types.Box, err error) error {
 	if !errors.Is(err, types.ErrBoxNotFound) {
-		return err
+		return fmt.Errorf("box %q runs in sandbox %s, but that could not be saved: %w", box.Name, box.SandboxID, err)
 	}
 	return fmt.Errorf("%w: box %q was removed while it was being woken, but its sandbox %s runs; stop it in the Modal dashboard: %w", types.ErrSandboxLeftRunning, box.Name, box.SandboxID, err)
 }
 
+// persistBox is saveBox for a box that kept its sandbox and may have been removed
+// meanwhile.
 func (c *ModalClient) persistBox(ctx context.Context, box *types.Box) error {
-	if c.store == nil || box == nil || box.Name == "" {
-		return nil
-	}
-	err := c.store.UpdateBox(ctx, box)
+	err := c.saveBox(ctx, box, box.SandboxID)
 	if errors.Is(err, types.ErrBoxNotFound) {
 		return nil
 	}

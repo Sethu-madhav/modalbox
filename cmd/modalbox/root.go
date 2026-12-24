@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -127,14 +128,56 @@ func defaultSSHConfigPath() (string, error) {
 }
 
 func resolveExecutablePath() (string, error) {
-	exe, err := os.Executable()
+	var arg0 string
+	if len(os.Args) > 0 {
+		arg0 = os.Args[0]
+	}
+	return resolveExecutablePathFrom(arg0, os.Executable, exec.LookPath)
+}
+
+// resolveExecutablePathFrom returns a stable path to the running modalbox
+// binary without resolving symlinked installs (such as Homebrew's
+// /opt/homebrew/bin/modalbox -> .../Cellar/modalbox/<ver>/bin/modalbox) to a
+// versioned target that disappears on upgrade.
+func resolveExecutablePathFrom(
+	arg0 string,
+	executable func() (string, error),
+	lookPath func(string) (string, error),
+) (string, error) {
+	exe, err := executable()
 	if err != nil {
 		return "", fmt.Errorf("resolve modalbox executable path: %w", err)
 	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		return resolved, nil
+	exeClean := filepath.Clean(exe)
+
+	if arg0 != "" {
+		var candidate string
+		hasSep := strings.ContainsRune(arg0, os.PathSeparator) ||
+			(os.PathSeparator != '/' && strings.ContainsRune(arg0, '/'))
+		if hasSep {
+			if abs, absErr := filepath.Abs(arg0); absErr == nil {
+				candidate = abs
+			}
+		} else if lookPath != nil {
+			if found, lookErr := lookPath(arg0); lookErr == nil && found != "" {
+				if abs, absErr := filepath.Abs(found); absErr == nil {
+					candidate = abs
+				} else {
+					candidate = filepath.Clean(found)
+				}
+			}
+		}
+
+		if candidate != "" {
+			if exeInfo, statErr := os.Stat(exeClean); statErr == nil {
+				if candInfo, candErr := os.Stat(candidate); candErr == nil && os.SameFile(candInfo, exeInfo) {
+					return filepath.Clean(candidate), nil
+				}
+			}
+		}
 	}
-	return exe, nil
+
+	return exeClean, nil
 }
 
 func parseIdleDuration(raw string) (int, error) {

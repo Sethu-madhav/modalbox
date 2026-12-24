@@ -98,28 +98,30 @@ port = 7860
 command = "HF_HUB_OFFLINE=1 exec .venv/bin/python app.py"
 
 [batch]
-# ~/batch-in/*.png|jpg|webp -> output_dir/<name>.glb (README minimal example,
-# without the video preview).
+# ~/inputs/*.png|jpg|webp (MODALBOX_INPUT) -> output_dir/<name>.glb (README
+# minimal example, without the video preview).
 # With several sandboxes (`modalbox run -n 4`) each takes every 4th file.
 # MODALBOX_ITEM (`--item NAME`) names one file instead, but then the model is
 # loaded again for every item.
 workdir = "/home/dev/TRELLIS.2"
+input_dir = "/home/dev/inputs"
 output_dir = "/home/dev/batch-out"
 command = '''
 set -euo pipefail
 mkdir -p "${MODALBOX_OUTPUT:-/home/dev/batch-out}"
 HF_HUB_OFFLINE=1 .venv/bin/python - <<'PY'
 import glob, os, sys
+in_dir = os.environ.get("MODALBOX_INPUT", "/home/dev/inputs")
 out_dir = os.environ.get("MODALBOX_OUTPUT", "/home/dev/batch-out")
 item = os.environ.get("MODALBOX_ITEM")
 if item:
-    files = [os.path.join("/home/dev/batch-in", item)]
+    files = [os.path.join(in_dir, item)]
     if not os.path.isfile(files[0]):
         sys.exit("no such image: " + files[0])
 else:
-    files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob("/home/dev/batch-in/*." + ext))
+    files = sorted(f for ext in ("png", "jpg", "jpeg", "webp") for f in glob.glob(os.path.join(in_dir, "*." + ext)))
     if not files:
-        sys.exit("no images in /home/dev/batch-in")
+        sys.exit("no images in " + in_dir)
     files = files[int(os.environ.get("MODALBOX_RUN_INDEX", "0"))::int(os.environ.get("MODALBOX_RUN_COUNT", "1"))]
     if not files:
         print("fewer images than sandboxes; nothing to do here")

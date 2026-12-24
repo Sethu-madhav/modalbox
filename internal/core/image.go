@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Sethu-madhav/modalbox/image"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -12,70 +13,6 @@ const (
 	defaultBaseRegistryImage = "ubuntu:24.04"
 	defaultGoVersion         = "go1.27.5"
 )
-
-const fallbackInitScript = `#!/usr/bin/env bash
-set -euo pipefail
-
-mkdir -p /home/dev/.ssh /etc/modalbox /run/sshd
-chmod 700 /home/dev/.ssh
-
-if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
-  ssh-keygen -A >/dev/null 2>&1 || true
-fi
-
-if [ -n "${MODALBOX_USER_ENV_B64:-}" ]; then
-  ( umask 077 && printf '%s' "$MODALBOX_USER_ENV_B64" | base64 -d > /home/dev/.modalbox_env )
-  chmod 600 /home/dev/.modalbox_env
-  chown dev:dev /home/dev/.modalbox_env || true
-  unset MODALBOX_USER_ENV_B64
-fi
-
-if [ "${1:-}" = "--bootstrap" ]; then
-  if [ -n "${MODALBOX_SSH_PUBKEY:-}" ]; then
-    printf '%s\n' "$MODALBOX_SSH_PUBKEY" > /home/dev/.ssh/authorized_keys
-    chmod 600 /home/dev/.ssh/authorized_keys
-    chown -R dev:dev /home/dev/.ssh
-  fi
-  umask 077
-  {
-    printf 'MODALBOX_AUTH_TOKEN=%q\n' "${MODALBOX_AUTH_TOKEN:-}"
-    printf 'MODALBOX_SERVICES=%q\n' "${MODALBOX_SERVICES:-}"
-    printf 'MODALBOX_PORT=%q\n' "${MODALBOX_PORT:-}"
-  } > /etc/modalbox/config.env
-  chmod 600 /etc/modalbox/config.env
-  exit 0
-fi
-
-if [ -f /etc/modalbox/config.env ]; then
-  # shellcheck disable=SC1091
-  . /etc/modalbox/config.env
-fi
-
-if [ -n "${MODALBOX_SSH_PUBKEY:-}" ] && [ ! -f /home/dev/.ssh/authorized_keys ]; then
-  printf '%s\n' "$MODALBOX_SSH_PUBKEY" > /home/dev/.ssh/authorized_keys
-  chmod 600 /home/dev/.ssh/authorized_keys
-  chown -R dev:dev /home/dev/.ssh
-fi
-
-exec sleep infinity
-`
-
-const fallbackDockerLazyScript = `#!/usr/bin/env bash
-set -euo pipefail
-REAL_DOCKER="/usr/bin/docker"
-if [ ! -x "$REAL_DOCKER" ]; then
-  echo "docker binary not installed" >&2
-  exit 127
-fi
-if [ ! -S /var/run/docker.sock ] && command -v dockerd >/dev/null 2>&1; then
-  nohup sudo dockerd >/var/log/dockerd.log 2>&1 &
-  for _ in $(seq 1 30); do
-    [ -S /var/run/docker.sock ] && break
-    sleep 0.2
-  done
-fi
-exec "$REAL_DOCKER" "$@"
-`
 
 // DefaultImageLayers returns tiered, cache-friendly DockerfileCommands layers
 // applied on top of ubuntu:24.04 for default modalbox images:
@@ -226,7 +163,7 @@ func devboxLayerCommands(includeDocker bool) []string {
 // busts Modal's cache for base, toolchain, or recipe layers.
 func scriptsLayerCommands(initScript, dockerLazyScript string, includeDocker bool) []string {
 	if strings.TrimSpace(initScript) == "" {
-		initScript = fallbackInitScript
+		initScript = image.InitScript
 	}
 	initB64 := base64.StdEncoding.EncodeToString([]byte(initScript))
 
@@ -235,7 +172,7 @@ func scriptsLayerCommands(initScript, dockerLazyScript string, includeDocker boo
 	}
 	if includeDocker {
 		if strings.TrimSpace(dockerLazyScript) == "" {
-			dockerLazyScript = fallbackDockerLazyScript
+			dockerLazyScript = image.DockerLazyScript
 		}
 		dockerB64 := base64.StdEncoding.EncodeToString([]byte(dockerLazyScript))
 		cmds = append(cmds,

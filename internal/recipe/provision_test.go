@@ -7,64 +7,151 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-type execFake struct {
+// execClient answers ExecStream only.
+type execClient struct {
 	types.LifecycleClient
-	stdout, stderr string
-	wait           func(ctx context.Context) (int, error)
-	opts           *types.ExecOpts
+	pipes *types.ExecPipes
+	err   error
+	opts  *types.ExecOpts // if set, receives the options of the exec
 }
 
-func (f *execFake) ExecStream(_ context.Context, _ *types.Box, _ []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
-	f.opts = opts
-	return &types.ExecPipes{
-		Stdout:          io.NopCloser(strings.NewReader(f.stdout)),
-		Stderr:          io.NopCloser(strings.NewReader(f.stderr)),
-		WaitContextFunc: f.wait,
-	}, nil
+func (c execClient) ExecStream(_ context.Context, _ *types.Box, _ []string, o *types.ExecOpts) (*types.ExecPipes, error) {
+	if c.opts != nil {
+		*c.opts = *o
+	}
+	return c.pipes, c.err
 }
 
-type closeCounter struct {
-	bytes.Buffer
-	closed int
+type closeSpy struct {
+	io.Writer
+	closed bool
 }
 
-func (c *closeCounter) Close() error { c.closed++; return nil }
+func (c *closeSpy) Close() error { c.closed = true; return nil }
 
-func TestRunInBox(t *testing.T) {
-	exit := func(code int) func(context.Context) (int, error) {
-		return func(context.Context) (int, error) { return code, nil }
-	}
-	untilDone := func(ctx context.Context) (int, error) { <-ctx.Done(); return -1, ctx.Err() }
-	run := func(ctx context.Context, f *execFake, timeout time.Duration) (*closeCounter, error) {
-		out := &closeCounter{}
-		return out, runInBox(ctx, f, &types.Box{Name: "b"}, []string{"x"}, timeout, out)
-	}
+func exited(code int) func(context.Context) (int, error) {
+	return func(context.Context) (int, error) { return code, nil }
+}
 
-	f := &execFake{stdout: strings.Repeat("o\n", 500), stderr: strings.Repeat("e\n", 500), wait: exit(0)}
-	out, err := run(context.Background(), f, time.Minute)
-	if err != nil || strings.Count(out.String(), "o\n") != 500 || strings.Count(out.String(), "e\n") != 500 {
-		t.Errorf("err = %v, %d bytes of output", err, out.Len())
+func run(ctx context.Context, p *types.ExecPipes, timeout time.Duration) (string, error) {
+	var out bytes.Buffer
+	err := runInBox(ctx, execClient{pipes: p}, &types.Box{Name: "b"}, []string{"x"}, timeout, &out)
+	return out.String(), err
+}
+
+func TestRunInBoxClosesStdinAndJoinsOutput(t *testing.T) {
+	stdin := &closeSpy{Writer: io.Discard}
+	out, err := run(context.Background(), &types.ExecPipes{Stdin: stdin, Stdout: io.NopCloser(strings.NewReader("one\n")),
+		Stderr: io.NopCloser(strings.NewReader("two\n")), WaitContextFunc: exited(3)}, time.Minute)
+	if err == nil || err.Error() != "exit status 3" {
+		t.Errorf("err = %v", err)
 	}
-	if out.closed != 0 {
+	if !strings.Contains(out, "one\n") || !strings.Contains(out, "two\n") {
+		t.Errorf("output %q", out)
+	}
+	if !stdin.closed {
+		t.Error("a command that reads stdin would wait until the timeout")
+	}
+}
+
+func TestRunInBoxWithoutPipes(t *testing.T) {
+	if _, err := run(context.Background(), nil, time.Minute); err == nil {
+		t.Error("no error")
+	}
+	if err := runInBox(context.Background(), execClient{err: errors.New("boom")}, &types.Box{}, nil, time.Minute, io.Discard); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A process that setup leaves in the background can hold the output open for as
+// long as the sandbox lives, which is billed.
+func TestRunInBoxDoesNotWaitForBackgroundProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stdout, held := io.Pipe()
+		go func() { _, _ = held.Write([]byte("installed\n")) }()
+		start := time.Now()
+		out, err := run(context.Background(), &types.ExecPipes{Stdout: stdout, WaitContextFunc: exited(0)}, time.Hour)
+		if err != nil || !strings.Contains(out, "installed\n") {
+			t.Errorf("out %q, err %v", out, err)
+		}
+		if d := time.Since(start); d > fanout.OutputDrainGrace+time.Minute {
+			t.Errorf("returned after %s", d)
+		}
+	})
+}
+
+func TestRunInBoxTimeoutAndInterrupt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hangs := func(ctx context.Context) (int, error) { <-ctx.Done(); return -1, ctx.Err() }
+		if _, err := run(context.Background(), &types.ExecPipes{WaitContextFunc: hangs}, time.Minute); err == nil || err.Error() != "timed out after 1m0s" {
+			t.Errorf("timeout: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(time.Second, cancel)
+		if _, err := run(ctx, &types.ExecPipes{WaitContextFunc: hangs}, time.Minute); !fanout.IsInterrupted(err) {
+			t.Errorf("interrupt: %v", err)
+		}
+	})
+}
+
+// stdout and stderr are copied at the same time, into a writer that belongs to
+// the caller. With -race this shows writes that are not serialized.
+func TestRunInBoxSharesTheCallersWriter(t *testing.T) {
+	var buf bytes.Buffer
+	var opts types.ExecOpts
+	out := &closeSpy{Writer: &buf}
+	lc := execClient{opts: &opts, pipes: &types.ExecPipes{
+		Stdout:          io.NopCloser(strings.NewReader(strings.Repeat("o\n", 500))),
+		Stderr:          io.NopCloser(strings.NewReader(strings.Repeat("e\n", 500))),
+		WaitContextFunc: exited(0),
+	}}
+	if err := runInBox(context.Background(), lc, &types.Box{Name: "b"}, []string{"x"}, time.Minute, out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(buf.String(), "o\n") != 500 || strings.Count(buf.String(), "e\n") != 500 {
+		t.Errorf("%d bytes of output", buf.Len())
+	}
+	if out.closed {
 		t.Error("the caller's writer was closed")
 	}
-	if f.opts.Timeout != time.Minute {
-		t.Errorf("remote time limit = %s", f.opts.Timeout)
+	if opts.Timeout != time.Minute {
+		t.Errorf("remote time limit = %s", opts.Timeout)
 	}
-	if _, err := run(context.Background(), &execFake{wait: exit(3)}, time.Minute); err == nil || err.Error() != "exit status 3" {
-		t.Errorf("err = %v", err)
+}
+
+// stuckReader does not end when it is closed, and delivers more afterwards.
+type stuckReader struct{ more chan string }
+
+func (r stuckReader) Read(p []byte) (int, error) {
+	s, ok := <-r.more
+	if !ok {
+		return 0, io.EOF
 	}
-	if _, err := run(context.Background(), &execFake{wait: untilDone}, time.Second); err == nil || err.Error() != "timed out after 1s" {
-		t.Errorf("err = %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := run(ctx, &execFake{wait: untilDone}, time.Minute); !errors.Is(err, context.Canceled) {
-		t.Errorf("err = %v, want context.Canceled", err)
-	}
+	return copy(p, s), nil
+}
+func (stuckReader) Close() error { return nil }
+
+// The caller may use its writer again once runInBox has returned.
+func TestRunInBoxWritesNothingAfterItReturned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stdout := stuckReader{more: make(chan string)}
+		out, err := &bytes.Buffer{}, error(nil)
+		lc := execClient{pipes: &types.ExecPipes{Stdout: stdout, WaitContextFunc: exited(0)}}
+		if err = runInBox(context.Background(), lc, &types.Box{Name: "b"}, []string{"x"}, time.Hour, out); err != nil {
+			t.Fatal(err)
+		}
+		stdout.more <- "late\n"
+		close(stdout.more)
+		synctest.Wait()
+		if out.Len() != 0 {
+			t.Errorf("written after the return: %q", out)
+		}
+	})
 }

@@ -118,10 +118,10 @@ func (s *fakeStore) UpdateBox(_ context.Context, box *types.Box) error {
 	return nil
 }
 
-func (s *fakeStore) UpdateBoxStatus(_ context.Context, name string, status types.BoxStatus, lastActive time.Time) error {
+func (s *fakeStore) UpdateBoxStatus(_ context.Context, box *types.Box, status types.BoxStatus, lastActive time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, ok := s.boxes[name]
+	b, ok := s.boxes[box.Name]
 	if !ok {
 		return types.ErrBoxNotFound
 	}

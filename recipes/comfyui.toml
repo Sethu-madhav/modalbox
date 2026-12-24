@@ -62,49 +62,91 @@ command = "exec .venv/bin/python main.py --listen 0.0.0.0 --port 8188 --disable-
 
 [batch]
 # Queues every API-format workflow (Workflow > Export (API)) in
-# ~/batch-in/*.json on the running service, or on a private server on port
-# 8189 when the service is not up (`modalbox run` never starts it), and saves
-# the images into output_dir. With several sandboxes (`modalbox run -n 4`) each
-# takes every 4th workflow. MODALBOX_ITEM (`--item NAME`) names one workflow
-# instead, but then the server and model are loaded again for every item.
+# ~/inputs/*.json (MODALBOX_INPUT) on the running service, or on a private
+# server on port 8189 when the service is not up (`modalbox run` never starts
+# it), and saves the images into output_dir. With several sandboxes
+# (`modalbox run -n 4`) each takes every 4th workflow. MODALBOX_ITEM
+# (`--item NAME`) names one workflow instead, but then the server and model are
+# loaded again for every item. If the command fails, the private server's log is
+# added to output_dir.
 workdir = "/home/dev/ComfyUI"
+input_dir = "/home/dev/inputs"
 output_dir = "/home/dev/batch-out"
 command = '''
 set -euo pipefail
+shopt -s nullglob
+in_dir="${MODALBOX_INPUT:-/home/dev/inputs}"
 out="${MODALBOX_OUTPUT:-/home/dev/batch-out}"
+index="${MODALBOX_RUN_INDEX:-0}"
+count="${MODALBOX_RUN_COUNT:-1}"
+# Before the server starts: loading it takes long on a billed GPU.
+if [ -n "${MODALBOX_ITEM:-}" ]; then
+  case "$MODALBOX_ITEM" in
+    /*) files=("$MODALBOX_ITEM") ;;
+    *) files=("$in_dir/$MODALBOX_ITEM") ;;
+  esac
+  if [ ! -f "${files[0]}" ]; then
+    echo "no such workflow: ${files[0]}" >&2
+    exit 1
+  fi
+else
+  all=("$in_dir"/*.json)
+  if [ "${#all[@]}" -eq 0 ]; then
+    echo "no API-format workflows in $in_dir" >&2
+    exit 1
+  fi
+  files=()
+  for ((i = index; i < ${#all[@]}; i += count)); do
+    files+=("${all[i]}")
+  done
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo "fewer workflows than sandboxes; nothing to do here"
+    exit 0
+  fi
+fi
 mkdir -p "$out"
 base=http://127.0.0.1:8188
-if ! curl -fsS -o /dev/null "$base/system_stats"; then
+if ! curl -fs --max-time 2 -o /dev/null "$base/system_stats"; then
   base=http://127.0.0.1:8189
-  .venv/bin/python main.py --listen 127.0.0.1 --port 8189 --disable-auto-launch >"$out/comfyui-server.log" 2>&1 &
+  log=/home/dev/comfyui-server.log
+  .venv/bin/python main.py --listen 127.0.0.1 --port 8189 --disable-auto-launch >"$log" 2>&1 &
   server=$!
-  trap 'kill "$server" 2>/dev/null || true' EXIT
+  # Wait until the server is gone: the next item needs its port and GPU memory.
+  finish() {
+    code=$?
+    kill "$server" 2>/dev/null || true
+    for ((i = 0; i < 100; i++)); do
+      kill -0 "$server" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -9 "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+    if [ "$code" -ne 0 ]; then
+      echo "last lines of the ComfyUI log ($log, copied to $out):" >&2
+      tail -n 40 "$log" >&2 || true
+      cp "$log" "$out/comfyui-server.log" || true
+    fi
+    exit "$code"
+  }
+  trap finish EXIT
+  for ((tries = 0; ; tries++)); do
+    if ! kill -0 "$server" 2>/dev/null; then
+      echo "ComfyUI exited before it was ready" >&2
+      exit 1
+    fi
+    if curl -fs --max-time 2 -o /dev/null "$base/system_stats"; then break; fi
+    if [ "$tries" -ge 600 ]; then
+      echo "ComfyUI did not start" >&2
+      exit 1
+    fi
+    sleep 1
+  done
 fi
-COMFY_URL="$base" COMFY_OUT="$out" .venv/bin/python - <<'PY'
-import glob, json, os, sys, time, urllib.parse, urllib.request, uuid
+COMFY_URL="$base" COMFY_OUT="$out" .venv/bin/python - "${files[@]}" <<'PY'
+import json, os, sys, time, urllib.parse, urllib.request, uuid
 base = os.environ["COMFY_URL"]
 out = os.environ["COMFY_OUT"]
-item = os.environ.get("MODALBOX_ITEM")
-if item:
-    files = [os.path.join("/home/dev/batch-in", item)]
-    if not os.path.isfile(files[0]):
-        sys.exit("no such workflow: " + files[0])
-else:
-    files = sorted(glob.glob("/home/dev/batch-in/*.json"))
-    if not files:
-        sys.exit("no API-format workflows in /home/dev/batch-in")
-    files = files[int(os.environ.get("MODALBOX_RUN_INDEX", "0"))::int(os.environ.get("MODALBOX_RUN_COUNT", "1"))]
-    if not files:
-        print("fewer workflows than sandboxes; nothing to do here")
-        sys.exit(0)
-for _ in range(600):
-    try:
-        urllib.request.urlopen(base + "/system_stats", timeout=2)
-        break
-    except Exception:
-        time.sleep(1)
-else:
-    sys.exit("ComfyUI did not start; see comfyui-server.log in " + out)
+files = sys.argv[1:]
 client = str(uuid.uuid4())
 failed = 0
 for f in files:
