@@ -28,12 +28,18 @@ Each platform statement has one of these sources:
 
 **Tunnels.** URLs belong to the `sx-` object, so they stay the same across a pause and can be read without waking it (SDK).
 
-**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. It restarts the auth proxy only if its token or port changed, because a restart ends the sessions that go through it. On each resume, `modalbox-init` reads `config.env` again.
+**Bootstrap.** `Env` is rejected at create, so `Create` runs `modalbox-init --bootstrap` through `Exec`, which does accept `Env`. It writes `/home/dev/.ssh/authorized_keys` and `/etc/modalbox/config.env`, then sends `SIGUSR1` to PID 1 (`/run/modalbox/init.pid`). PID 1 stops services that are no longer enabled and starts the enabled ones, so they don't belong to the exec's process group. On each resume, `modalbox-init` reads `config.env` again.
 
-**Whose configuration is it?** A clone starts with the `config.env` of its source and runs with it until its own bootstrap. If PID 1 started services in that time, the source's token would open T3 and SSH in the clone. So `Create` puts a random `--box-id` into the sandbox's command and sends the same value to the bootstrap as `MODALBOX_BOX_ID`, which saves it in `config.env`. While the two differ, PID 1 starts no services. Without `--box-id` it starts them.
+**Whose configuration is it?** A clone starts with the `config.env` of its source and runs with it until its own bootstrap. If PID 1 started services in that time, the clone would run what only its source should. With the `init.sh` of v0.2.0 and older, the source's token would also open T3 and SSH in the clone. So `Create` puts a random `--box-id` into the sandbox's command and sends the same value to the bootstrap as `MODALBOX_BOX_ID`, which saves it in `config.env`. While the two differ, PID 1 starts no services. Without `--box-id` it starts them.
 
 - We assume that a resumed sandbox gets the same command again (not observed). If it didn't, its services would start without this check, or not at all if the id were different.
 - `init.sh` is part of the snapshot, so a clone runs its source's version. Versions without `--box-id` have already started what was on record when the bootstrap arrives. The one in v0.1.0 also leaves a running auth proxy alone, so the clone keeps accepting the source's token and rejects its own.
+
+**Ports.** A box asks for tunnels only for the ports in `ExtraPorts`, and a tunnel URL is public: modalbox sets no `InboundCIDRAllowlist`, and an empty list allows every address (SDK). Versions up to v0.2.0 also gave every box port 3773 (`Box.EncryptedPort`), where the auth proxy in `init.sh` answered if the `t3` service was enabled. Such boxes keep the port:
+
+- A wake requests it again and sends `MODALBOX_PORT` and the box's token, which the older `init.sh` in their snapshot or on their disk needs. Without a primary port, `MODALBOX_PORT` is left out.
+- The hub adds the token only to requests for that port. Never send it to a port in `ExtraPorts`, where the user's own program would read it.
+- `EncryptedPort` is 0 for new boxes. Older binaries read 0 as 3773, so don't go back to one with the same `state.db`.
 
 **`MODALBOX_SERVICES`** has three meanings for `image/init.sh`, on every kind of sandbox:
 
@@ -131,7 +137,7 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 **Command time limits** must be whole seconds; the SDK refuses to start an exec otherwise. `fanout.CheckTimeout` checks this before any sandbox is created.
 
-**SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. The connection itself carries only SSH bytes, so a warning about the wake, such as lost files, travels in the handshake response as `X-Modalbox-Warning` (`ssh.EncodeWarning`), and the client prints it to stderr. Older clients ignore it. If the hub refuses the handshake, the client shows the `error` from its JSON body. `auth-proxy.js` in `image/init.sh` has a similar handler at `/__modalbox/ssh` on port 3773.
+**SSH through the hub.** Without local credentials, `ssh-proxy` opens a WebSocket to `/api/v1/boxes/{name}/ssh` on the hub, which wakes the box and bridges the exec. The hub checks the bearer token and the `Origin`. The connection itself carries only SSH bytes, so a warning about the wake, such as lost files, travels in the handshake response as `X-Modalbox-Warning` (`ssh.EncodeWarning`), and the client prints it to stderr. Older clients ignore it. If the hub refuses the handshake, the client shows the `error` from its JSON body. A client that has credentials of its own, but whose exec fails, for example because they are for another workspace, tries the hub next.
 
 ### Copying results out
 

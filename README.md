@@ -194,7 +194,11 @@ modalbox ls --refresh                        # status and estimated hourly rate
 modalbox pause --all
 ```
 
-SSH and SFTP run over Modal's exec stream into an on-demand `sshd -i`, so no SSH port is open. Every box has Ubuntu 24.04, Python 3 and `git`. `dev` boxes also have `claude`, `codex`, Go, Node.js 22, `gh`, a C compiler, `ripgrep`, `fd` and `tmux`, and Docker, which starts on first use. `lite` and `gpu` boxes leave these out so that their image stays small; install what a job needs with `sudo apt-get install` (`build-essential python3-dev` for Python packages that compile), and Python packages in a virtual environment (`python3 -m venv`).
+SSH and SFTP run over Modal's exec stream into an on-demand `sshd -i`, so no SSH port is open. A box has no open ports at all unless you ask for them with `--port` or use a recipe that lists some.
+
+**A port you expose is public.** `--port 3000` gives the box a Modal tunnel URL for that port, and anyone who has the URL can use whatever listens there. modalbox puts no login in front of it. To reach a port privately, leave out `--port` and forward it over SSH: `ssh -L 3000:localhost:3000 modalbox-dev1`. `modalbox status <box>` lists the exposed ports and who can reach them.
+
+Every box has Ubuntu 24.04, Python 3 and `git`. `dev` boxes also have `claude`, `codex`, Go, Node.js 22, `gh`, a C compiler, `ripgrep`, `fd` and `tmux`, and Docker, which starts on first use. `lite` and `gpu` boxes leave these out so that their image stays small; install what a job needs with `sudo apt-get install` (`build-essential python3-dev` for Python packages that compile), and Python packages in a virtual environment (`python3 -m venv`).
 
 | Profile | Runtime | CPU / memory floor | Idle timeout | How it pauses |
 | :--- | :--- | :--- | :--- | :--- |
@@ -214,7 +218,7 @@ code   --remote ssh-remote+modalbox-dev1 /home/dev/workspace
 ssh modalbox-dev1 -- codex app-server
 ```
 
-`modalbox pair <box>` prints the settings and preview URLs for each client.
+`modalbox status <box>` prints the SSH host and the URLs of exposed ports.
 
 ### Fork a box for coding agents
 
@@ -249,11 +253,11 @@ One server allows 3 active runs and 16 sandboxes at a time. Its runs end when th
 
 ## HTTP proxy and hub
 
-`modalbox serve` listens on `127.0.0.1:4321` and forwards `<box>.localhost:4321`, `<box>-<port>.localhost:4321` and `/m/<box>[:<port>]/` to your boxes, including WebSockets. A request to a paused box wakes it.
+`modalbox serve` listens on `127.0.0.1:4321` and forwards `<box>-<port>.localhost:4321` and `/m/<box>:<port>/` to the exposed ports of your boxes, including WebSockets. A request to a paused box wakes it. The hub's own login does not protect a port's tunnel URL, which works without the hub.
 
 ```bash
 # On the machine that holds the Modal credentials
-modalbox up web --t3                         # T3 Code on the box's main port
+modalbox up web --port 3000                  # then http://web-3000.localhost:4321 on this machine
 modalbox serve --tailscale                   # creates and prints a hub token the first time
 modalbox serve --tailscale --install-launchd # start at login (macOS)
 
@@ -266,9 +270,7 @@ A hub client can list, wake, pause and connect to boxes. `up`, `run`, `recipe pr
 
 ### Authentication
 
-The proxy adds each box's own token when it forwards to the main port, so whoever can reach the proxy can use your boxes. One case needs a new snapshot: a persistent (`sx-`) box cloned from a T3 box that was created with v0.1.0 accepts the source's token instead of its own. Create the T3 box again with a newer version, not from the old snapshot, and clone that one.
-
-The proxy tells requests apart as follows.
+Whoever can reach the proxy can use the exposed ports of your boxes. It tells requests apart as follows.
 
 | Request | Box URLs | `/api/v1/*` |
 | :--- | :--- | :--- |
@@ -277,6 +279,8 @@ The proxy tells requests apart as follows.
 | Remote, no hub token configured | `403` | `403` |
 
 A request is local only if it comes from a loopback address, has no forwarding header (`X-Forwarded-*`, `Forwarded`, `X-Real-Ip`, `Tailscale-*`), and its `Host` is `localhost`, `*.localhost` or a loopback IP. Traffic through Tailscale Serve is therefore remote, and so are web pages that use DNS rebinding.
+
+**Boxes created with v0.2.0 or older** also have a main port, 3773, which `<box>.localhost:4321` and `/m/<box>/` go to. It keeps working after an update. With T3 Code enabled (`up --t3`, which no longer exists), it asks for the box's own token, which the proxy adds; otherwise modalbox runs nothing there. A persistent (`sx-`) clone of a T3 box from v0.1.0 accepts the source's token instead of its own, so don't share access to one.
 
 > **Don't forward the serve port at the TCP level.** `ssh -L`, `socat` and `tailscale serve --tcp` deliver connections from loopback without forwarding headers, so they look local and skip the token check. Use `--tailscale` or `--addr`.
 
@@ -297,7 +301,7 @@ A request is local only if it comes from a loopback address, has no forwarding h
 | `cost`, `reap` | Show what Modal billed; find sandboxes left running |
 | `up <box>`, `wake`, `pause`, `rm` | Create a box and manage its lifecycle |
 | `fork <box> [-- cmd...]` | Clone a box N times, optionally run a command in each |
-| `ls`, `status <box>`, `ports <box>`, `pair <box>` | Inspect boxes and print connection details |
+| `ls`, `status <box>` | Inspect boxes, their ports and how to connect |
 | `ssh <box> [-- cmd...]` | Open a shell or run a command |
 | `serve`, `mcp`, `setup <client>` | HTTP proxy and hub, MCP server, client registration |
 | `init`, `doctor` | Set up and check |
