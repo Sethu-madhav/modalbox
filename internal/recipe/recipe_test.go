@@ -143,9 +143,7 @@ func TestParseValidatesValuesLikeFlags(t *testing.T) {
 	}{
 		{"bad name", strings.Replace(minimalRecipe, `"demo"`, `"Demo_1"`, 1), "name"},
 		{"reserved name", strings.Replace(minimalRecipe, `"demo"`, `"t3"`, 1), "reserved"},
-		{"no description", strings.Replace(minimalRecipe, `"a demo"`, `""`, 1), "description"},
 		{"bad status", strings.Replace(minimalRecipe, `"untested"`, `"works"`, 1), "status"},
-		{"no note", strings.Replace(minimalRecipe, `"never run"`, `" "`, 1), "status_note"},
 		{"unsupported gpu", minimalRecipe + "[box]\nprofile = \"gpu\"\ngpu = [\"L4\", \"RTX9090\"]\n", `gpu "RTX9090"`},
 		{"duplicate gpu", minimalRecipe + "[box]\nprofile = \"gpu\"\ngpu = [\"L4\", \"l4\"]\n", "listed twice"},
 		{"gpu needs gpu profile", minimalRecipe + "[box]\ngpu = [\"L4\"]\n", "only allowed with --profile gpu"},
@@ -211,5 +209,47 @@ func TestLoadResolvesBuiltinsAndFiles(t *testing.T) {
 	}
 	if _, err := Load(""); err == nil {
 		t.Fatal("empty ref loaded")
+	}
+}
+
+// Status and description are for the list of built-in recipes.
+func TestOnlyBuiltinRecipesMustDescribeThemselves(t *testing.T) {
+	r, err := Parse([]byte("name = \"my-job\"\n"), "my-job.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Heading(); got != `Recipe "my-job"` {
+		t.Errorf("heading = %s", got)
+	}
+
+	builtin := minimalRecipe + "licence = \"MIT\"\n"
+	for missing, src := range map[string]string{
+		"":              builtin,
+		"declares name": strings.Replace(builtin, `"demo"`, `"other"`, 1),
+		"description":   strings.Replace(builtin, `"a demo"`, `" "`, 1),
+		"status":        strings.Replace(builtin, `"untested"`, `""`, 1),
+		"status_note":   strings.Replace(builtin, `"never run"`, `" "`, 1),
+		"licence":       minimalRecipe,
+	} {
+		r, err := Parse([]byte(src), "builtin:demo")
+		if err != nil {
+			t.Fatalf("%s: %v", missing, err)
+		}
+		err = r.validateBuiltin("demo")
+		if missing == "" && err != nil || missing != "" && (err == nil || !strings.Contains(err.Error(), missing)) {
+			t.Errorf("without %q: err = %v", missing, err)
+		}
+	}
+}
+
+func TestHeading(t *testing.T) {
+	for want, r := range map[string]Recipe{
+		`Recipe "a" (untested): not run`: {Name: "a", Status: "untested", StatusNote: "not run"},
+		`Recipe "a" (validated)`:         {Name: "a", Status: "validated"},
+		`Recipe "a": slow`:               {Name: "a", StatusNote: " slow "},
+	} {
+		if got := r.Heading(); got != want {
+			t.Errorf("heading = %s, want %s", got, want)
+		}
 	}
 }

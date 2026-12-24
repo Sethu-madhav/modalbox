@@ -203,7 +203,7 @@ func newUpCmd() *cobra.Command {
 			}
 
 			if rec != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Recipe %q (%s): %s\n", rec.Name, rec.Status, rec.StatusNote)
+				fmt.Fprintln(cmd.ErrOrStderr(), rec.Heading())
 				if rec.Licence != "" && !skipSetup {
 					fmt.Fprintf(cmd.ErrOrStderr(), "Licence of recipe %q:\n%s\n", rec.Name, indentLines(rec.Licence, "  "))
 				}

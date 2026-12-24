@@ -275,7 +275,6 @@ func (f *fakeLifecycle) ExecStream(context.Context, *types.Box, []string, *types
 func (f *fakeLifecycle) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
 	return types.StatusRunning, nil
 }
-func (f *fakeLifecycle) TunnelURL(context.Context, *types.Box) (string, error) { return "", nil }
 
 // fakeDriver simulates the SSH side. Connect consults the store: a paused box
 // is "woken" (status running, and for snapshot-backed boxes a new sandbox ID,

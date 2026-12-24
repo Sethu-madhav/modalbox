@@ -8,15 +8,7 @@ import (
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
-func TestGetAndListProfiles(t *testing.T) {
-	profiles := ListProfiles()
-	if len(profiles) != 3 {
-		t.Fatalf("len(ListProfiles()) = %d, want 3", len(profiles))
-	}
-	if profiles[0].Name != types.ProfileDev || profiles[1].Name != types.ProfileLite || profiles[2].Name != types.ProfileGPU {
-		t.Fatalf("unexpected profile order: %+v", profiles)
-	}
-
+func TestGetProfile(t *testing.T) {
 	dev, err := GetProfile("DEV")
 	if err != nil {
 		t.Fatalf("GetProfile(DEV) error = %v", err)
@@ -46,14 +38,14 @@ func TestGetAndListProfiles(t *testing.T) {
 	}
 }
 
-func TestValidateGPU(t *testing.T) {
+func TestNormalizeGPUListSingleType(t *testing.T) {
 	valid := []string{
 		"T4", "t4", "L4", "A10G", "a10g:2", "A100", "A100-40GB", "a100-80gb:2",
 		"H100", "H100:4", "H200", "B200:8",
 	}
 	for _, g := range valid {
-		if err := ValidateGPU(g); err != nil {
-			t.Errorf("ValidateGPU(%q) unexpected error = %v", g, err)
+		if _, err := NormalizeGPUList(g); err != nil {
+			t.Errorf("NormalizeGPUList(%q) unexpected error = %v", g, err)
 		}
 	}
 
@@ -71,8 +63,8 @@ func TestValidateGPU(t *testing.T) {
 		"A100-40GB-80GB",
 	}
 	for _, g := range invalid {
-		if err := ValidateGPU(g); !errors.Is(err, types.ErrInvalidProfile) {
-			t.Errorf("ValidateGPU(%q) error = %v, want %v", g, err, types.ErrInvalidProfile)
+		if _, err := NormalizeGPUList(g); !errors.Is(err, types.ErrInvalidProfile) {
+			t.Errorf("NormalizeGPUList(%q) error = %v, want %v", g, err, types.ErrInvalidProfile)
 		}
 	}
 }

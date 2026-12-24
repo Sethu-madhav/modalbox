@@ -39,9 +39,6 @@ func TestNormalizeGPUList(t *testing.T) {
 		if _, err := NormalizeGPUList(in); !errors.Is(err, types.ErrInvalidProfile) {
 			t.Errorf("NormalizeGPUList(%q) error = %v, want ErrInvalidProfile", in, err)
 		}
-		if err := ValidateGPU(in); !errors.Is(err, types.ErrInvalidProfile) {
-			t.Errorf("ValidateGPU(%q) error = %v, want ErrInvalidProfile", in, err)
-		}
 	}
 }
 

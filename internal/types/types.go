@@ -451,7 +451,6 @@ type LifecycleClient interface {
 	Terminate(ctx context.Context, box *Box) error
 	ExecStream(ctx context.Context, box *Box, cmd []string, opts *ExecOpts) (*ExecPipes, error)
 	RefreshStatus(ctx context.Context, box *Box) (BoxStatus, error)
-	TunnelURL(ctx context.Context, box *Box) (string, error)
 	CheckAuth(ctx context.Context) error
 }
 

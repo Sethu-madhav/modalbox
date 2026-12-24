@@ -162,8 +162,7 @@ func (f *forkFakeLifecycle) Terminate(_ context.Context, box *types.Box) error {
 func (f *forkFakeLifecycle) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
 	return types.StatusRunning, nil
 }
-func (f *forkFakeLifecycle) TunnelURL(context.Context, *types.Box) (string, error) { return "", nil }
-func (f *forkFakeLifecycle) CheckAuth(context.Context) error                       { return nil }
+func (f *forkFakeLifecycle) CheckAuth(context.Context) error { return nil }
 
 func (f *forkFakeLifecycle) ExecStream(ctx context.Context, box *types.Box, argv []string, opts *types.ExecOpts) (*types.ExecPipes, error) {
 	var env map[string]string

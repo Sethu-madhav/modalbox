@@ -77,8 +77,7 @@ func (f *fakeLC) ExecStream(context.Context, *types.Box, []string, *types.ExecOp
 func (f *fakeLC) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
 	return types.StatusRunning, nil
 }
-func (f *fakeLC) TunnelURL(context.Context, *types.Box) (string, error) { return "", nil }
-func (f *fakeLC) CheckAuth(context.Context) error                       { return nil }
+func (f *fakeLC) CheckAuth(context.Context) error { return nil }
 
 func newTestFleet(lc *fakeLC, n, parallel int) (*Fleet, *bytes.Buffer) {
 	var errOut bytes.Buffer

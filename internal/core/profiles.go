@@ -57,25 +57,8 @@ func GetProfile(name types.ProfileName) (types.Profile, error) {
 	return p, nil
 }
 
-// ListProfiles returns all supported profiles in canonical display order.
-func ListProfiles() []types.Profile {
-	return []types.Profile{
-		profileRegistry[types.ProfileDev],
-		profileRegistry[types.ProfileLite],
-		profileRegistry[types.ProfileGPU],
-	}
-}
-
 // MaxGPUPreferences caps how many GPU types a preference list may name.
 const MaxGPUPreferences = 8
-
-// ValidateGPU validates a Modal GPU specification such as "T4", "A100",
-// "A100-80GB", or "A100-80GB:2" (case-insensitive), or an ordered,
-// comma-separated preference list of them ("L4,A10G,A100").
-func ValidateGPU(gpu string) error {
-	_, err := NormalizeGPUList(gpu)
-	return err
-}
 
 // NormalizeGPUList validates and upper-cases a single GPU specification or an
 // ordered, comma-separated preference list, returning the entries in order

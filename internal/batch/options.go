@@ -269,6 +269,7 @@ func (o *Options) normalizeMachine() error {
 	}
 
 	if o.recipe != nil {
+		userPorts := c.ExtraPorts
 		o.recipe.Apply(&c, func(flag string) bool {
 			switch flag {
 			case "profile":
@@ -286,8 +287,9 @@ func (o *Options) normalizeMachine() error {
 		})
 		// The recipe's service is for interactive boxes. Batch sandboxes run
 		// the batch command instead; starting the service as well would load
-		// its models onto the same GPU.
-		c.Services = nil
+		// its models onto the same GPU. The recipe's ports lead to that service,
+		// so only those from --port are opened.
+		c.Services, c.ExtraPorts = nil, userPorts
 		c.Tags[fanout.TagRecipe] = o.recipe.Name
 	}
 

@@ -586,12 +586,6 @@ func TestModalClientPersistentLifecycleAndFallback(t *testing.T) {
 		t.Fatalf("failPipes.Wait() = %v, want ExitError(42)", err)
 	}
 
-	// TunnelURL lookup.
-	tURL, err := client.TunnelURL(ctx, results[0])
-	if err != nil || tURL != "https://sx-001.modal.host" {
-		t.Fatalf("TunnelURL = (%q, %v)", tURL, err)
-	}
-
 	// Terminate & verify RefreshStatus returns stopped.
 	if err := client.Terminate(ctx, results[0]); err != nil {
 		t.Fatalf("Terminate error = %v", err)

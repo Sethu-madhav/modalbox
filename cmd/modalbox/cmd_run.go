@@ -66,9 +66,10 @@ If this machine crashes or goes offline:
 Recipes:
   --recipe NAME|PATH supplies the machine, image, Volumes, Secrets and env, and the
   command from its [batch] section if there is none after '--'. Its service is not
-  started. The first run says what that costs, runs the recipe's setup in one extra
-  sandbox and saves a snapshot, from which later runs on this machine start.
-  Changing the image, setup, service, env, Volumes or Secrets prepares it again.
+  started and its ports are not opened; use --port for those you need. The first
+  run says what that costs, runs the recipe's setup in one extra sandbox and saves a
+  snapshot, from which later runs on this machine start.
+  Changing the image, setup, env, Volumes or Secrets prepares it again.
   The snapshot stays on Modal until 'modalbox snapshot rm'. 'modalbox recipe
   prepare' does only this step.
 

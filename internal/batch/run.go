@@ -368,7 +368,7 @@ func (r *runner) printPlan(names []string, first types.CreateOpts, hourly float6
 		opts.RunID, fanout.Plural(len(names), "sandbox", "sandboxes"), strings.Join(names, ", "), first.Profile, extra, opts.Parallel, opts.After,
 		opts.MaxRuntime, work, command, about, hourly)
 	if opts.recipe != nil {
-		console.Progressf("Recipe %q (%s): %s", opts.recipe.Name, opts.recipe.Status, opts.recipe.StatusNote)
+		console.Progressf("%s", opts.recipe.Heading())
 	}
 	if opts.countNote != "" {
 		console.Progressf("Note: %s.", opts.countNote)

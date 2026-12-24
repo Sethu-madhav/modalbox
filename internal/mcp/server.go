@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +23,7 @@ const (
 	protocolVersion    = "2024-11-05"
 	serverName         = "modalbox"
 	serverVersion      = "0.1.0"
-	maxMessageBytes    = 16 << 20 // 16 MiB
-	maxExecOutputBytes = 4 << 20  // 4 MiB per stream
+	maxExecOutputBytes = 4 << 20 // 4 MiB per stream
 	defaultEventLimit  = 20
 
 	stdioQueueLen         = 64
@@ -164,8 +161,8 @@ type toolCallResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
-// ServeStdio serves JSON-RPC 2.0 MCP requests from in and writes newline-delimited JSON responses to out.
-// Accepts both standard newline-delimited JSON messages and Content-Length framed messages.
+// ServeStdio serves JSON-RPC 2.0 MCP requests from in and writes responses to
+// out, one JSON message per line in both directions.
 //
 // Requests are handled one at a time in the order they arrive, except those
 // that look at or cancel runs (and ping), which are answered while another
@@ -288,6 +285,7 @@ func (s *Server) answersConcurrently(payload []byte) bool {
 	return false
 }
 
+// readMessage returns the next line that is not blank.
 func readMessage(br *bufio.Reader) ([]byte, error) {
 	for {
 		line, err := br.ReadString('\n')
@@ -303,67 +301,8 @@ func readMessage(br *bufio.Reader) ([]byte, error) {
 			continue
 		}
 
-		// Optional Content-Length framing support.
-		if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
-			lengthStr := strings.TrimSpace(trimmed[len("content-length:"):])
-			contentLen, perr := strconv.Atoi(lengthStr)
-			if perr != nil || contentLen < 0 || contentLen > maxMessageBytes {
-				return nil, fmt.Errorf("invalid Content-Length header: %q", trimmed)
-			}
-			// Consume remaining header lines until blank separator line.
-			for {
-				hdr, herr := br.ReadString('\n')
-				if herr != nil {
-					return nil, herr
-				}
-				if strings.TrimSpace(hdr) == "" {
-					break
-				}
-			}
-			buf := make([]byte, contentLen)
-			if _, rerr := io.ReadFull(br, buf); rerr != nil {
-				return nil, rerr
-			}
-			return buf, nil
-		}
-
 		return []byte(trimmed), nil
 	}
-}
-
-// ServeHTTP handles MCP JSON-RPC 2.0 requests over HTTP POST.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxMessageBytes+1))
-	if err != nil {
-		resp := marshalError(json.RawMessage("null"), errCodeParseError, fmt.Sprintf("read body: %v", err))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write(append(resp, '\n'))
-		return
-	}
-	if len(body) > maxMessageBytes {
-		resp := marshalError(json.RawMessage("null"), errCodeInvalidRequest, "request payload too large")
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		_, _ = w.Write(append(resp, '\n'))
-		return
-	}
-
-	respBytes, shouldReply := s.HandleRequest(r.Context(), body)
-	if !shouldReply {
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(append(respBytes, '\n'))
 }
 
 // HandleRequest processes a single JSON-RPC 2.0 payload and returns the serialized JSON response
