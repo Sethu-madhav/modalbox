@@ -54,7 +54,6 @@ type fakeSandbox struct {
 	snapCalls           atomic.Int32
 	exitSnapCalls       atomic.Int32
 	tunnelsCalls        atomic.Int32
-	lastDrainDur        time.Duration
 	lastExitSnapTimeout time.Duration
 	lastSnapTTL         time.Duration
 }
@@ -89,11 +88,10 @@ func (f *fakeSandbox) WaitUntilReady(ctx context.Context, _ time.Duration) error
 	return nil
 }
 
-func (f *fakeSandbox) ExperimentalPause(_ context.Context, drainTimeout time.Duration) error {
+func (f *fakeSandbox) ExperimentalPause(context.Context) error {
 	f.pauseCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.lastDrainDur = drainTimeout
 	f.paused = true
 	return nil
 }
@@ -120,7 +118,7 @@ func (f *fakeSandbox) Poll(_ context.Context) (*int, error) {
 		code := f.exitCode
 		return &code, nil
 	}
-	// Matches Modal SDK v0.12.0: Poll returns (nil, nil) for both running and paused persistent sandboxes.
+	// Matches Modal SDK v0.12.1: Poll returns (nil, nil) for both running and paused persistent sandboxes.
 	return nil, nil
 }
 
@@ -437,15 +435,15 @@ func TestModalClientPersistentLifecycleAndFallback(t *testing.T) {
 		t.Fatalf("first create params wrong: %+v", first.Params)
 	}
 	if first.Params.Timeout != 0 || first.Params.IdleTimeout != 0 || first.Params.Env != nil || first.Params.Name != "" || first.Params.Tags != nil {
-		t.Fatalf("persistent create violated v0.12.0 constraints: %+v", first.Params)
+		t.Fatalf("persistent create violated v0.12.1 constraints: %+v", first.Params)
 	}
 	if first.Params.CPU != 0.5 || first.Params.MemoryMiB != 512 {
 		t.Fatalf("dev floors mismatch: cpu=%v mem=%d", first.Params.CPU, first.Params.MemoryMiB)
 	}
 	if first.Params.ExperimentalOptions["drain_timeout_secs"] != 30 ||
 		first.Params.ExperimentalOptions["resume_on_connect"] != true ||
-		first.Params.ExperimentalOptions["persistent_sandbox_session_idle_timeout"] != "1800" ||
-		first.Params.ExperimentalOptions["persistent_sandbox_session_timeout"] != "86400" {
+		first.Params.ExperimentalOptions["persistent_sandbox_session_idle_timeout"] != 1800 ||
+		first.Params.ExperimentalOptions["persistent_sandbox_session_timeout"] != 86400 {
 		t.Fatalf("unexpected initial ExperimentalOptions: %+v", first.Params.ExperimentalOptions)
 	}
 	if first.Image.RegistryTag != "ubuntu:24.04" || len(first.Image.Layers) != 3 {
@@ -500,8 +498,8 @@ func TestModalClientPersistentLifecycleAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pause error = %v", err)
 	}
-	if pausedBox.Status != types.StatusPaused || sb.pauseCalls.Load() != 1 || sb.lastDrainDur != 30*time.Second {
-		t.Fatalf("Pause mismatch: status=%s calls=%d drain=%v", pausedBox.Status, sb.pauseCalls.Load(), sb.lastDrainDur)
+	if pausedBox.Status != types.StatusPaused || sb.pauseCalls.Load() != 1 {
+		t.Fatalf("Pause mismatch: status=%s calls=%d", pausedBox.Status, sb.pauseCalls.Load())
 	}
 	storedPaused, err := st.GetBox(ctx, "api")
 	if err != nil || storedPaused.Status != types.StatusPaused {

@@ -15,8 +15,8 @@ import (
 )
 
 // Modal sandbox tags that modalbox sets on every sandbox it creates where the
-// platform allows tags (V1 and V2 sandboxes; not persistent sx- sandboxes in
-// Modal Go SDK v0.12.0, whose create and SetTags both reject tags).
+// platform allows tags (V1 and V2 sandboxes; not persistent sx- sandboxes, for
+// which only Modal Go SDK v0.12.1 and later accept them, and only at create).
 const (
 	// TagMarker marks a sandbox as created by modalbox. `modalbox reap`
 	// lists sandboxes by this tag.

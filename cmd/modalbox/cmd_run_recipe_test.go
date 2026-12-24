@@ -558,7 +558,7 @@ func TestForkTagsAndEstimate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res.RunID != "fk1" || res.BilledCostCommand != "modalbox cost --filter modalbox_run=fk1" || res.Estimate.StillRunning != 2 ||
-		!strings.Contains(res.BilledCostNote, "2 persistent (sx-) sandboxes cannot carry tags") {
+		!strings.Contains(res.BilledCostNote, "2 persistent (sx-) sandboxes are not tagged") {
 		t.Errorf("result = %+v", res)
 	}
 	if src.Tags["modalbox_run"] != "old" {

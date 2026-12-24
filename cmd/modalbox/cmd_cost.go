@@ -70,7 +70,7 @@ default) or by any tag key. Boxes that are running now are also listed with a
 list-price estimate, which is labelled as an estimate and never added to the
 billed total.
 
-Persistent (sx-) boxes cannot carry tags, so their cost appears in the
+modalbox does not tag persistent (sx-) boxes, so their cost appears in the
 "(untagged)" group rather than under their names.`,
 		Example: `  modalbox cost
   modalbox cost --since 72h
@@ -194,7 +194,7 @@ func runCost(ctx context.Context, reporter core.CostReporter, boxes []*types.Box
 	estimates := buildCostEstimates(boxes)
 	notes := costNotes(report, opts)
 	if len(opts.Filter) > 0 {
-		notes = append(notes, "--filter matches tags on Modal, so it leaves out persistent (sx-) boxes, which cannot carry any.")
+		notes = append(notes, "--filter matches tags on Modal, so it leaves out persistent (sx-) boxes, which modalbox does not tag.")
 	}
 	if n := rejectedTagsNote(boxes, "its cost is in \"(untagged)\", and no --filter includes it."); n != "" {
 		notes = append(notes, n)
@@ -245,7 +245,7 @@ func costNotes(report *core.CostReport, opts costOptions) []string {
 		notes = append(notes, fmt.Sprintf("Modal app %q does not exist in this environment yet, so nothing has been billed to it.", report.App))
 	}
 	if opts.ByBox {
-		notes = append(notes, "\"(untagged)\" is every sandbox in the app without a box tag: persistent (sx-) boxes, which Modal's Go SDK v0.12.0 cannot tag, and sandboxes created by modalbox versions before tagging.")
+		notes = append(notes, "\"(untagged)\" is every sandbox in the app without a box tag: persistent (sx-) boxes, which modalbox does not tag, and sandboxes created by modalbox versions before tagging.")
 	}
 	notes = append(notes, "Billed amounts are Modal's sandbox stats for whole UTC hours from the start shown; how soon the most recent usage appears there is not documented, so the last hour may be incomplete.")
 	return notes

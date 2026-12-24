@@ -1,6 +1,6 @@
 # Notes on the Modal Go SDK and modalbox internals
 
-For people working on the code. SDK statements are about `github.com/modal-labs/modal-client/go` v0.12.0; check them again when you upgrade.
+For people working on the code. SDK statements are about `github.com/modal-labs/modal-client/go` v0.12.1; check them again when you upgrade.
 
 Each platform statement has one of these sources:
 
@@ -20,11 +20,17 @@ Each platform statement has one of these sources:
 
 **Fallback.** A workspace without access gets `PermissionDenied: Persistent Sandboxes are not available for this workspace yet.` (observed). `Create` then makes an ordinary V1 sandbox (`sb-`) with `enable_exit_snapshot`, and the box follows the snapshot lifecycle in section 4. Code outside `internal/core` should not depend on which kind it got.
 
-**What `createSandboxPersistent` rejects (SDK).** Non-zero `Timeout` and `IdleTimeout`, `Env`, `Tags`, `Name`, PTY, GPUs, memory snapshots, and ephemeral secrets (`Secret.FromMap`). Named secrets work. `SetTags` is rejected too.
+**What `createSandboxPersistent` rejects (SDK).** Non-zero `Timeout` and `IdleTimeout`, `Env`, PTY, GPUs, memory snapshots, and ephemeral secrets (`Secret.FromMap`). Named secrets work. Since v0.12.1 it accepts `Tags` and `Name`, which modalbox doesn't send yet. `SetTags` is rejected.
 
-**Session limits.** The SDK always puts a 60-minute session timeout and a 5-minute idle timeout in the definition (SDK). modalbox asks for its own limits through the experimental options `persistent_sandbox_session_idle_timeout` and `persistent_sandbox_session_timeout`. The SDK forwards them without interpreting them, so a successful create does **not** show that Modal applies them (unknown). If Modal rejects the options, the create is retried without them, and the box records the SDK's limits (300 s and 3600 s) and a warning event.
+**Create waits for the first session.** Modal answers a create before the sandbox runs. Up to v0.12.0 the SDK returned at that point, and an exec in the next few seconds failed with `SandboxPaused` (observed 2026-12-24: 5 of 6 sandboxes; all accepted one 4 s later). Every modalbox up to v0.2.0 therefore fails to create a persistent box with "bootstrap persistent sandbox". v0.12.1 waits. If that wait fails or is interrupted, `Sandboxes.Create` returns no handle for a sandbox that may be running, so `noteCreatedSandbox` records its ID from the RPC and `CreateSandbox` terminates it.
 
-**Draining.** `drain_timeout_secs` must be an `int` from 1 to 600 and defaults to 60 (SDK). modalbox sends 30. Other experimental options must be `bool` or `string`.
+**Only a wake may resume.** By default, v0.12.1 resumes a paused sandbox on every exec, snapshot and `WaitUntilReady`, so `modalbox ls` would wake every paused box. `newSDKClient` turns this off with `MODAL_SANDBOX_EXPLICIT_RESUME`, the only way besides the user's `.modal.toml` (SDK). Create clients only through it.
+
+**Pause has to wait.** `ExperimentalPause` returns when Modal has accepted the request, unless `Wait` is set. Only the wait reports that the state could not be saved (SDK).
+
+**Session limits.** The options `persistent_sandbox_session_idle_timeout` and `persistent_sandbox_session_timeout` take an `int` of seconds, which goes into the sandbox definition (SDK, since v0.12.1). Without them it is 5 minutes idle and 60 minutes per session. Before v0.12.1 the SDK always sent those two and passed the options on without interpreting them. If they are rejected, the create is retried without them, and the box records the defaults (300 s and 3600 s) and a warning event. Modal applies both (observed 2026-12-24): two boxes with 90 s idle were paused when next looked at, 3 and 8 minutes later, and a command in a sandbox with a 60 s session ended after 58 s with exit code 137.
+
+**Draining.** `drain_timeout_secs` must be an `int` from 1 to 600 and defaults to 60 (SDK). modalbox sends 30. A pause can't set another value. Other experimental options must be `bool` or `string`.
 
 **Tunnels.** URLs belong to the `sx-` object, so they stay the same across a pause and can be read without waking it (SDK).
 
@@ -34,7 +40,7 @@ Each platform statement has one of these sources:
 
 **Whose configuration is it?** A clone starts with the `config.env` of its source and runs with it until its own bootstrap. If PID 1 started services in that time, the clone would run what only its source should. With the `init.sh` of v0.2.0 and older, the source's token would also open T3 and SSH in the clone. So `Create` puts a random `--box-id` into the sandbox's command and sends the same value to the bootstrap as `MODALBOX_BOX_ID`, which saves it in `config.env`. While the two differ, PID 1 starts no services. Without `--box-id` it starts them.
 
-- We assume that a resumed sandbox gets the same command again (not observed). If it didn't, its services would start without this check, or not at all if the id were different.
+- A resumed sandbox gets the same command again (observed 2026-12-24).
 - `init.sh` is part of the snapshot, so a clone runs its source's version. Versions without `--box-id` have already started what was on record when the bootstrap arrives. The one in v0.1.0 also leaves a running auth proxy alone, so the clone keeps accepting the source's token and rejects its own.
 
 **Ports.** A box asks for tunnels only for the ports in `ExtraPorts`, and a tunnel URL is public: modalbox sets no `InboundCIDRAllowlist`, and an empty list allows every address (SDK). Versions up to v0.2.0 also gave every box port 3773 (`Box.EncryptedPort`), where the auth proxy in `init.sh` answered if the `t3` service was enabled. Such boxes keep the port:

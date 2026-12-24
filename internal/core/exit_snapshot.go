@@ -23,7 +23,7 @@ var errNoExitSnapshot = errors.New("no exit snapshot")
 // the context's, or wraps errNoExitSnapshot when there is none, or
 // types.ErrExitSnapshotUnknown when there may be one and asking again can help.
 //
-// Modal Go SDK v0.12.0 documents SnapshotCreationError as "polling again will
+// Modal Go SDK v0.12.1 documents SnapshotCreationError as "polling again will
 // not produce an Image" and InvalidError as exit snapshots not being enabled for
 // the sandbox. NotFoundError means Modal no longer knows the sandbox. Everything
 // else, such as TimeoutError (still being taken), internal and transport errors,

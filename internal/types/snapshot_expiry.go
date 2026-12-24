@@ -24,7 +24,7 @@ const (
 )
 
 // ModalDefaultImageTTL is how long Modal keeps snapshot images unless told
-// otherwise. It is the Go SDK v0.12.0 default for SnapshotFilesystem, which
+// otherwise. It is the Go SDK v0.12.1 default for SnapshotFilesystem, which
 // modalbox used before it asked for images without an expiry, and the retention
 // Modal's documentation gives for exit snapshots.
 const ModalDefaultImageTTL = 30 * 24 * time.Hour

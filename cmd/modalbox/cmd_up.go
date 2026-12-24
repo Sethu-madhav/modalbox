@@ -20,7 +20,7 @@ import (
 
 // tagFlagHelp is shared by the commands that take --tag.
 const tagFlagHelp = "Tag KEY=VALUE to put on the Modal sandbox (repeatable), for 'modalbox cost --filter KEY=VALUE'. " +
-	"Persistent (sx-) sandboxes cannot carry tags"
+	"Persistent (sx-) sandboxes are not tagged"
 
 func newUpCmd() *cobra.Command {
 	var (

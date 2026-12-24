@@ -39,7 +39,7 @@ func TestEstimateCost(t *testing.T) {
 	if est.UpperBound || math.Abs(est.USD-rate) > 1e-9 {
 		t.Errorf("granted est = %+v", est)
 	}
-	if note := BilledCostNote([]*Member{{SandboxID: "sx-1"}, {SandboxID: "sb-2"}, nil}); !strings.Contains(note, "1 persistent (sx-) sandbox cannot") {
+	if note := BilledCostNote([]*Member{{SandboxID: "sx-1"}, {SandboxID: "sb-2"}, nil}); !strings.Contains(note, "1 persistent (sx-) sandbox is not tagged") {
 		t.Errorf("note = %q", note)
 	}
 }

@@ -325,8 +325,8 @@ type Event struct {
 //
 // Tags are extra Modal sandbox tags (for example a run id). They are persisted
 // on the Box and re-applied when a snapshot-backed box is recreated on wake.
-// Persistent (sx-) sandboxes cannot carry tags in Modal Go SDK v0.12.0, so for
-// those they are stored locally but not sent.
+// Persistent (sx-) sandboxes are not tagged: for those they are stored locally
+// but not sent.
 type CreateOpts struct {
 	Name             string            `json:"name"`
 	Profile          ProfileName       `json:"profile"`

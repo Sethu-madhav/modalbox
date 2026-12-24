@@ -114,7 +114,7 @@ func BilledCostCommand(key, value string) string {
 
 // BilledCostNote is what to know before running BilledCostCommand: how soon
 // Modal reports usage is not documented, and sandboxes without tags are missing:
-// persistent ones, which cannot carry any, and those whose tags Modal rejected.
+// persistent ones, which modalbox does not tag, and those whose tags Modal rejected.
 func BilledCostNote(members []*Member) string {
 	note := "Modal does not document how soon recent usage appears there"
 	persistent, rejected := 0, 0
@@ -128,7 +128,7 @@ func BilledCostNote(members []*Member) string {
 		}
 	}
 	if persistent > 0 {
-		note += fmt.Sprintf("; %s cannot carry tags and will be missing from it", Plural(persistent, "persistent (sx-) sandbox", "persistent (sx-) sandboxes"))
+		note += fmt.Sprintf("; %s not tagged and will be missing from it", Plural(persistent, "persistent (sx-) sandbox is", "persistent (sx-) sandboxes are"))
 	}
 	if rejected > 0 {
 		note += fmt.Sprintf("; Modal rejected the tags of %s, so that cost is missing from it too and appears as \"(untagged)\" in plain `modalbox cost`", Plural(rejected, "sandbox", "sandboxes"))
