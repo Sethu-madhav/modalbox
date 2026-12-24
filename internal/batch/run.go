@@ -9,7 +9,9 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
@@ -88,9 +90,14 @@ type Deps struct {
 	// Empty saves none. The record of the run goes to Store, if that is a
 	// types.RunStore.
 	RunsDir string
+	// WatchInterval overrides defaultWatchInterval.
+	WatchInterval time.Duration
 }
 
 func (d *Deps) fillDefaults() {
+	if d.WatchInterval <= 0 {
+		d.WatchInterval = defaultWatchInterval
+	}
 	if d.Out == nil {
 		d.Out = io.Discard
 	}
@@ -158,11 +165,16 @@ type runner struct {
 	collector Collector // nil without CollectDir
 	logs      *runLogs  // nil without Deps.RunsDir
 	history   *history  // nil if Deps.Store keeps none
+	// template makes the create options of a replacement; see replace.
+	template types.CreateOpts
+
+	mu sync.Mutex // guards res.Sandboxes while sandboxes work
 }
 
 // Run creates the sandboxes, runs the work, collects outputs, and applies
 // opts.After to each sandbox as soon as its work is over, except that a sandbox
-// whose output could not be copied is paused instead of removed. Cancelling ctx
+// whose output could not be copied is paused instead of removed. A sandbox that
+// Modal took away is replaced, up to MaxReplacementsPerSlot times. Cancelling ctx
 // stops the commands and copies, and still tears every sandbox down before Run
 // returns; output of a finished command that was not copied by then is kept in
 // the same way.
@@ -257,7 +269,9 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		for _, m := range members {
 			m.Opts.Image, m.Opts.ImageBuild = imageID, types.ImageBuild{}
 		}
+		template.Image, template.ImageBuild = imageID, types.ImageBuild{}
 	}
+	r.template = template
 
 	r.res = &Result{
 		RunID:             runID,
@@ -327,9 +341,13 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		bySandbox[s.Member] = s
 	}
 	r.fleet.Create(ctx, func(m *fanout.Member) {
-		r.work(ctx, bySandbox[m])
-		r.fleet.ApplyAfterOne(ctx, m, opts.After)
+		for s := bySandbox[m]; s != nil; s = r.replace(ctx, s) {
+			r.work(ctx, s)
+			r.fleet.ApplyAfterOne(ctx, s.Member, opts.After)
+		}
 	})
+	members = r.fleet.Members // with the replacements
+	slices.SortStableFunc(r.res.Sandboxes, func(a, b *Sandbox) int { return a.Index - b.Index })
 	// Anything not torn down yet (e.g. a work goroutine that bailed out).
 	r.fleet.ApplyAfter(ctx, opts.After)
 
@@ -464,6 +482,9 @@ func allocateNames(ctx context.Context, st types.Store, gen func() (string, erro
 		free := true
 		for i := range names {
 			names[i] = sandboxName(opts.BaseName, runID, i)
+			for n := 1; n <= MaxReplacementsPerSlot; n++ {
+				free = free && !existing[replacementName(opts.BaseName, runID, i, n)]
+			}
 			if err := types.ValidateBoxName(names[i]); err != nil {
 				return "", nil, fmt.Errorf("sandbox name %q: %w", names[i], err)
 			}
@@ -531,20 +552,27 @@ func (r *runner) work(ctx context.Context, s *Sandbox) {
 		}
 		return
 	}
-	if err := r.prepare(ctx, s); err != nil {
-		if ctx.Err() != nil {
+	work, stop := r.watch(ctx, s)
+	defer stop()
+	if err := r.prepare(work, s); err != nil {
+		s.PrepareError = err.Error()
+		if ctx.Err() == nil {
+			if info, _ := r.checkEnded(ctx, s, true); info != nil {
+				s.PrepareError = info.Summary()
+				s.wantsReplacement = info.IsInfrastructureLoss() || r.queue != nil && info.ShouldReplaceWorker()
+			}
+		}
+		if ctx.Err() != nil && s.end == nil {
 			s.PrepareError = fanout.ErrInterrupted
-		} else {
-			s.PrepareError = err.Error()
 		}
 		r.console.Progressf("[%s] prepare failed: %s", s.Name, s.PrepareError)
 		return
 	}
 	if r.queue == nil {
-		r.runOnce(ctx, s)
+		r.runOnce(ctx, work, s)
 		return
 	}
-	r.runWorker(ctx, s)
+	r.runWorker(ctx, work, s)
 }
 
 // prepare empties the output directory and copies the inputs in.
@@ -623,20 +651,17 @@ func (r *runner) baseEnv(s *Sandbox) map[string]string {
 }
 
 // runOnce is per-sandbox mode: the command runs once, then the output is
-// collected into <collect>/<run id>/<sandbox name>.
-func (r *runner) runOnce(ctx context.Context, s *Sandbox) {
+// collected into <collect>/<run id>/<sandbox name>. If Modal takes the sandbox away
+// while the command runs, another one is to run it again from the start. work is the
+// context from watch.
+func (r *runner) runOnce(ctx, work context.Context, s *Sandbox) {
 	r.console.Progressf("[%s] running in %s", s.Name, r.opts.Workdir)
 	hold := func() { r.hold(s, nil) }
 	log := r.logs.command(SandboxLogFile(s.Name))
 	start := time.Now()
-	code, started, err := fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, r.opts.Command),
-		r.baseEnv(s), r.opts.Timeout, fanout.Hooks{Exited: hold}, log.tee(r.console.LiveWriter(s.Name)), log.tee(r.console.StderrWriter(s.Name)))
+	code, started, err := r.stream(ctx, work, s, r.opts.Command, r.baseEnv(s), fanout.Hooks{Exited: hold}, log, s.Name)
 	s.Ran = started
 	s.DurationMS = time.Since(start).Milliseconds()
-	if err != nil {
-		log.mark("%v", err)
-	}
-	log.close()
 	if err != nil {
 		s.CommandError = err.Error()
 		r.console.Progressf("[%s] %s", s.Name, s.CommandError)
@@ -644,11 +669,25 @@ func (r *runner) runOnce(ctx context.Context, s *Sandbox) {
 		s.ExitCode = &code
 		r.console.Progressf("[%s] exited %d after %s", s.Name, code, fanout.FormatDuration(time.Duration(s.DurationMS)*time.Millisecond))
 	}
+	var info *types.TerminationInfo
+	if ctx.Err() == nil && (err != nil || code != 0) {
+		info, _ = r.checkEnded(ctx, s, looksLost(started, code, err))
+	}
+	log.end(err, info)
+	if info != nil {
+		s.CommandError = info.Summary()
+		r.console.Progressf("[%s] the sandbox has ended: %s", s.Name, s.CommandError)
+		s.wantsReplacement = info.IsInfrastructureLoss()
+		if s.wantsReplacement && r.canReplace(ctx, s) {
+			r.deps.Live.Release(s.Name) // it is all done again
+			return
+		}
+	}
 	if r.collector == nil || !started || fanout.IsInterrupted(err) {
 		return
 	}
 	hold() // also after a timeout
-	c := r.collector.Collect(ctx, s.Member, CollectRequest{Label: s.Name, RemotePath: r.opts.OutputPath})
+	c := r.collect(ctx, work, s, s.Name)
 	s.Output, s.CollectNote, s.CollectError = c.Path, c.Note, c.Err
 	if c.Unsaved {
 		r.keepOutput(ctx, s, nil)
@@ -688,8 +727,9 @@ func (r *runner) keepOutput(ctx context.Context, s *Sandbox, it *fanout.Item) {
 
 // runWorker is items mode: take items from the shared queue until none is
 // left for this sandbox, or until output cannot be copied: the next item would
-// destroy it.
-func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
+// destroy it. It also stops when the sandbox has ended, and then says in s whether
+// another one may take its place. work is the context from watch.
+func (r *runner) runWorker(ctx, work context.Context, s *Sandbox) {
 	q := r.queue
 	q.Join(s.Name)
 	defer q.Leave(s.Name)
@@ -715,7 +755,7 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 		var started bool
 		var err error
 		if !first {
-			err = r.cleanOutput(ctx, s)
+			err = r.cleanOutput(work, s)
 		}
 		if err == nil {
 			env := r.baseEnv(s)
@@ -731,14 +771,24 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 				argv[i] = a
 			}
 			r.console.Progressf("[%s] item %q", label, it.Value)
-			code, started, err = fanout.StreamCommand(ctx, r.deps.Lifecycle, s.Box, core.DevArgv(r.opts.Workdir, argv),
-				env, r.opts.Timeout, fanout.Hooks{Started: func() { q.Started(it) }, Exited: func() { r.hold(s, it) }}, log.tee(r.console.LiveWriter(label)), log.tee(r.console.StderrWriter(label)))
+			code, started, err = r.stream(ctx, work, s, argv, env, fanout.Hooks{Started: func() { q.Started(it) }, Exited: func() { r.hold(s, it) }}, log, label)
 		}
-		if err != nil {
-			log.mark("%v", err)
-		}
-		log.close()
 		att.DurationMS = time.Since(start).Milliseconds()
+		if err != nil {
+			att.Error = err.Error()
+		} else {
+			att.ExitCode = &code
+		}
+
+		var info *types.TerminationInfo
+		var ended bool
+		if ctx.Err() == nil && (err != nil || code != 0) {
+			info, ended = r.checkEnded(ctx, s, looksLost(started, code, err))
+		}
+		if info != nil {
+			att.TerminationReason, att.Error = info.Code(), info.Summary()
+		}
+		log.end(err, info) // before another worker can take the item and add to the file
 
 		switch {
 		case ctx.Err() != nil && (!started || fanout.IsInterrupted(err)):
@@ -750,22 +800,17 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 			// The command was over before the interrupt. Nobody will try the
 			// item again, so what it left behind counts even if it failed.
 			q.Stop()
-		case !started && !r.healthy(ctx, s):
-			// The sandbox cannot run commands any more (ended, idled out,
-			// hit --max-runtime): hand the item back without using a retry.
-			att.Error = err.Error()
+		case ended && (!started || info.IsInfrastructureLoss()):
+			// Not the item's fault: hand it back without using a retry. What a
+			// command that was cut short has written is not worth keeping.
 			q.Release(it, att)
 			r.history.saveItem(it, "")
-			s.Retired = err.Error()
-			r.console.Progressf("[%s] cannot run commands (%v); this sandbox stops taking items and item #%d goes back to the queue", s.Name, err, it.Index)
+			r.deps.Live.Release(s.Name)
+			r.retire(s, att.Error)
+			r.console.Progressf("[%s] cannot run commands any more (%s); this sandbox stops taking items and item #%d goes back to the queue", s.Name, att.Error, it.Index)
 			return
 		}
 
-		if err != nil {
-			att.Error = err.Error()
-		} else {
-			att.ExitCode = &code
-		}
 		ok = err == nil && code == 0
 		final := q.Finish(it, att, ok)
 		collect := final && started && r.collector != nil
@@ -794,26 +839,36 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 		}
 		if collect {
 			r.hold(s, it) // also after a timeout
-			c := r.collector.Collect(ctx, s.Member, CollectRequest{Label: itemLabel(it, width), RemotePath: r.opts.OutputPath})
+			c := r.collect(ctx, work, s, itemLabel(it, width))
 			q.Collected(it, c.Path, c.Note, c.Err)
 			r.history.saveItem(it, "")
 			if c.Unsaved {
 				r.keepOutput(ctx, s, it)
+				if s.end != nil {
+					r.retire(s, s.end.Summary())
+				}
 				r.console.Progressf("[%s] takes no more items, because the next one would replace the output of item #%d", s.Name, it.Index)
 				return
 			}
 		}
 		r.deps.Live.Release(s.Name)
+		if ended {
+			why := att.Error
+			if why == "" {
+				why = fmt.Sprintf("exit %d", code)
+			}
+			r.retire(s, why)
+			r.console.Progressf("[%s] cannot run commands any more (%s); this sandbox stops taking items", s.Name, why)
+			return
+		}
 	}
 }
 
-// healthy reports whether the sandbox can still run a trivial command, to
-// tell a broken sandbox from a command that could not start.
-func (r *runner) healthy(ctx context.Context, s *Sandbox) bool {
-	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	code, _, err := fanout.ExecCapture(pctx, r.deps.Lifecycle, s.Box, []string{"true"}, nil, probeTimeout, io.Discard)
-	return err == nil && code == 0
+// retire records that s has stopped taking items because its sandbox has ended,
+// and asks for another one unless the reason speaks against it.
+func (r *runner) retire(s *Sandbox, why string) {
+	s.Retired = why
+	s.wantsReplacement = s.end.ShouldReplaceWorker()
 }
 
 var slugUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)

@@ -52,6 +52,17 @@ Results:
   ($0/hr) instead of removed and takes no more items, and the summary shows how to
   copy or discard the output.
 
+If a sandbox ends early:
+  When Modal takes one away (preemption, a platform error, a host short of memory),
+  another is created in its place, at most twice, and named <name>-r1 or -r2. It gets
+  the inputs again and repeats the interrupted item, without using a retry, or the
+  whole command with the same MODALBOX_RUN_INDEX. It is billed too, and has a full
+  --max-runtime of its own.
+  An item that runs out of memory counts as failed; the others go on in a new sandbox.
+  A sandbox that hits --max-runtime, a spend limit or its idle timeout is not
+  replaced, and neither is a persistent one (sx-), for which Modal gives no reason.
+  The summary says why each sandbox ended.
+
 Stopping early:
   Ctrl-C, closing the terminal, and ending the program that reads the output (as
   in '| head') all stop the commands and remove the sandboxes. Outputs already
@@ -167,7 +178,7 @@ func newRunCmd() *cobra.Command {
 	f.IntVar(&opts.Parallel, "parallel", batch.DefaultParallel, "Maximum concurrent sandbox creates")
 	f.StringVar(&opts.ItemsFile, "items", "", "File with one work item per line (blank lines and # comments skipped); sandboxes pull items from one queue")
 	f.StringArrayVar(&opts.Items, "item", nil, "A work item (repeatable; added after --items)")
-	f.IntVar(&opts.Retries, "retries", 0, fmt.Sprintf("Re-queue a failed item up to K times, preferably onto another sandbox (0-%d; needs items)", batch.MaxRetries))
+	f.IntVar(&opts.Retries, "retries", 0, fmt.Sprintf("Re-queue a failed item up to K times, preferably onto another sandbox (0-%d; needs items). Losing the sandbox to Modal does not count", batch.MaxRetries))
 	f.StringArrayVar(&opts.Inputs, "input", nil, "Copy LOCAL[:REMOTE] (file or directory) into every sandbox before work starts (default REMOTE: "+batch.DefaultInputDir+"/<name>, or <name> in the recipe's batch.input_dir). "+
 		"Sent as a tar stream over the exec channel, which is slow for big data: put large inputs on a Modal Volume (--volume) instead")
 	f.StringVar(&opts.CollectDir, "collect", "", "Fetch --output from each sandbox (or after each item) into DIR/<run id>/<sandbox or item>/")
@@ -175,7 +186,7 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&opts.Workdir, "workdir", core.WorkspaceDir, "Directory the command runs in. With --recipe the default is its batch.workdir")
 	f.StringVar(&opts.After, "after", fanout.AfterRm, "What to do with each sandbox when its work is done, failed, or interrupted: rm, pause, or keep (rm pauses a sandbox that has the only copy of finished output)")
 	f.DurationVar(&opts.Timeout, "timeout", 0, "Time limit per command run (per item with items) in whole seconds, e.g. 30m; default none")
-	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h). Modal enforces it even if this process dies; persistent sandboxes (dev, lite) are then paused, not removed")
+	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h); one that replaces a lost sandbox starts anew. Modal enforces it even if this process dies; persistent sandboxes (dev, lite) are then paused, not removed")
 	f.BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
 	cmd.AddCommand(newRunLsCmd(), newRunShowCmd())
 	return cmd
@@ -288,7 +299,11 @@ func renderRunSummary(w io.Writer, res *batch.Result) {
 	if res.Image != "" {
 		from = res.Image
 	}
-	fmt.Fprintf(w, "Run %s: %s from %s (after=%s)\n\n", res.RunID, fanout.Plural(res.Count, "sandbox", "sandboxes"), from, res.After)
+	replaced := ""
+	if n := len(res.Sandboxes) - res.Count; n > 0 {
+		replaced = fmt.Sprintf(" and %s for lost ones", fanout.Plural(n, "replacement", "replacements"))
+	}
+	fmt.Fprintf(w, "Run %s: %s%s from %s (after=%s)\n\n", res.RunID, fanout.Plural(res.Count, "sandbox", "sandboxes"), replaced, from, res.After)
 	renderRunSandboxes(w, res)
 	if res.Mode == batch.ModeItems {
 		fmt.Fprintln(w)
@@ -312,7 +327,9 @@ func renderRunSandboxes(w io.Writer, res *batch.Result) {
 			items := "-"
 			if s.CreateError == "" && s.SandboxID != "" {
 				items = fmt.Sprintf("%d done, %d failed", s.ItemsDone, s.ItemsFailed)
-				if s.PrepareError != "" {
+				if s.TerminationReason != "" {
+					items += " (" + runTermination(s) + ")"
+				} else if s.PrepareError != "" {
 					items = "prepare failed"
 				} else if s.Retired != "" {
 					items += " (stopped: sandbox unusable)"
@@ -344,6 +361,8 @@ func renderRunItems(w io.Writer, items []*fanout.Item) {
 			sandbox = a.Sandbox
 			dur = fanout.FormatDuration(time.Duration(a.DurationMS) * time.Millisecond)
 			switch {
+			case a.TerminationReason != "":
+				exit = describeTermination(a.TerminationReason)
 			case a.ExitCode != nil:
 				exit = fmt.Sprint(*a.ExitCode)
 			case strings.HasPrefix(a.Error, "timed out"):
@@ -371,8 +390,26 @@ func renderUnsavedOutputs(w io.Writer, res *batch.Result) {
 	}
 }
 
+func describeTermination(reason string) string {
+	return types.TerminationReason(reason).Describe()
+}
+
+// runTermination says why Modal ended the sandbox and what took its place.
+func runTermination(s *batch.Sandbox) string {
+	text := describeTermination(s.TerminationReason)
+	if s.ReplacedBy != "" {
+		text += "; replaced by " + s.ReplacedBy
+	}
+	return text
+}
+
 func runExitColumn(s *batch.Sandbox) string {
 	switch {
+	case s.TerminationReason != "" && s.ExitCode != nil && s.CommandError == "":
+		// The command was over; only its output was not copied.
+		return fmt.Sprintf("%d (then %s)", *s.ExitCode, runTermination(s))
+	case s.TerminationReason != "":
+		return runTermination(s)
 	case s.ExitCode != nil:
 		return fmt.Sprint(*s.ExitCode)
 	case s.PrepareError != "":

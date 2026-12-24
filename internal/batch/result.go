@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/fanout"
+	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 // Sandbox tracks one sandbox through create, prepare, work, collect, and
@@ -28,9 +30,22 @@ type Sandbox struct {
 	// no longer run commands.
 	Retired string
 
+	// TerminationReason is why the sandbox ended, if Modal and not modalbox ended
+	// it: a types.TerminationReason, or a newer one as Modal spells it.
+	TerminationReason string
+	// ReplacedBy is the sandbox that was to continue the work of this one, and
+	// Replaces the one whose work this one was to continue.
+	ReplacedBy string
+	Replaces   string
+
 	Output       string
 	CollectNote  string
 	CollectError string
+
+	end              *types.TerminationInfo // what TerminationReason is from
+	seenEnd          atomic.Pointer[types.TerminationInfo]
+	wantsReplacement bool
+	replacement      int // how many sandboxes came before it in its place
 }
 
 // sandboxJSON is the JSON form of a Sandbox.
@@ -54,6 +69,10 @@ type sandboxJSON struct {
 	RunningSecs  float64 `json:"running_secs"`
 	EstUSD       float64 `json:"est_usd"`
 
+	TerminationReason string `json:"termination_reason,omitempty"`
+	ReplacedBy        string `json:"replaced_by,omitempty"`
+	Replaces          string `json:"replaces,omitempty"`
+
 	Unsaved *fanout.Unsaved `json:"unsaved_output,omitempty"`
 }
 
@@ -63,6 +82,7 @@ func (s *Sandbox) MarshalJSON() ([]byte, error) {
 		s.Index, s.Name, s.SandboxID, s.Status, s.CreateError, s.PrepareError, s.ExitCode, s.CommandError,
 		s.DurationMS, s.ItemsDone, s.ItemsFailed, s.Retired, s.Output, s.CollectNote, s.CollectError, s.AfterError,
 		s.RunningTime(now).Seconds(), s.EstimatedUSD(now),
+		s.TerminationReason, s.ReplacedBy, s.Replaces,
 		s.Unsaved,
 	})
 }
@@ -90,6 +110,10 @@ func (s *Sandbox) UnmarshalJSON(data []byte) error {
 		Output:       j.Output,
 		CollectNote:  j.CollectNote,
 		CollectError: j.CollectError,
+
+		TerminationReason: j.TerminationReason,
+		ReplacedBy:        j.ReplacedBy,
+		Replaces:          j.Replaces,
 	}
 	return nil
 }
@@ -121,13 +145,33 @@ type Result struct {
 	// prepared the recipe if this run had to.
 	Estimate fanout.CostEstimate `json:"cost_estimate"`
 	// BilledCostCommand reports what Modal billed for the run.
-	BilledCostCommand string         `json:"billed_cost_command"`
-	BilledCostNote    string         `json:"billed_cost_note"`
-	Interrupted       bool           `json:"interrupted"`
-	OK                bool           `json:"ok"`
-	Problems          []string       `json:"problems,omitempty"`
-	Sandboxes         []*Sandbox     `json:"sandboxes"`
-	Items             []*fanout.Item `json:"items,omitempty"`
+	BilledCostCommand string   `json:"billed_cost_command"`
+	BilledCostNote    string   `json:"billed_cost_note"`
+	Interrupted       bool     `json:"interrupted"`
+	OK                bool     `json:"ok"`
+	Problems          []string `json:"problems,omitempty"`
+	// Sandboxes also has the replacements, each after the one it replaces, so
+	// there can be more than Count.
+	Sandboxes []*Sandbox     `json:"sandboxes"`
+	Items     []*fanout.Item `json:"items,omitempty"`
+}
+
+// recovered reports whether the loss of s did no harm: another sandbox was created
+// in its place, whose own entry says how that went, or the items were all done
+// without one.
+func (res *Result) recovered(s *Sandbox) bool {
+	if s.ReplacedBy != "" {
+		return true
+	}
+	if res.Mode != ModeItems || !s.end.ShouldReplaceWorker() {
+		return false
+	}
+	for _, it := range res.Items {
+		if it.Status != fanout.ItemDone && it.Status != fanout.ItemFailed {
+			return false
+		}
+	}
+	return true
 }
 
 // problems lists everything that makes the run exit non-zero.
@@ -144,7 +188,9 @@ func (res *Result) problems() []string {
 			problems = append(problems, fmt.Sprintf("%s: create failed (%s)", s.Name, s.CreateError))
 			continue
 		}
+		recovered := res.recovered(s)
 		switch {
+		case recovered:
 		case s.PrepareError != "":
 			problems = append(problems, fmt.Sprintf("%s: prepare failed (%s)", s.Name, s.PrepareError))
 		case s.CommandError != "":
@@ -152,7 +198,7 @@ func (res *Result) problems() []string {
 		case s.ExitCode != nil && *s.ExitCode != 0:
 			problems = append(problems, fmt.Sprintf("%s: exit %d", s.Name, *s.ExitCode))
 		}
-		if s.Retired != "" {
+		if s.Retired != "" && !recovered {
 			problems = append(problems, fmt.Sprintf("%s: stopped taking items (%s)", s.Name, s.Retired))
 		}
 		problems = appendMemberAfterProblems(problems, s.Member, s.CollectError, res.After)
@@ -161,14 +207,18 @@ func (res *Result) problems() []string {
 		switch it.Status {
 		case fanout.ItemFailed:
 			what := "failed"
-			if a := it.LastAttempt(); a != nil && a.ExitCode != nil {
+			if a := it.LastAttempt(); a != nil && a.ExitCode != nil && a.TerminationReason == "" {
 				what = fmt.Sprintf("exit %d", *a.ExitCode)
 			} else if a != nil && a.Error != "" {
 				what = a.Error
 			}
 			problems = append(problems, fmt.Sprintf("item #%d %q: %s after %s", it.Index, it.Value, what, fanout.Plural(len(it.Attempts), "attempt", "attempts")))
 		case fanout.ItemNotRun:
-			problems = append(problems, fmt.Sprintf("item #%d %q: not run (no sandbox left to run it)", it.Index, it.Value))
+			why := "no sandbox left to run it"
+			if a := it.LastAttempt(); a != nil && a.TerminationReason != "" {
+				why += "; the last one ended: " + a.Error
+			}
+			problems = append(problems, fmt.Sprintf("item #%d %q: not run (%s)", it.Index, it.Value, why))
 		}
 		if it.CollectError != "" {
 			problems = append(problems, fmt.Sprintf("item #%d: collect failed (%s)", it.Index, it.CollectError))

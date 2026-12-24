@@ -36,6 +36,12 @@ var errInterrupted = errors.New(ErrInterrupted)
 // ended while the command was starting or running.
 func IsInterrupted(err error) bool { return errors.Is(err, errInterrupted) }
 
+var errTimedOut = errors.New("timed out")
+
+// IsTimeout reports whether StreamCommand returned err because the command ran
+// into the time limit given to it.
+func IsTimeout(err error) bool { return errors.Is(err, errTimedOut) }
+
 // Hooks are called by StreamCommand if they are not nil.
 type Hooks struct {
 	Started func() // as soon as the remote process is launched
@@ -107,7 +113,7 @@ func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box
 			return exitErr.Code, true, nil
 		case timeout > 0 && errors.Is(cctx.Err(), context.DeadlineExceeded):
 			// Also if ctx has ended since: the command was over before that.
-			return -1, true, fmt.Errorf("timed out after %s", timeout)
+			return -1, true, fmt.Errorf("%w after %s", errTimedOut, timeout)
 		case ctx.Err() != nil:
 			return -1, true, errInterrupted
 		default:

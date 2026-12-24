@@ -133,6 +133,18 @@ func (c *commandLog) mark(format string, args ...any) {
 	}
 }
 
+// end closes the log. If the command did not end by itself, the last line says why;
+// info is not nil if that is because its sandbox has ended.
+func (c *commandLog) end(err error, info *types.TerminationInfo) {
+	switch {
+	case info != nil:
+		c.mark("the sandbox has ended: %s", info.Summary())
+	case err != nil:
+		c.mark("%v", err)
+	}
+	c.close()
+}
+
 func (c *commandLog) close() {
 	if c != nil {
 		c.logs.check(c.file.Close())
