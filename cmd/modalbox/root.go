@@ -36,8 +36,7 @@ removes the sandboxes:
   modalbox run --from ml --gpu L4 -n 4 --collect ./out -- <command>
 
 It also manages devboxes that cost nothing while paused and wake when you connect,
-with SSH and SFTP, HTTPS preview URLs, a local proxy and hub, and an MCP server for
-coding agents.
+with SSH, SFTP and local port tunnels, a hub, and an MCP server for coding agents.
 
 Start with 'modalbox init' and 'modalbox doctor'.`,
 		Version:       version,
@@ -52,6 +51,7 @@ Start with 'modalbox init' and 'modalbox doctor'.`,
 		newStatusCmd(),
 		newSSHCmd(),
 		newSSHProxyCmd(),
+		newTunnelCmd(),
 		newWakeCmd(),
 		newPauseCmd(),
 		newRmCmd(),
