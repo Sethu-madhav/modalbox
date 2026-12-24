@@ -78,6 +78,9 @@ func formatPairOutput(box *types.Box, cfg *types.Config) string {
 	fmt.Fprintf(&b, "   Proxy WSS URL:    %s\n", wsURL)
 	if box.AuthToken != "" {
 		fmt.Fprintf(&b, "   Bearer Token:     %s\n", box.AuthToken)
+	} else if cfg != nil && strings.TrimSpace(cfg.HubURL) != "" {
+		// The hub API leaves the box's token out of its answers.
+		fmt.Fprintf(&b, "   Bearer Token:     not sent by the hub; run `modalbox pair %s` on the hub's machine to see it\n", box.Name)
 	}
 	if box.TunnelURL != "" {
 		fmt.Fprintf(&b, "   Direct Tunnel:    %s\n", box.TunnelURL)

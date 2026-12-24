@@ -149,6 +149,15 @@ func TestSQLiteRoundtripAndPairPreserveAuthToken(t *testing.T) {
 	}
 }
 
+// A hub leaves the token out, so pair must say where to find it.
+func TestPairViaHubExplainsMissingToken(t *testing.T) {
+	box := &types.Box{Name: "dev1", Profile: types.ProfileDev, Runtime: types.RuntimeVM, TunnelURL: "https://dev1.modal.host"}
+	out := formatPairOutput(box, &types.Config{HubURL: "https://hub.example.ts.net"})
+	if !strings.Contains(out, "not sent by the hub; run `modalbox pair dev1` on the hub's machine") {
+		t.Errorf("pair output does not explain the missing token:\n%s", out)
+	}
+}
+
 func TestRmCmdYesAndForceFlags(t *testing.T) {
 	setupBoxStore := func(t *testing.T) string {
 		t.Helper()
