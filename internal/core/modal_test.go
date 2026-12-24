@@ -46,12 +46,15 @@ type fakeSandbox struct {
 	waitReadyErr        error
 	snapshotErr         error
 	exitSnapshotErr     error
+	status              *modal.SandboxStatus // nil: derived from terminated
+	statusErr           error
 	execCalls           []fakeExecCall
 	execHandler         func(ctx context.Context, cmd []string, params *modal.SandboxExecParams) (*types.ExecPipes, error)
 	pauseCalls          atomic.Int32
 	resumeCalls         atomic.Int32
 	termCalls           atomic.Int32
 	snapCalls           atomic.Int32
+	statusCalls         atomic.Int32
 	exitSnapCalls       atomic.Int32
 	tunnelsCalls        atomic.Int32
 	lastExitSnapTimeout time.Duration
@@ -120,6 +123,26 @@ func (f *fakeSandbox) Poll(_ context.Context) (*int, error) {
 	}
 	// Matches Modal SDK v0.12.1: Poll returns (nil, nil) for both running and paused persistent sandboxes.
 	return nil, nil
+}
+
+func (f *fakeSandbox) Status(context.Context) (*modal.SandboxStatus, error) {
+	f.statusCalls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case f.statusErr != nil:
+		return nil, f.statusErr
+	case f.persistent: // as in SDK v0.12.1
+		return nil, modal.InvalidError{Exception: "Status isn't supported for persistent Sandboxes yet."}
+	case f.status != nil:
+		cp := *f.status
+		return &cp, nil
+	case f.terminated:
+		code := f.exitCode
+		return &modal.SandboxStatus{State: modal.SandboxStateTerminated, StateName: "terminated", ExitCode: &code,
+			TerminationReason: modal.SandboxTerminationReasonUserTerminated, TerminationReasonName: "user_terminated"}, nil
+	}
+	return &modal.SandboxStatus{State: modal.SandboxStateReady, StateName: "ready", IsRunning: true}, nil
 }
 
 func (f *fakeSandbox) Terminate(_ context.Context, _ bool) (int, error) {
