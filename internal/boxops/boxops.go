@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -112,8 +113,25 @@ func PersistCreated(ctx context.Context, st types.Store, lifecycle types.Lifecyc
 		}
 		return fmt.Errorf("save box state: %w (its sandbox %s was terminated)", err, box.SandboxID)
 	}
+	// Each box makes its own SSH host key, so one still on record for an earlier
+	// box of this name would make ssh refuse to connect.
+	forgetHostKey(box)
 	_ = st.LogEvent(ctx, box.Name, types.EventCreated, detail)
 	return nil
+}
+
+var knownHostsMu sync.Mutex
+
+// forgetHostKey drops the box's entry from modalbox's known_hosts. Several boxes
+// can be created or removed at once, and each rewrites the whole file.
+func forgetHostKey(box *types.Box) {
+	knownHosts, err := types.KnownHostsPath()
+	if err != nil {
+		return
+	}
+	knownHostsMu.Lock()
+	defer knownHostsMu.Unlock()
+	_ = ssh.RemoveKnownHost(knownHosts, box.SSHHost())
 }
 
 // SaveWoken records updated, which EnsureRunning returned for before. If only its
@@ -201,9 +219,7 @@ func Forget(ctx context.Context, box *types.Box, st types.Store) error {
 	if err := st.DeleteBox(ctx, box.Name); err != nil {
 		return err
 	}
-	if knownHosts, err := types.KnownHostsPath(); err == nil {
-		_ = ssh.RemoveKnownHost(knownHosts, box.SSHHost())
-	}
+	forgetHostKey(box)
 	_ = st.LogEvent(ctx, box.Name, types.EventRemoved, fmt.Sprintf("sandbox=%s", box.SandboxID))
 	return nil
 }
