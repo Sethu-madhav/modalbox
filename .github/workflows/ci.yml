@@ -36,6 +36,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # A cache of its own. The key is a hash of these files, and with go.sum
+          # alone it is the key of check (ubuntu-latest). A cache is never
+          # replaced, so that one, without the six targets, would stay for good.
+          cache-dependency-path: |
+            go.sum
+            Makefile
       - run: make build-all
       # Tests only run on Linux and macOS, so at least vet the Windows build.
       - run: GOOS=windows go vet ./...
