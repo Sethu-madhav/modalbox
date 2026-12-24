@@ -448,8 +448,8 @@ func TestModalClientPersistentLifecycleAndFallback(t *testing.T) {
 		first.Params.ExperimentalOptions["persistent_sandbox_session_timeout"] != "86400" {
 		t.Fatalf("unexpected initial ExperimentalOptions: %+v", first.Params.ExperimentalOptions)
 	}
-	if first.Image.RegistryTag != "ubuntu:24.04" || len(first.Image.DockerfileCommands) == 0 {
-		t.Fatalf("expected default ubuntu:24.04 DockerfileCommands, got %+v", first.Image)
+	if first.Image.RegistryTag != "ubuntu:24.04" || len(first.Image.Layers) != 3 {
+		t.Fatalf("expected default ubuntu:24.04 dev VM 3-layer spec, got %+v", first.Image)
 	}
 
 	second := fb.createReqs[1]
@@ -623,7 +623,7 @@ func TestModalClientImageConstructionVariants(t *testing.T) {
 	if fb.createReqs[0].Image.ImageID != "im-abc123" || fb.createReqs[0].Params.Runtime != modal.SandboxRuntimeGVisor {
 		t.Fatalf("image from ID req = %+v", fb.createReqs[0])
 	}
-	if fb.createReqs[1].Image.RegistryTag != "ghcr.io/org/dev:latest" || len(fb.createReqs[1].Image.DockerfileCommands) != 0 {
+	if fb.createReqs[1].Image.RegistryTag != "ghcr.io/org/dev:latest" || len(fb.createReqs[1].Image.DockerfileCommands) != 0 || len(fb.createReqs[1].Image.Layers) != 0 {
 		t.Fatalf("image from registry req = %+v", fb.createReqs[1])
 	}
 }
@@ -1424,22 +1424,35 @@ func TestModalClientLockDirDefaultsAndFallbacks(t *testing.T) {
 	})
 }
 
-func TestDefaultImageCommandsHardening(t *testing.T) {
-	cmds := DefaultImageCommands("", "")
-	joined := strings.Join(cmds, "\n")
+func TestDefaultImageLayersHardening(t *testing.T) {
+	layers := DefaultImageLayers(types.ProfileDev, types.RuntimeVM, "", "")
+	var all []string
+	for _, layer := range layers {
+		all = append(all, layer...)
+	}
+	joined := strings.Join(all, "\n")
 
-	wantGoFallback := `GO_VER="$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -n1 || true)" && [ -n "${GO_VER}" ] || GO_VER="go1.24.2"`
-	if !strings.Contains(joined, wantGoFallback) {
-		t.Fatalf("DefaultImageCommands missing /bin/sh-safe GO_VER fallback %q", wantGoFallback)
+	wantGoPinned := `https://go.dev/dl/` + defaultGoVersion + `.linux-${ARCH}.tar.gz`
+	if !strings.Contains(joined, wantGoPinned) {
+		t.Fatalf("DefaultImageLayers missing pinned Go install %q", wantGoPinned)
+	}
+	if strings.Contains(joined, "go.dev/VERSION") {
+		t.Fatalf("DefaultImageLayers must not fetch unpinned floating Go version")
 	}
 	if !strings.Contains(joined, "/var/lock/modalbox") ||
 		!strings.Contains(joined, "chown dev:docker /var/lock/modalbox") ||
 		!strings.Contains(joined, "chmod 0775 /var/lock/modalbox") {
-		t.Fatalf("DefaultImageCommands missing /var/lock/modalbox dev:docker 0775 setup")
+		t.Fatalf("DefaultImageLayers missing /var/lock/modalbox dev:docker 0775 setup")
 	}
 	wantEnvHook := "[ -f /home/dev/.modalbox_env ] && . /home/dev/.modalbox_env"
 	if !strings.Contains(joined, wantEnvHook) || !strings.Contains(joined, "/etc/profile.d/modalbox.sh") || !strings.Contains(joined, "/home/dev/.bashrc") {
-		t.Fatalf("DefaultImageCommands missing .modalbox_env shell profile/bashrc sourcing")
+		t.Fatalf("DefaultImageLayers missing .modalbox_env shell profile/bashrc sourcing")
+	}
+	if strings.Contains(joined, "ssh-keygen -A") {
+		t.Fatalf("DefaultImageLayers must not bake shared SSH host keys with ssh-keygen -A")
+	}
+	if !strings.Contains(joined, "/usr/sbin/sshd -t -h /tmp/modalbox-sshd-test") {
+		t.Fatalf("DefaultImageLayers missing temp-key sshd config validation")
 	}
 }
 

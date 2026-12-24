@@ -55,7 +55,9 @@ GRADIO_SERVER_PORT = "7860"
 # extension builds, issue #111). Ubuntu 22.04 gives Python 3.10, as upstream.
 base = "nvidia/cuda:12.4.1-devel-ubuntu22.04"
 commands = [
-  "RUN apt-get update && apt-get install -y --no-install-recommends libjpeg-dev libgl1 libglib2.0-0 libegl1 && rm -rf /var/lib/apt/lists/*",
+  # python3-dev has Python.h for the extension builds; the compiler comes with
+  # nvcc's package in the base image.
+  "RUN apt-get update && apt-get install -y --no-install-recommends python3-dev libjpeg-dev libgl1 libglib2.0-0 libegl1 && rm -rf /var/lib/apt/lists/*",
   # No GPU at image build: name the architectures to compile for
   # (A100 8.0, A10G 8.6, L4/L40S 8.9, H100 9.0).
   '''ENV TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0" CUDA_HOME=/usr/local/cuda''',

@@ -72,8 +72,8 @@ echo "==> 1. Creating persistent lite sandbox '${BOX_NAME}'..."
 "${MODALBOX_BIN}" up "${BOX_NAME}" --profile lite
 CREATED=1
 
-echo "==> 2. Testing SSH + agent CLIs (claude, codex)..."
-SSH_OUT="$(ssh "${SSH_CFG_ARGS[@]}" -o BatchMode=yes -o ConnectTimeout=60 "${SSH_HOST}" 'echo ssh-ok && which claude codex')"
+echo "==> 2. Testing SSH + Python runtime..."
+SSH_OUT="$(ssh "${SSH_CFG_ARGS[@]}" -o BatchMode=yes -o ConnectTimeout=60 "${SSH_HOST}" 'echo ssh-ok && python3 --version')"
 echo "${SSH_OUT}"
 echo "${SSH_OUT}" | grep -q "ssh-ok"
 

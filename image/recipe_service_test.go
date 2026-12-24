@@ -69,13 +69,13 @@ func TestInitScriptStartsRecipeServicesFromServiceDir(t *testing.T) {
 		"RUN_DIR=" + runDir,
 		"SERVICE_LOG_DIR=" + dir,
 		"DEV_USER=$(id -un)",
-		`start_t3_service() { echo t3 >> ` + started + `; }`,
 		extractShellFunc(t, "shell_quote"),
 		extractShellFunc(t, "service_enabled"),
 		extractShellFunc(t, "pid_alive"),
 		extractShellFunc(t, "start_recipe_service"),
 		extractShellFunc(t, "start_enabled_services"),
-		// Leading/trailing spaces, upper case, a missing script, an invalid name and t3.
+		// Leading/trailing spaces, upper case, a missing script, an invalid name, and
+		// t3, which older versions have on record.
 		`MODALBOX_SERVICES=' ComfyUI ,missing,../x,Bad,t3'`,
 		"start_enabled_services",
 		"start_enabled_services", // already running: must not start a second copy
@@ -108,9 +108,6 @@ func TestInitScriptStartsRecipeServicesFromServiceDir(t *testing.T) {
 	got = string(b)
 	if strings.Count(got, "comfyui.sh") != 1 {
 		t.Errorf("comfyui started %d times, want once:\n%s", strings.Count(got, "comfyui.sh"), got)
-	}
-	if strings.Count(got, "t3") != 2 {
-		t.Errorf("t3 must still go through start_t3_service:\n%s", got)
 	}
 	for _, unwanted := range []string{"other.sh", "Bad.sh"} {
 		if strings.Contains(got, unwanted) {

@@ -126,5 +126,21 @@ ensure_dockerd() {
     ) 9>"$lock_file"
 }
 
+if [ "$#" -eq 0 ]; then
+    exec "$DOCKER_REAL"
+fi
+case "${1:-}" in
+    -h|--help|help|-v|--version)
+        exec "$DOCKER_REAL" "$@"
+        ;;
+esac
+if [ "$#" -eq 2 ]; then
+    case "$2" in
+        -h|--help)
+            exec "$DOCKER_REAL" "$@"
+            ;;
+    esac
+fi
+
 ensure_dockerd
 exec "$DOCKER_REAL" "$@"
