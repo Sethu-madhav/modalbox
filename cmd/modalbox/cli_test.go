@@ -37,7 +37,7 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 		"ssh-proxy": {"verbose", "ws"},
 		"wake":      nil,
 		"pause":     {"all"},
-		"rm":        {"force"},
+		"rm":        {"yes", "force"},
 		"snapshot":  {"name", "note"},
 		"ports":     {"json"},
 		"setup":     {"uninstall", "dry-run", "config", "ssh-config"},
@@ -74,6 +74,9 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 	}
 	if pauseCmd, _, err := root.Find([]string{"pause"}); err != nil || pauseCmd.Flags().ShorthandLookup("a") == nil {
 		t.Errorf("pause command missing -a shorthand for --all (err=%v)", err)
+	}
+	if rmCmd, _, err := root.Find([]string{"rm"}); err != nil || rmCmd.Flags().ShorthandLookup("y") == nil || rmCmd.Flags().ShorthandLookup("f") == nil {
+		t.Errorf("rm command missing -y or -f shorthand (err=%v)", err)
 	}
 
 	// Verify snapshot nested subcommands (ls --json, rm).

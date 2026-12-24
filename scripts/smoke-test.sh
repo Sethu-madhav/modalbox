@@ -51,7 +51,7 @@ cleanup() {
     if [ "${CREATED}" -eq 1 ]; then
         echo "==> Cleaning up sandbox '${BOX_NAME}' (ensuring \$0 ongoing cost)..."
         ssh "${SSH_CFG_ARGS[@]}" -O exit "${SSH_HOST}" >/dev/null 2>&1 || true
-        "${MODALBOX_BIN}" rm "${BOX_NAME}" --force || true
+        "${MODALBOX_BIN}" rm "${BOX_NAME}" --yes || true
     fi
     if [ -n "${SMOKE_TMP}" ] && [ -d "${SMOKE_TMP}" ]; then
         rm -rf "${SMOKE_TMP}"
@@ -95,7 +95,7 @@ echo "==> 6. Terminating and removing sandbox '${BOX_NAME}'..."
 if [ -n "${SMOKE_TMP}" ]; then
     ssh "${SSH_CFG_ARGS[@]}" -O exit "${SSH_HOST}" >/dev/null 2>&1 || true
 fi
-"${MODALBOX_BIN}" rm "${BOX_NAME}" --force
+"${MODALBOX_BIN}" rm "${BOX_NAME}" --yes
 CREATED=0
 
 echo "PASS: modalbox live end-to-end smoke test succeeded!"

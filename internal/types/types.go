@@ -157,7 +157,7 @@ type Box struct {
 	ExtraPorts      []int          `json:"extra_ports,omitempty"`
 	TunnelURL       string         `json:"tunnel_url"`
 	TunnelURLs      map[int]string `json:"tunnel_urls,omitempty"`
-	AuthToken       string         `json:"auth_token"`
+	AuthToken       string         `json:"-"`
 	Services        []string       `json:"services"`
 	Secrets         []string       `json:"secrets,omitempty"`
 	Volumes         []VolumeMount  `json:"volumes,omitempty"`
@@ -338,7 +338,7 @@ type CreateOpts struct {
 	RepoURL          string            `json:"repo_url,omitempty"`
 	EnvVars          map[string]string `json:"-"`
 	SSHPubKey        string            `json:"ssh_pub_key,omitempty"`
-	AuthToken        string            `json:"auth_token,omitempty"`
+	AuthToken        string            `json:"-"`
 	Image            string            `json:"image,omitempty"`
 	ImageBuild       ImageBuild        `json:"image_build,omitempty"` // recipe image layers; overrides Image when set
 	AppName          string            `json:"app_name,omitempty"`

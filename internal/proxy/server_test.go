@@ -2459,3 +2459,95 @@ func TestProxyWebSocketExtraPreviewPort(t *testing.T) {
 	}
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 }
+
+func TestHubAPIDoesNotLeakAuthToken(t *testing.T) {
+	const (
+		hubToken  = "hub-secret-token-xyz"
+		boxSecret = "box-bearer-secret-must-never-leak-777"
+	)
+
+	store := newMemStore(&types.Box{
+		Name:          "api",
+		SandboxID:     "sx-api-1",
+		Profile:       types.ProfileDev,
+		Runtime:       types.RuntimeVM,
+		EncryptedPort: types.DefaultEncryptedPort,
+		TunnelURL:     "https://api.modal.host",
+		AuthToken:     boxSecret,
+		Services:      []string{"t3"},
+		Status:        types.StatusRunning,
+		CreatedAt:     time.Now().UTC(),
+		LastActiveAt:  time.Now().UTC(),
+	})
+	lc := &mockLifecycle{}
+
+	srv, err := NewServer(ServerConfig{
+		HubToken:  hubToken,
+		Version:   "0.2.0-test",
+		Store:     store,
+		Lifecycle: lc,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	endpoints := []struct {
+		name   string
+		method string
+		path   string
+		isList bool
+	}{
+		{name: "list boxes", method: http.MethodGet, path: "/api/v1/boxes", isList: true},
+		{name: "get box", method: http.MethodGet, path: "/api/v1/boxes/api"},
+		{name: "pause box", method: http.MethodPost, path: "/api/v1/boxes/api/pause"},
+		{name: "wake box", method: http.MethodPost, path: "/api/v1/boxes/api/wake"},
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			req := newLocalRequest(ep.method, "http://127.0.0.1:4321"+ep.path, nil)
+			req.Header.Set("Authorization", "Bearer "+hubToken)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s %s status = %d, want 200; body=%s", ep.method, ep.path, rr.Code, rr.Body.String())
+			}
+			body := rr.Body.String()
+			if strings.Contains(body, "auth_token") || strings.Contains(body, boxSecret) {
+				t.Fatalf("%s %s leaked auth_token in response:\n%s", ep.method, ep.path, body)
+			}
+
+			if ep.isList {
+				var items []map[string]any
+				if err := json.Unmarshal(rr.Body.Bytes(), &items); err != nil {
+					t.Fatalf("unmarshal list: %v", err)
+				}
+				if len(items) != 1 {
+					t.Fatalf("len(items) = %d, want 1", len(items))
+				}
+				if _, ok := items[0]["auth_token"]; ok {
+					t.Fatalf("list response contains auth_token key: %v", items[0])
+				}
+			} else {
+				var item map[string]any
+				if err := json.Unmarshal(rr.Body.Bytes(), &item); err != nil {
+					t.Fatalf("unmarshal box: %v", err)
+				}
+				if _, ok := item["auth_token"]; ok {
+					t.Fatalf("box response contains auth_token key: %v", item)
+				}
+			}
+		})
+	}
+
+	// Ensure pause/wake preserved AuthToken in the store for server-side proxy injection.
+	stored, err := store.GetBox(context.Background(), "api")
+	if err != nil {
+		t.Fatalf("store.GetBox: %v", err)
+	}
+	if stored.AuthToken != boxSecret {
+		t.Fatalf("stored AuthToken = %q, want %q", stored.AuthToken, boxSecret)
+	}
+}
