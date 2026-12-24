@@ -56,7 +56,7 @@ fmt-check:
 	fi
 
 check: fmt-check vet test
-	bash -n image/init.sh image/docker-lazy.sh scripts/smoke-test.sh scripts/install.sh
+	bash -n image/init.sh image/docker-lazy.sh scripts/smoke-test.sh scripts/install.sh scripts/ci-check-os.sh
 
 smoke: build
 	./scripts/smoke-test.sh

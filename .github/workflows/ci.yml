@@ -13,13 +13,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A merge does not repeat the macOS check that its pull request has passed.
+  systems:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      os: ${{ steps.pick.outputs.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          os="$(./scripts/ci-check-os.sh)"
+          echo "os=$os" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: systems
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.systems.outputs.os) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
