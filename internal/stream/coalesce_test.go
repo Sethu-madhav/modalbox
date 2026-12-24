@@ -624,17 +624,22 @@ func TestCoalescingWriterUploadNeedsFewWrites(t *testing.T) {
 	accepted = read
 	sizes := []int{<-dst.entered}
 	closed := make(chan error, 1)
-	for range chunks {
+	for open, closing := true, false; open; {
 		fill() // during the Write in flight
-		if accepted == size {
+		if accepted == size && !closing {
+			closing = true
 			go func() { closed <- w.Close() }()
 		}
 		dst.release <- struct{}{}
-		sizes = append(sizes, <-dst.entered)
-	}
-	dst.release <- struct{}{}
-	if err := <-closed; err != nil {
-		t.Fatal(err)
+		select {
+		case n := <-dst.entered:
+			sizes = append(sizes, n)
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+			open = false
+		}
 	}
 
 	wantSizes := []int{read}

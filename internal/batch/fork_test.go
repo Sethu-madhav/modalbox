@@ -378,6 +378,27 @@ func TestForkKeepsACloneWithoutAGitRepository(t *testing.T) {
 	}
 }
 
+// An interrupt can come while the output of the finished command is still read.
+func TestForkHoldsACloneWithoutGitFromTheExitOn(t *testing.T) {
+	lc := &forkFake{noGit: true}
+	deps := forkDeps(forkStore(t, "dev1"), lc, "r1")
+	held := false
+	lc.command = func(_ context.Context, name string) *types.ExecPipes {
+		r, w := io.Pipe()
+		go func() {
+			for end := time.Now().Add(5 * time.Second); !held && time.Now().Before(end); time.Sleep(time.Millisecond) {
+				held = deps.Live.Unsaved(name) != nil
+			}
+			_ = w.Close()
+		}()
+		return execResult(r)
+	}
+	_, _ = Fork(context.Background(), deps, forkOpts(1, t.TempDir()))
+	if !held {
+		t.Error("not held when the command had finished")
+	}
+}
+
 // Without a command that ran there is nothing to lose.
 func TestForkRemovesACloneWithoutGitWhoseCommandDidNotStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
