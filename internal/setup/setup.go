@@ -87,6 +87,10 @@ type Result struct {
 	AllowDirs  []string `json:"allow_dirs,omitempty"`
 	// Note is something the user should know about the registration.
 	Note string `json:"note,omitempty"`
+	// Snippet is a ready-to-paste configuration fragment when setup does not
+	// apply the change automatically (for example, Codex when `codex` is not
+	// on PATH or --config is set).
+	Snippet string `json:"snippet,omitempty"`
 }
 
 // SupportedClients returns all supported client targets in canonical display order.
@@ -213,6 +217,8 @@ type resolvedOptions struct {
 	appDataDir     string
 	// claudeCodeConfig is where the claude CLI keeps user-scoped servers.
 	claudeCodeConfig string
+	// codexConfig is where the codex CLI keeps its configuration.
+	codexConfig string
 }
 
 func resolveOptions(opts Options) (resolvedOptions, error) {
@@ -239,6 +245,11 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 	claudeCodeConfig := joinOSPath(g, home, ".claude.json")
 	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" && !homeExplicit {
 		claudeCodeConfig = joinOSPath(g, dir, ".claude.json")
+	}
+
+	codexConfig := joinOSPath(g, home, ".codex", "config.toml")
+	if dir := strings.TrimSpace(os.Getenv("CODEX_HOME")); dir != "" && !homeExplicit {
+		codexConfig = joinOSPath(g, dir, "config.toml")
 	}
 
 	binaryPath := strings.TrimSpace(opts.BinaryPath)
@@ -286,6 +297,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		appDataDir:     appData,
 
 		claudeCodeConfig: claudeCodeConfig,
+		codexConfig:      codexConfig,
 	}, nil
 }
 
@@ -296,7 +308,7 @@ func runSingle(ctx context.Context, client ClientName, opts resolvedOptions) ([]
 	case ClientClaudeCode:
 		return setupClaudeCode(ctx, opts)
 	case ClientCodex:
-		return setupCodex(opts)
+		return setupCodex(ctx, opts)
 	case ClientCursor:
 		return setupCursor(opts)
 	default:
@@ -651,40 +663,259 @@ func jsonEntry(servers map[string]json.RawMessage) (map[string]json.RawMessage, 
 	return entry, old, nil
 }
 
-func setupCodex(opts resolvedOptions) ([]Result, error) {
+func setupCodex(ctx context.Context, opts resolvedOptions) ([]Result, error) {
+	if opts.configPath == "" {
+		if codexBin, err := opts.lookPath("codex"); err == nil {
+			if opts.uninstall {
+				res, err := runCodexCLI(ctx, codexBin, opts)
+				if err != nil {
+					return nil, err
+				}
+				return []Result{res}, nil
+			}
+
+			sshRes, err := updateSSHForClient(ClientCodex, opts, "codex app-server")
+			if err != nil {
+				return nil, err
+			}
+			mcpRes, err := runCodexCLI(ctx, codexBin, opts)
+			if err != nil {
+				return nil, err
+			}
+			return []Result{sshRes, mcpRes}, nil
+		}
+	}
+
 	target := opts.configPath
 	if target == "" {
-		target = joinOSPath(opts.goos, opts.homeDir, ".codex", "config.toml")
+		target = opts.codexConfig
 	}
 
 	if opts.uninstall {
-		res, err := uninstallCodexTOML(target, opts.dryRun)
-		if err != nil {
-			return nil, err
+		detail := fmt.Sprintf("codex CLI not found on PATH; remove [mcp_servers.%s] manually from %s", mcpServerName, target)
+		if opts.configPath != "" {
+			detail = fmt.Sprintf("Codex setup uses 'codex mcp remove' (not direct TOML editing); remove [mcp_servers.%s] manually from %s", mcpServerName, target)
 		}
-		return []Result{res}, nil
+		return []Result{{
+			Client: ClientCodex,
+			Status: statusSkipped,
+			Target: target,
+			Detail: detail,
+		}}, nil
 	}
 
-	// Prepare and validate TOML changes before mutating SSH config so a malformed
-	// config.toml never leaves partial writes behind.
-	preparedTOML, reg, err := prepareCodexTOMLInstall(target, opts)
-	if err != nil {
-		return nil, err
-	}
-
-	var results []Result
 	sshRes, err := updateSSHForClient(ClientCodex, opts, "codex app-server")
 	if err != nil {
 		return nil, err
 	}
-	results = append(results, sshRes)
+	return []Result{sshRes, codexSnippetResult(target, opts)}, nil
+}
 
-	if !opts.dryRun {
-		if err := writeConfigFile(target, preparedTOML); err != nil {
-			return nil, err
+func runCodexCLI(ctx context.Context, codexBin string, opts resolvedOptions) (Result, error) {
+	execName := strings.TrimSpace(codexBin)
+	if execName == "" {
+		execName = "codex"
+	}
+
+	if opts.uninstall {
+		args := []string{"mcp", "remove", mcpServerName}
+		cmdDisplay := formatCommand("codex", args)
+		if opts.dryRun {
+			return Result{
+				Client: ClientCodex,
+				Status: statusDryRun,
+				Target: cmdDisplay,
+				Detail: "would run " + cmdDisplay,
+			}, nil
+		}
+
+		out, err := opts.commandRunner(ctx, execName, args...)
+		if err != nil {
+			if isCodexMCPNotFound(out, err) {
+				return Result{
+					Client: ClientCodex,
+					Status: statusSkipped,
+					Target: cmdDisplay,
+					Detail: "modalbox MCP server not registered in Codex",
+				}, nil
+			}
+			return Result{}, fmt.Errorf("run %s: %w (%s)", cmdDisplay, err, strings.TrimSpace(string(out)))
+		}
+		if isCodexMCPNotFound(out, nil) {
+			return Result{
+				Client: ClientCodex,
+				Status: statusSkipped,
+				Target: cmdDisplay,
+				Detail: "modalbox MCP server not registered in Codex",
+			}, nil
+		}
+		return Result{
+			Client: ClientCodex,
+			Status: statusRemoved,
+			Target: cmdDisplay,
+			Detail: "removed modalbox MCP server via Codex CLI",
+		}, nil
+	}
+
+	entry, old, readErr := registeredWithCodex(opts.codexConfig)
+	reg := opts.register(old)
+	add := []string{"mcp", "add", mcpServerName, "--", opts.binaryPath}
+	cmdDisplay := reg.display("codex", add...)
+	res := Result{Client: ClientCodex, Status: statusConfigured, Target: cmdDisplay, Registered: true, AllowDirs: reg.allowDirs, Note: reg.note}
+	if opts.dryRun {
+		res.Status = statusDryRun
+	}
+	if old != nil && readErr == nil && old.argsErr == nil && old.command == opts.binaryPath && slices.Equal(old.args, reg.args) && isCodexStdio(entry) {
+		res.Detail = fmt.Sprintf("already registered (%s)", reg.display(opts.binaryPath))
+		return res, nil
+	}
+	switch {
+	case readErr != nil:
+		reg.lost = []string{lostUnread}
+	case old != nil:
+		reg.lost = append(reg.lost, codexNotCarriedOver(entry)...)
+	}
+	if opts.dryRun {
+		opts.warnLost(ClientCodex, reg)
+		res.Detail = "would run " + cmdDisplay
+		return res, nil
+	}
+
+	// Unlike `claude mcp add`, `codex mcp add` overwrites an existing entry
+	// directly, so warn before invoking it whenever an existing entry (or an
+	// unreadable config) may be replaced.
+	warned := false
+	if old != nil || readErr != nil {
+		opts.warnLost(ClientCodex, reg)
+		warned = true
+	}
+
+	args := append(add, reg.args...)
+	out, err := opts.commandRunner(ctx, execName, args...)
+	if err != nil && isCodexMCPAlreadyExists(out, err) {
+		if !warned {
+			reg.lost = []string{lostUnread}
+			opts.warnLost(ClientCodex, reg)
+		}
+		// Re-run idempotently by removing and re-adding the existing entry.
+		removeArgs := []string{"mcp", "remove", mcpServerName}
+		if _, rmErr := opts.commandRunner(ctx, execName, removeArgs...); rmErr == nil {
+			out, err = opts.commandRunner(ctx, execName, args...)
 		}
 	}
-	return append(results, opts.result(ClientCodex, target, "[mcp_servers."+mcpServerName+"]", reg)), nil
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if len(reg.args) > len(mcpArgs(reg.allowDirs)) {
+			detail = "its output is left out because it can repeat your own arguments"
+		}
+		return Result{}, fmt.Errorf("run %s: %w (%s)", cmdDisplay, err, detail)
+	}
+	res.Detail = fmt.Sprintf("registered modalbox MCP server (%s)", reg.display(opts.binaryPath))
+	return res, nil
+}
+
+// codexNotCarriedOver names the settings of entry that `codex mcp add` does not
+// take over. It never includes values, which can be secrets.
+func codexNotCarriedOver(entry map[string]any) []string {
+	var lost []string
+	for _, key := range slices.Sorted(maps.Keys(entry)) {
+		val := entry[key]
+		switch {
+		case key == "command" || key == "args":
+		case isEmptyTOMLValue(val):
+		case key == "env":
+			if env, ok := val.(map[string]any); ok {
+				key += " (" + strings.Join(slices.Sorted(maps.Keys(env)), ", ") + ")"
+			}
+			lost = append(lost, key)
+		default:
+			lost = append(lost, key)
+		}
+	}
+	return lost
+}
+
+func isEmptyTOMLValue(v any) bool {
+	switch val := v.(type) {
+	case nil:
+		return true
+	case string:
+		return val == ""
+	case []any:
+		return len(val) == 0
+	case map[string]any:
+		return len(val) == 0
+	default:
+		return false
+	}
+}
+
+func isCodexStdio(entry map[string]any) bool {
+	if raw, ok := entry["url"]; ok && !isEmptyTOMLValue(raw) {
+		return false
+	}
+	if raw, ok := entry["type"]; ok && !isEmptyTOMLValue(raw) {
+		s, ok := raw.(string)
+		return ok && s == "stdio"
+	}
+	return true
+}
+
+// registeredWithCodex reads the modalbox entry in Codex's config.toml read-only.
+func registeredWithCodex(file string) (map[string]any, *existingEntry, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+		return nil, nil, err
+	}
+	_, servers, err := parseCodexTOMLDoc(file, data)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tomlEntry(servers)
+}
+
+func codexSnippetResult(target string, opts resolvedOptions) Result {
+	_, old, readErr := registeredWithCodex(target)
+	if readErr != nil {
+		old = nil
+	}
+	reg := opts.register(old)
+	note := reg.note
+	if extra := len(reg.args) - len(mcpArgs(reg.allowDirs)); extra > 0 {
+		msg := fmt.Sprintf("existing entry has %d other argument(s) not included in the snippet; keep them if you still need them", extra)
+		if note != "" {
+			note += "; " + msg
+		} else {
+			note = msg
+		}
+	}
+
+	detail := fmt.Sprintf("codex CLI not found on PATH; add [mcp_servers.%s] snippet to %s", mcpServerName, target)
+	if opts.configPath != "" {
+		detail = fmt.Sprintf("Codex setup uses 'codex mcp add' (not direct TOML editing); add [mcp_servers.%s] snippet to %s", mcpServerName, target)
+	}
+	return Result{
+		Client:    ClientCodex,
+		Status:    statusSkipped,
+		Target:    target,
+		Detail:    detail,
+		AllowDirs: reg.allowDirs,
+		Note:      note,
+		Snippet:   formatCodexTOMLSnippet(opts.binaryPath, reg.allowDirs),
+	}
+}
+
+func formatCodexTOMLSnippet(command string, allowDirs []string) string {
+	cmdLine, _ := toml.Marshal(map[string]any{"command": command})
+	argsLine, _ := toml.Marshal(map[string]any{"args": mcpArgs(allowDirs)})
+	return fmt.Sprintf("[mcp_servers.%s]\n%s\n%s",
+		mcpServerName,
+		strings.TrimSpace(string(cmdLine)),
+		strings.TrimSpace(string(argsLine)),
+	)
 }
 
 func setupCursor(opts resolvedOptions) ([]Result, error) {
@@ -914,30 +1145,6 @@ func marshalJSONCompact(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-func prepareCodexTOMLInstall(target string, opts resolvedOptions) ([]byte, registration, error) {
-	data, err := userfile.Read(target)
-	if err != nil {
-		return nil, registration{}, err
-	}
-
-	doc, servers, err := parseCodexTOMLDoc(target, data)
-	if err != nil {
-		return nil, registration{}, err
-	}
-
-	entry, old, err := tomlEntry(servers)
-	reg := opts.register(old)
-	var updated []byte
-	if err == nil {
-		updated, err = setCodexEntry(data, doc, servers, entry, opts.binaryPath, reg.args)
-	}
-	if err != nil {
-		return nil, registration{}, codexByHand(target, err, codexSetByHand(old != nil, opts.binaryPath, reg))
-	}
-	opts.warnLost(ClientCodex, reg)
-	return updated, reg, nil
-}
-
 // tomlEntry is jsonEntry for Codex's configuration.
 func tomlEntry(servers map[string]any) (map[string]any, *existingEntry, error) {
 	raw, ok := servers[mcpServerName]
@@ -964,59 +1171,6 @@ func tomlEntry(servers map[string]any) (map[string]any, *existingEntry, error) {
 		}
 	}
 	return entry, old, nil
-}
-
-func uninstallCodexTOML(target string, dryRun bool) (Result, error) {
-	data, err := os.ReadFile(target)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Result{
-				Client: ClientCodex,
-				Status: statusSkipped,
-				Target: target,
-				Detail: "config file does not exist",
-			}, nil
-		}
-		return Result{}, fmt.Errorf("read %s: %w", target, err)
-	}
-
-	doc, servers, err := parseCodexTOMLDoc(target, data)
-	if err != nil {
-		return Result{}, err
-	}
-	if _, exists := servers[mcpServerName]; !exists {
-		return Result{
-			Client: ClientCodex,
-			Status: statusSkipped,
-			Target: target,
-			Detail: fmt.Sprintf("[mcp_servers.%s] entry not found", mcpServerName),
-		}, nil
-	}
-
-	delete(servers, mcpServerName)
-	updated, err := removeCodexEntry(data, doc)
-	if err != nil {
-		return Result{}, codexByHand(target, err, "remove the "+mcpServerName+" entry from mcp_servers")
-	}
-
-	if dryRun {
-		return Result{
-			Client: ClientCodex,
-			Status: statusDryRun,
-			Target: target,
-			Detail: fmt.Sprintf("would remove [mcp_servers.%s] from %s", mcpServerName, target),
-		}, nil
-	}
-
-	if err := writeConfigFile(target, updated); err != nil {
-		return Result{}, err
-	}
-	return Result{
-		Client: ClientCodex,
-		Status: statusRemoved,
-		Target: target,
-		Detail: fmt.Sprintf("removed [mcp_servers.%s] from %s", mcpServerName, target),
-	}, nil
 }
 
 func parseCodexTOMLDoc(target string, data []byte) (map[string]any, map[string]any, error) {
@@ -1084,6 +1238,28 @@ func isClaudeMCPAlreadyExists(out []byte, err error) bool {
 
 func isClaudeMCPNotFound(out []byte, err error) bool {
 	text := strings.ToLower(string(out) + " " + err.Error())
+	for _, needle := range []string{"not found", "does not exist", "no mcp server"} {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexMCPAlreadyExists(out []byte, err error) bool {
+	text := string(out)
+	if err != nil {
+		text += " " + err.Error()
+	}
+	return strings.Contains(strings.ToLower(text), "already exists")
+}
+
+func isCodexMCPNotFound(out []byte, err error) bool {
+	text := string(out)
+	if err != nil {
+		text += " " + err.Error()
+	}
+	text = strings.ToLower(text)
 	for _, needle := range []string{"not found", "does not exist", "no mcp server"} {
 		if strings.Contains(text, needle) {
 			return true

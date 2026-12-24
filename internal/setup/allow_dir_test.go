@@ -41,7 +41,7 @@ func registeredArgs(t *testing.T, file string) []string {
 
 func TestAllowDirsInConfigFiles(t *testing.T) {
 	for client, name := range map[ClientName]string{
-		ClientClaudeDesktop: "desktop.json", ClientClaudeCode: "claude.json", ClientCodex: "config.toml", ClientCursor: "mcp.json",
+		ClientClaudeDesktop: "desktop.json", ClientClaudeCode: "claude.json", ClientCursor: "mcp.json",
 	} {
 		t.Run(string(client), func(t *testing.T) {
 			home := t.TempDir()
@@ -132,5 +132,64 @@ func TestAllowDirsWithClaudeCLI(t *testing.T) {
 	}
 	if r := run(); tail() != "-- /bin/modalbox mcp --allow-dir "+dir || !strings.HasPrefix(r.Note, "kept --allow-dir "+dir) {
 		t.Errorf("kept: added %q, note %q", tail(), r.Note)
+	}
+}
+
+func TestAllowDirsWithCodexCLI(t *testing.T) {
+	home, dirA, dirB := t.TempDir(), t.TempDir(), t.TempDir()
+	var added []string
+	run := func(dirs ...string) Result {
+		t.Helper()
+		added = nil
+		res, err := Run(context.Background(), ClientCodex, Options{
+			BinaryPath: "/bin/modalbox", HomeDir: home, AllowDirs: dirs,
+			LookPath: func(string) (string, error) { return "codex", nil },
+			CommandRunner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if len(args) >= 2 && args[1] == "add" {
+					added = append([]string(nil), args...)
+				}
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res[len(res)-1]
+	}
+	tail := func() string { return strings.Join(added[3:], " ") }
+
+	run(dirA)
+	if want := "-- /bin/modalbox mcp --allow-dir " + dirA; tail() != want {
+		t.Errorf("added %q, want %q", tail(), want)
+	}
+
+	// Write an existing entry with a different command and --allow-dir dirA.
+	codexCfg := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(codexCfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := toml.Marshal(map[string]any{
+		"mcp_servers": map[string]any{
+			"modalbox": map[string]any{
+				"command": "/old/modalbox",
+				"args":    []string{"mcp", "--allow-dir", dirA},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexCfg, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-running without --allow-dir preserves dirA.
+	if r := run(); tail() != "-- /bin/modalbox mcp --allow-dir "+dirA || !strings.HasPrefix(r.Note, "kept --allow-dir "+dirA) {
+		t.Errorf("kept: added %q, note %q", tail(), r.Note)
+	}
+
+	// Re-running with --allow-dir dirB replaces dirA.
+	if r := run(dirB); tail() != "-- /bin/modalbox mcp --allow-dir "+dirB || r.Note != "" {
+		t.Errorf("replaced: added %q, note %q", tail(), r.Note)
 	}
 }

@@ -6,12 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/pelletier/go-toml/v2"
 )
 
 const secret = "s3cret"
@@ -22,20 +21,8 @@ func TestSetupKeepsWhatTheUserAdded(t *testing.T) {
 	const jsonConfig = `{"theme":"dark","mcpServers":{"other":{"command":"o"},"modalbox":{
 		"command":"/old/modalbox","args":["--debug=s3cret","mcp","--allow-dir=/old","--token","s3cret"],
 		"env":{"MODAL_TOKEN":"s3cret"},"timeout":90071992547409931,"nested":{"a":[1,"<b>"]}}}}`
-	const tomlConfig = `theme = "dark"
-[mcp_servers.other]
-command = "o"
-[mcp_servers.modalbox]
-command = "/old/modalbox"
-args = ["--debug=s3cret", "mcp", "--allow-dir=/old", "--token", "s3cret"]
-timeout = 90071992547409931
-[mcp_servers.modalbox.env]
-MODAL_TOKEN = "s3cret"
-[mcp_servers.modalbox.nested]
-a = [1, "<b>"]
-`
 	for client, text := range map[ClientName]string{
-		ClientClaudeDesktop: jsonConfig, ClientClaudeCode: jsonConfig, ClientCursor: jsonConfig, ClientCodex: tomlConfig,
+		ClientClaudeDesktop: jsonConfig, ClientClaudeCode: jsonConfig, ClientCursor: jsonConfig,
 	} {
 		t.Run(string(client), func(t *testing.T) {
 			home := t.TempDir()
@@ -61,19 +48,13 @@ a = [1, "<b>"]
 					t.Fatal(err)
 				}
 				var doc map[string]any
-				key := "mcpServers"
-				if client == ClientCodex {
-					key = "mcp_servers"
-					err = toml.Unmarshal(data, &doc)
-				} else {
-					dec := json.NewDecoder(strings.NewReader(string(data)))
-					dec.UseNumber()
-					err = dec.Decode(&doc)
-				}
+				dec := json.NewDecoder(strings.NewReader(string(data)))
+				dec.UseNumber()
+				err = dec.Decode(&doc)
 				if err != nil || doc["theme"] != "dark" {
 					t.Fatalf("%s: %v", data, err)
 				}
-				e, _ := doc[key].(map[string]any)["modalbox"].(map[string]any)
+				e, _ := doc["mcpServers"].(map[string]any)["modalbox"].(map[string]any)
 				return e
 			}
 			expect := func(args ...any) {
@@ -216,5 +197,146 @@ func TestClaudeCLISaysWhatIsLost(t *testing.T) {
 	}
 	if _, err := run(false); err != nil || len(warned) != 1 || !strings.Contains(warned[0], lostUnread) {
 		t.Errorf("unreadable: %v, warned %q", err, warned)
+	}
+}
+
+// `codex mcp add` overwrites [mcp_servers.modalbox] with command and args only,
+// so custom fields are lost when replacing an entry and setup warns beforehand.
+func TestCodexCLISaysWhatIsLost(t *testing.T) {
+	home := t.TempDir()
+	codexCfg := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(codexCfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls, warned []string
+	var addErr error
+	existsErr := false
+	run := func(dryRun bool) (Result, error) {
+		calls, warned = nil, nil
+		firstAdd := true
+		res, err := Run(context.Background(), ClientCodex, Options{
+			BinaryPath: "/new/modalbox", HomeDir: home, DryRun: dryRun,
+			Warn:     func(_ ClientName, w string) { warned = append(warned, w); calls = append(calls, "warn") },
+			LookPath: func(string) (string, error) { return "codex", nil },
+			CommandRunner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				calls = append(calls, args[1])
+				if args[1] == "remove" {
+					return nil, nil
+				}
+				if existsErr && firstAdd {
+					firstAdd = false
+					return []byte("already exists"), errors.New("exit status 1")
+				}
+				calls = append(calls, strings.Join(args[4:], " "))
+				return []byte("args: " + strings.Join(args, " ")), addErr
+			},
+		})
+		if err != nil {
+			return Result{}, err
+		}
+		return res[len(res)-1], nil
+	}
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(codexCfg, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Custom env, startup_timeout_sec, enabled_tools are reported without values;
+	// empty tables/arrays are ignored; warning fires BEFORE `codex mcp add`.
+	write(`[mcp_servers.modalbox]
+command = "/old/modalbox"
+args = ["mcp", "--token", "s3cret"]
+startup_timeout_sec = 30
+enabled_tools = ["run"]
+headers = {}
+disabled_tools = []
+
+[mcp_servers.modalbox.env]
+B = "s3cret"
+A = "s3cret"
+`)
+	for _, dryRun := range []bool{true, false} {
+		res, err := run(dryRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotWarn := strings.Join(warned, "\n")
+		if !strings.Contains(gotWarn, "loses enabled_tools; env (A, B); startup_timeout_sec.") || strings.Contains(gotWarn+fmt.Sprintf("%+v", res), secret) {
+			t.Errorf("dry run %v: warned %q, result %+v", dryRun, gotWarn, res)
+		}
+		want := "warn"
+		if !dryRun {
+			want = "warn,add,/new/modalbox mcp --token s3cret"
+		}
+		if got := strings.Join(calls, ","); got != want {
+			t.Errorf("dry run %v: calls %q, want %q", dryRun, got, want)
+		}
+	}
+
+	// Redact command error output when user kept extra args.
+	addErr = errors.New("exit status 2")
+	if _, err := run(false); err == nil || strings.Contains(err.Error(), secret) {
+		t.Errorf("error = %v", err)
+	}
+	addErr = nil
+
+	// Identical command and args: skipped without calling `codex mcp add` or warning.
+	write(`[mcp_servers.modalbox]
+command = "/new/modalbox"
+args = ["mcp", "--token", "s3cret"]
+[mcp_servers.modalbox.env]
+A = "s3cret"
+`)
+	if res, err := run(false); err != nil || len(calls) != 0 || !strings.HasPrefix(res.Detail, "already registered") || strings.Contains(res.Detail, secret) {
+		t.Errorf("unchanged: %+v, %v, calls %q", res, err, calls)
+	}
+
+	// Non-stdio (url) entry is NOT treated as already registered, and warns url is lost.
+	write(`[mcp_servers.modalbox]
+command = "/new/modalbox"
+args = ["mcp"]
+url = "https://example.com/mcp"
+`)
+	if _, err := run(true); err != nil || len(warned) != 1 || !strings.Contains(warned[0], "loses url.") {
+		t.Errorf("url entry: %v, warned %q", err, warned)
+	}
+
+	// Unreadable/malformed config.toml warns lostUnread before invoking CLI.
+	write("[[broken toml\n")
+	if _, err := run(false); err != nil || len(warned) != 1 || !strings.Contains(warned[0], lostUnread) || strings.Join(calls, ",") != "warn,add,/new/modalbox mcp" {
+		t.Errorf("malformed: %v, warned %q, calls %q", err, warned, calls)
+	}
+
+	// Missing config.toml when CLI reports "already exists" warns lostUnread, removes, retries add.
+	if err := os.Remove(codexCfg); err != nil {
+		t.Fatal(err)
+	}
+	existsErr = true
+	if _, err := run(false); err != nil || len(warned) != 1 || !strings.Contains(warned[0], lostUnread) || strings.Join(calls, ",") != "add,warn,remove,add,/new/modalbox mcp" {
+		t.Errorf("already-exists without file: %v, warned %q, calls %q", err, warned, calls)
+	}
+	existsErr = false
+
+	// Snippet fallback never leaks secret arguments read from config.toml.
+	write(`[mcp_servers.modalbox]
+command = "/old/modalbox"
+args = ["--debug=s3cret", "mcp", "--allow-dir=/old", "--token", "s3cret"]
+`)
+	res, err := Run(context.Background(), ClientCodex, Options{
+		BinaryPath: "/new/modalbox",
+		HomeDir:    home,
+		LookPath:   func(string) (string, error) { return "", exec.ErrNotFound },
+	})
+	if err != nil {
+		t.Fatalf("snippet fallback failed: %v", err)
+	}
+	if s := fmt.Sprintf("%+v", res); strings.Contains(s, secret) {
+		t.Errorf("snippet fallback leaked secret: %s", s)
+	}
+	if !strings.Contains(res[1].Snippet, "/old") || !strings.Contains(res[1].Note, "3 other argument(s)") {
+		t.Errorf("expected preserved allow-dir and note about other args, got %+v", res[1])
 	}
 }

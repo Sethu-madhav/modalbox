@@ -60,3 +60,45 @@ func TestSetupAllowDir(t *testing.T) {
 		t.Errorf("what is lost: %v\n%s", err, out)
 	}
 }
+
+func TestSetupCodexSnippetOutput(t *testing.T) {
+	t.Setenv("MODALBOX_DIR", t.TempDir())
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(base, "work")
+	if err := os.Mkdir(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexCfg := filepath.Join(base, "codex.toml")
+	sshCfg := filepath.Join(base, "ssh_config")
+
+	cmd := newRootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"setup", "codex", "--config", codexCfg, "--ssh-config", sshCfg, "--allow-dir", workDir})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("setup codex --config failed: %v\n%s", err, out.String())
+	}
+
+	got := out.String()
+	for _, want := range []string{
+		"Snippet for codex (" + codexCfg + "):",
+		"[mcp_servers.modalbox]",
+		"command = ",
+		"args = ",
+		workDir,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output missing %q:\n%s", want, got)
+		}
+	}
+	if _, err := os.Stat(codexCfg); !os.IsNotExist(err) {
+		t.Fatalf("codex --config must not write TOML directly, stat err = %v", err)
+	}
+	if _, err := os.Stat(sshCfg); err != nil {
+		t.Fatalf("expected SSH config at %s: %v", sshCfg, err)
+	}
+}
