@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/Sethu-madhav/modalbox/image"
 	"github.com/Sethu-madhav/modalbox/internal/batch"
@@ -99,7 +101,64 @@ History:
   command, the items and the path of --env-file, but not the variables in that file.
   Nothing is deleted automatically.
 
+Resuming:
+  --resume RUN-ID starts a new run that does what an earlier one did not finish,
+  whether that failed, was interrupted or was killed. Settings, items and inputs come
+  from the earlier run, and so does the snapshot it started from. Only the flags
+  listed at --resume can be changed. Local files are read again as they are now.
+  With items, it runs those that did not succeed or whose output was not completely
+  copied or is not in the --collect directory any more. Each keeps its
+  MODALBOX_ITEM_INDEX, and its new output replaces what a failed attempt left.
+  Without items, it starts only the sandboxes that did not succeed, with their
+  MODALBOX_RUN_INDEX and the same MODALBOX_RUN_COUNT. This is not possible if modalbox
+  was killed, because then nothing tells how the sandboxes ended.
+  New output goes to the directory of the earlier run. If nothing is left to do, no
+  sandbox is created. Resume the newest run of such a series, which has all results.
+
 `
+
+// resumeFlags can be given together with --resume. Everything else about the run
+// is as it was.
+var resumeFlags = []string{"resume", "count", "parallel", "retries", "gpu", "after", "timeout", "max-runtime", "idle", "json", "name"}
+
+// checkResumeFlags refuses what --resume takes from the earlier run, and resets
+// the defaults of the other flags, which would hide its values.
+func checkResumeFlags(cmd *cobra.Command, args []string, opts *runOptions) error {
+	if opts.Resume = strings.TrimSpace(opts.Resume); opts.Resume == "" {
+		return fmt.Errorf("%w: --resume needs a run id (see `modalbox run ls`)", types.ErrInvalidConfig)
+	}
+	var refused []string
+	cmd.Flags().Visit(func(f *pflag.Flag) {
+		if !slices.Contains(resumeFlags, f.Name) {
+			refused = append(refused, "--"+f.Name)
+		}
+	})
+	if len(refused) > 0 {
+		return fmt.Errorf("%w: cannot combine --resume with %s: run %s is continued as it was started, except for --%s",
+			types.ErrInvalidConfig, strings.Join(refused, ", "), opts.Resume, strings.Join(resumeFlags[1:], ", --"))
+	}
+	if len(args) > 0 || cmd.ArgsLenAtDash() >= 0 {
+		return fmt.Errorf("%w: cannot combine --resume with a command: run %s is continued with its own", types.ErrInvalidConfig, opts.Resume)
+	}
+	set := cmd.Flags().Changed
+	if !set("name") {
+		opts.BaseName = ""
+	}
+	if !set("parallel") {
+		opts.Parallel = 0
+	}
+	if !set("after") {
+		opts.After = ""
+	}
+	if !set("max-runtime") {
+		opts.MaxRuntime = 0
+	}
+	opts.NoRetries, opts.NoTimeout = set("retries"), set("timeout")
+	return nil
+}
+
+// openRunDeps is replaced by tests.
+var openRunDeps = openBatchDeps
 
 func newRunCmd() *cobra.Command {
 	var opts runOptions
@@ -117,12 +176,19 @@ func newRunCmd() *cobra.Command {
 			"  modalbox run --from hunyuan-base --gpu A100,H100 -n 3 --items images.txt --retries 1 \\\n" +
 			"    --input ./images:/home/dev/images --collect ./meshes -- python gen.py --image {} --out /home/dev/outputs\n\n" +
 			"  # A recipe's own batch command, sharded over 4 GPUs; the first run prepares the recipe\n" +
-			"  modalbox run --recipe blender -n 4 --input ./scene.blend --collect ./renders",
+			"  modalbox run --recipe blender -n 4 --input ./scene.blend --collect ./renders\n\n" +
+			"  # Do what an earlier run did not finish, this time on another GPU\n" +
+			"  modalbox run --resume k3x9qa --gpu A100",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
+			resume := cmd.Flags().Changed("resume")
 			dash := cmd.ArgsLenAtDash()
 			switch {
+			case resume:
+				if err := checkResumeFlags(cmd, args, &opts); err != nil {
+					return err
+				}
 			case dash < 0 && len(args) > 0:
 				return fmt.Errorf("%w: put the command to run after `--` (modalbox run [flags] -- %s)", types.ErrInvalidConfig, strings.Join(args, " "))
 			case dash > 0:
@@ -142,11 +208,13 @@ func newRunCmd() *cobra.Command {
 				return err
 			}
 			opts.Tags = tags
-			if err := opts.Normalize(); err != nil {
-				return err
+			if !resume { // that needs the history first
+				if err := opts.Normalize(); err != nil {
+					return err
+				}
 			}
 
-			deps, closeDeps, err := openBatchDeps(cmd, "run")
+			deps, closeDeps, err := openRunDeps(cmd, "run")
 			if err != nil {
 				return err
 			}
@@ -159,6 +227,7 @@ func newRunCmd() *cobra.Command {
 	}
 
 	f := cmd.Flags()
+	f.StringVar(&opts.Resume, "resume", "", "Do what this earlier run (see 'modalbox run ls') did not finish, with its settings. Can be combined only with --"+strings.Join(resumeFlags[1:], ", --"))
 	f.IntVarP(&opts.Count, "count", "n", 0, fmt.Sprintf("Number of sandboxes (1-%d; default 1, or min(items, %d) with items)", batch.MaxCount, batch.DefaultItemWorkers))
 	f.StringVar(&opts.BaseName, "name", batch.DefaultBaseName, "Base name for sandboxes: <base>-<run id>-<index>")
 	f.StringVar(&opts.Recipe, "recipe", "", "Workload recipe: a built-in name (see 'modalbox recipe ls') or a .toml path. Prepared once per machine, then reused as a snapshot")
@@ -246,6 +315,10 @@ func newBatchDeps(cfg *types.Config, st types.Store, lifecycle types.LifecycleCl
 	if err != nil {
 		runsDir = "" // no home directory: runs are not logged
 	}
+	lockDir, err := core.LockDir()
+	if err != nil {
+		lockDir = ""
+	}
 	return batch.Deps{
 		Store:     st,
 		Lifecycle: lifecycle,
@@ -257,6 +330,7 @@ func newBatchDeps(cfg *types.Config, st types.Store, lifecycle types.LifecycleCl
 		},
 		Workspace: workspace,
 		RunsDir:   runsDir,
+		LockDir:   lockDir,
 		BeforeTeardown: func(ctx context.Context, b *types.Box) {
 			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
 		},
@@ -294,16 +368,42 @@ func renderCost(w io.Writer, est fanout.CostEstimate, command, note string) {
 	fmt.Fprintf(w, "Billed cost:   %s\n               (%s)\n", command, note)
 }
 
+// replacements counts the sandboxes that this run created in place of lost ones.
+func replacements(res *batch.Result) int {
+	n := 0
+	for _, s := range res.Sandboxes {
+		if s.Replaces != "" && s.FromRun == "" {
+			n++
+		}
+	}
+	return n
+}
+
 func renderRunSummary(w io.Writer, res *batch.Result) {
+	one, many := "sandbox", "sandboxes"
+	if res.Mode == batch.ModeItems {
+		one, many = "item", "items"
+	}
+	if res.RunID == "" { // --resume without anything left to do
+		fmt.Fprintf(w, "Nothing was run: run %s is already complete (%s).\n", res.ParentRunID, fanout.Plural(res.Skipped, one, many))
+		if res.CollectDir != "" {
+			fmt.Fprintf(w, "Its outputs are under %s\n", res.CollectDir)
+		}
+		return
+	}
 	from := "the default image"
 	if res.Image != "" {
 		from = res.Image
 	}
 	replaced := ""
-	if n := len(res.Sandboxes) - res.Count; n > 0 {
+	if n := replacements(res); n > 0 {
 		replaced = fmt.Sprintf(" and %s for lost ones", fanout.Plural(n, "replacement", "replacements"))
 	}
-	fmt.Fprintf(w, "Run %s: %s%s from %s (after=%s)\n\n", res.RunID, fanout.Plural(res.Count, "sandbox", "sandboxes"), replaced, from, res.After)
+	fmt.Fprintf(w, "Run %s: %s%s from %s (after=%s)\n", res.RunID, fanout.Plural(res.Count, "sandbox", "sandboxes"), replaced, from, res.After)
+	if res.ParentRunID != "" {
+		fmt.Fprintf(w, "Continues run %s: %s already complete and not run again\n", res.ParentRunID, fanout.Plural(res.Skipped, one, many))
+	}
+	fmt.Fprintln(w)
 	renderRunSandboxes(w, res)
 	if res.Mode == batch.ModeItems {
 		fmt.Fprintln(w)

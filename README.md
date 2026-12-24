@@ -96,6 +96,23 @@ Both commands read local state and need no Modal credentials. A run is on record
 
 The logs are in `~/.modalbox/runs/<run id>/`, readable only by you. **Commands, items and output are saved as they are, so a secret in one of them is saved too.** Of `--env-file`, only the path is recorded. modalbox never deletes logs; you can remove a run's directory yourself, and `run show` then works without `--logs`.
 
+### Resuming a run
+
+`--resume` starts a new run that does only what an earlier one didn't finish, whether that failed or was interrupted, or modalbox was killed:
+
+```bash
+modalbox run --resume <run id>
+modalbox run --resume <run id> --gpu A100 --retries 2
+```
+
+- **With items**, it runs those that failed or never ran, and those whose output wasn't completely copied or is no longer in the `--collect` directory. Each keeps its `MODALBOX_ITEM_INDEX`.
+- **Without items**, it starts only the sandboxes that didn't succeed, with their `MODALBOX_RUN_INDEX` and the same `MODALBOX_RUN_COUNT`. If modalbox was killed, nothing tells how the sandboxes ended, and such a run can't be resumed.
+- **Outputs** go to the directory of the earlier run. The new output of an item replaces what a failed attempt left there. A sandbox has a new name, so its output gets a new directory next to the old one.
+- **Settings**, items and the snapshot come from the earlier run. Only `-n` (with items), `--parallel`, `--retries`, `--gpu`, `--after`, `--timeout`, `--max-runtime`, `--idle`, `--name` and `--json` can be changed. The files of `--input`, `--env-file` and a recipe file are read again as they are now. The snapshot has to exist still, so don't prune it before.
+- **Results.** The new run lists the finished work of the earlier one too, so you can resume it again. Always resume the newest run of such a series; modalbox refuses the others and names it. If nothing is left to do, no sandbox is created, the exit status is 0, and `run_id` is empty in the `--json` output.
+
+A run that is still going on can't be resumed. Sandboxes that the earlier run left behind are not used again; `--resume` lists them so that you can remove them.
+
 ### How sandboxes get shut down
 
 1. Each sandbox is removed as soon as its own work ends, whether it succeeded, failed or timed out. The exception is one that still [holds output](#batch-runs), which is paused. Ctrl-C, closing the terminal, or ending the program that the output is piped to stops the commands and removes the sandboxes, except those with finished output that isn't copied yet, which are paused. Pausing can take many minutes; press Ctrl-C again to see what is left, and once more to exit without waiting. Start the run with `nohup` if it should survive a closed terminal.
@@ -314,6 +331,7 @@ A request is local only if it comes from a loopback address, has no forwarding h
 | Command | Purpose |
 | :--- | :--- |
 | `run [flags] -- cmd...` | Start N short-lived sandboxes, run a command in each, collect outputs, remove them |
+| `run --resume <run id>` | Do what an earlier run did not finish |
 | `run ls`, `run show <run id>` | List past runs; show one, or its saved logs |
 | `recipe ls`, `show`, `check`, `prepare` | List, print, validate and prepare recipes |
 | `snapshot <box>`, `snapshot ls`, `rm`, `prune` | Take, list and delete snapshots |

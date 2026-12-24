@@ -42,6 +42,10 @@ type Sandbox struct {
 	CollectNote  string
 	CollectError string
 
+	// FromRun is set if an earlier run, which this one continues, had the sandbox
+	// and it succeeded there.
+	FromRun string
+
 	end              *types.TerminationInfo // what TerminationReason is from
 	seenEnd          atomic.Pointer[types.TerminationInfo]
 	wantsReplacement bool
@@ -74,6 +78,7 @@ type sandboxJSON struct {
 	Replaces          string `json:"replaces,omitempty"`
 
 	Unsaved *fanout.Unsaved `json:"unsaved_output,omitempty"`
+	FromRun string          `json:"from_run,omitempty"`
 }
 
 func (s *Sandbox) MarshalJSON() ([]byte, error) {
@@ -83,7 +88,7 @@ func (s *Sandbox) MarshalJSON() ([]byte, error) {
 		s.DurationMS, s.ItemsDone, s.ItemsFailed, s.Retired, s.Output, s.CollectNote, s.CollectError, s.AfterError,
 		s.RunningTime(now).Seconds(), s.EstimatedUSD(now),
 		s.TerminationReason, s.ReplacedBy, s.Replaces,
-		s.Unsaved,
+		s.Unsaved, s.FromRun,
 	})
 }
 
@@ -110,6 +115,7 @@ func (s *Sandbox) UnmarshalJSON(data []byte) error {
 		Output:       j.Output,
 		CollectNote:  j.CollectNote,
 		CollectError: j.CollectError,
+		FromRun:      j.FromRun,
 
 		TerminationReason: j.TerminationReason,
 		ReplacedBy:        j.ReplacedBy,
@@ -120,8 +126,15 @@ func (s *Sandbox) UnmarshalJSON(data []byte) error {
 
 // Result is what a run did. Its JSON form is what `modalbox run --json`
 // prints.
+//
+// If Options.Resume names a run in which everything had succeeded, nothing is
+// run: RunID is empty and Count 0, and OK is set.
 type Result struct {
-	RunID          string            `json:"run_id"`
+	RunID       string `json:"run_id"`
+	ParentRunID string `json:"parent_run_id,omitempty"` // the run that this one continues
+	// Skipped counts the items, or without items the sandboxes, that had succeeded
+	// before. They are in Items or Sandboxes, but not in Count or Estimate.
+	Skipped        int               `json:"skipped,omitempty"`
 	Mode           string            `json:"mode"`
 	Command        []string          `json:"command"`
 	Recipe         string            `json:"recipe,omitempty"`   // recipe name
@@ -150,8 +163,8 @@ type Result struct {
 	Interrupted       bool     `json:"interrupted"`
 	OK                bool     `json:"ok"`
 	Problems          []string `json:"problems,omitempty"`
-	// Sandboxes also has the replacements, each after the one it replaces, so
-	// there can be more than Count.
+	// Sandboxes also has the replacements, each after the one it replaces, and
+	// those with FromRun, so there can be more than Count.
 	Sandboxes []*Sandbox     `json:"sandboxes"`
 	Items     []*fanout.Item `json:"items,omitempty"`
 }
@@ -184,6 +197,9 @@ func (res *Result) problems() []string {
 		problems = append(problems, res.Prepared.problems()...)
 	}
 	for _, s := range res.Sandboxes {
+		if s.FromRun != "" {
+			continue // it was the other run's to report
+		}
 		if s.CreateError != "" {
 			problems = append(problems, fmt.Sprintf("%s: create failed (%s)", s.Name, s.CreateError))
 			continue

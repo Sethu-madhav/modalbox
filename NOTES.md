@@ -120,6 +120,7 @@ Several modalbox processes often run at once; desktop clients start one `ssh-pro
 | `snapshot_<box>` | Exclusive; checked with a shared lock | `markSnapshotting`: the holder of `<box>` is only taking a snapshot of a running sandbox. A wake that finds the sandbox running then returns without `<box>`, so new connections don't wait. A pause doesn't take it. |
 | `create_<box>` | Shared | `markCreating`: tells `reap` that a sandbox may exist before its record does. `Create` holds it until 2 minutes after it returns, so save the box within that time. |
 | `reserve_<box>` | Exclusive | `core.ReserveName`: claims a name before a long create. `recipe prepare` uses it so that two processes don't pay for the same setup. |
+| `run_<run id>` | Exclusive, never waits | `core.LockRun`: `batch.Run` holds it for its own run and, with `--resume`, for the run that it continues. So a held lock means that the run is active or being resumed. |
 
 - After you get a reservation, look at local state again: the previous holder may just have finished.
 - The age of a sandbox doesn't tell `reap` whether its create is over, because the creation tag is set before the image build and the wait for a GPU. Call `BoxInProgress` first and read local state after it, not the other way round. Neither covers other machines.
@@ -224,8 +225,21 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 - **Replacements** (see "Sandboxes that end during a run") are not in `sandboxes_count`, which is what the user asked for. `batch.SandboxNames` takes their names from the saved result. A killed run has none, so `run show` looks up every name that the run can have used (`PossibleSandboxNames`), because such a sandbox may still be billed.
 - A command's log is closed only after `checkEnded`, so that its last line can say why the sandbox ended, but before `Queue.Release`: from then on another worker may add to the same item's file.
 - `items_done` and `items_failed` in `runs` are written at the end only, because `UpdateRun` writes the whole spec, items included. Before that, count the rows of `run_items`.
-- A run is marked `interrupted` at the first Ctrl-C, not after the teardown, which the user may not wait for. One that is killed stays `running`: there is no lock or PID to tell, so don't present that status as proof that it is alive.
+- A run is marked `interrupted` at the first Ctrl-C, not after the teardown, which the user may not wait for. One that is killed stays `running`, so don't present that status as proof that it is alive. The lock `run_<run id>` tells, but a run that a version without this lock started doesn't hold it.
 - `RunSpec` holds what the user asked for, not what the recipe added, so that the recipe can be applied to it again. `Image` is the exception: it is what the sandboxes started from. Relative paths are below `LocalDir`. **Never put values from `EnvVars` into it.**
+
+### Resuming a run
+
+`run --resume` is `batch.Run` with `Options.Resume`. `internal/batch/resume.go` loads the parent run, decides what is complete, and builds the options from its `RunSpec`.
+
+- **Order.** Lock the parent, then read its record: whoever had the lock may only just have finished. All of this, the options and the input files are checked before a sandbox is created.
+- **Complete** means succeeded, copied, and still on disk if it was to be collected. When in doubt, the work is done again. An item without `output` counts only if `collect_note` says that there was none.
+- **The new run has the results of both.** Finished items are rows of the new run too, written at its start, and `Queue` skips them (`ContinueQueue`). Finished sandboxes are in the new `Result`, with `FromRun` set. Their saved logs are linked into the new log directory. This is why a run can be resumed again, and why `--resume` refuses a run that another one has continued: its record doesn't know what the later run did, so it would do that again and replace the output.
+- **Without items**, the outcome of each sandbox is only in `ResultJSON`, so a killed run can't be resumed. Such a run doesn't block its parent either. `RunSpec.Count` stays the number that divides the work; `RunSpec.Indexes` has the sandboxes that the run creates itself, and `sandboxes_count` and `Result.Count` count only those.
+- **Lost sandboxes.** One that was lost and its replacements have the same index, and the work is complete if one of them succeeded; only that one is taken over. In the new run each sandbox can be replaced `MaxReplacementsPerSlot` times again. So `Result.Sandboxes` has more entries than `Count` for two reasons: `Replaces` marks replacements, and `FromRun` what another run did.
+- **Image.** If `RunSpec.Image` is set, the new run starts from it, without `From` and without the recipe's setup, because both can have changed. The rest of the recipe is applied again as it is now. `snapshot prune` doesn't know that a run on record may need its image.
+- **Output** goes to the parent's `CollectDir`. For items, `CollectRequest.Replace` lets the collector replace what an earlier attempt left, but only once the new copy is complete. Sandboxes have new names, so there is nothing to replace.
+- If nothing is left to do, there is no new run: `run_id` in the result is empty.
 
 ## 7. Tags, listing and cost
 

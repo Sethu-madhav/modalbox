@@ -51,6 +51,9 @@ type CollectRequest struct {
 	Label      string // destination name under collectRoot (sandbox, item label, or clone name)
 	RemotePath string // directory inside the sandbox (output dir or git workdir)
 	DiffBase   string // git commit or tree to diff against (used by patchCollector)
+	// Replace is set if this work was done before and Label may have the output of
+	// that attempt. It stays until the new output is complete.
+	Replace bool
 }
 
 // CollectResult is how copying results out of one sandbox ended.
@@ -105,7 +108,7 @@ func (t *tarCollector) Collect(ctx context.Context, m *fanout.Member, req Collec
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, err := os.Lstat(dest); err == nil {
+		if _, err := os.Lstat(dest); err == nil && !req.Replace {
 			return fanout.Permanent(fmt.Errorf("%s already exists", dest))
 		}
 		tmp, err := os.MkdirTemp(t.collectRoot, "."+req.Label+".tmp-*")
@@ -116,7 +119,7 @@ func (t *tarCollector) Collect(ctx context.Context, m *fanout.Member, req Collec
 		got := res.Files + res.Links + res.Dirs
 		switch {
 		case err == nil && got > 0:
-			if err := os.Rename(tmp, dest); err == nil {
+			if err := saveDir(tmp, dest, req.Replace); err == nil {
 				return nil
 			} else {
 				partial, tmp = tmp, partial // complete, so more than any other
@@ -140,6 +143,9 @@ func (t *tarCollector) Collect(ctx context.Context, m *fanout.Member, req Collec
 		}
 		if partial != "" {
 			kept := dest + ".partial"
+			if req.Replace {
+				_ = os.RemoveAll(kept)
+			}
 			if rerr := os.Rename(partial, kept); rerr != nil {
 				c.Err += fmt.Sprintf(" (and naming the partial output %s failed: %v)", kept, rerr)
 			} else {
@@ -152,6 +158,10 @@ func (t *tarCollector) Collect(ctx context.Context, m *fanout.Member, req Collec
 	if partial != "" {
 		_ = os.RemoveAll(partial)
 	}
+	empty := res.Files+res.Links+res.Dirs == 0
+	if req.Replace {
+		t.removeStale(req.Label, empty)
+	}
 
 	var c CollectResult
 	var notes []string
@@ -161,7 +171,7 @@ func (t *tarCollector) Collect(ctx context.Context, m *fanout.Member, req Collec
 	if res.Skipped > 0 {
 		notes = append(notes, fmt.Sprintf("skipped %d unsafe or special entries: %s", res.Skipped, strings.Join(res.Notes, "; ")))
 	}
-	if res.Files+res.Links+res.Dirs == 0 {
+	if empty {
 		t.console.Progressf("[%s] %s is empty; nothing collected", m.Name, req.RemotePath)
 		notes = append([]string{"no output files"}, notes...)
 	} else {
@@ -173,6 +183,42 @@ func (t *tarCollector) Collect(ctx context.Context, m *fanout.Member, req Collec
 	}
 	c.Note = strings.Join(notes, "; ")
 	return c
+}
+
+// saveDir gives the complete directory tmp the name dest. With replace, one that
+// is already there goes away, but not before the new one has its place.
+func saveDir(tmp, dest string, replace bool) error {
+	old := tmp + ".old"
+	if replace {
+		if err := os.Rename(dest, old); errors.Is(err, fs.ErrNotExist) {
+			replace = false
+		} else if err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		if replace {
+			_ = os.Rename(old, dest)
+		}
+		return err
+	}
+	if replace {
+		_ = os.RemoveAll(old)
+	}
+	return nil
+}
+
+// removeStale deletes what earlier attempts left of the output called label, now
+// that there is a complete one: incomplete copies, also those of a process that
+// was killed, and if the new output is empty, the old one.
+func (t *tarCollector) removeStale(label string, empty bool) {
+	entries, _ := os.ReadDir(t.collectRoot)
+	for _, e := range entries {
+		name := e.Name()
+		if name == label+".partial" || strings.HasPrefix(name, "."+label+".tmp-") || empty && name == label {
+			_ = os.RemoveAll(filepath.Join(t.collectRoot, name))
+		}
+	}
 }
 
 // fetch extracts remotePath into dir once. changed is set when files changed

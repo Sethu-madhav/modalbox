@@ -87,6 +87,20 @@ func (l *runLogs) discard() {
 	}
 }
 
+// adopt makes the file rel of another run's log directory available in this one,
+// so that this run can be shown without the other. It returns false if it cannot.
+func (l *runLogs) adopt(fromDir, rel string) bool {
+	if l == nil || fromDir == "" || rel == "" {
+		return false
+	}
+	name := filepath.Join(l.dir, filepath.FromSlash(rel))
+	if os.MkdirAll(filepath.Dir(name), 0o700) != nil || saveNew(filepath.Join(fromDir, filepath.FromSlash(rel)), name) != nil {
+		return false
+	}
+	_ = os.Chmod(name, 0o600)
+	return true
+}
+
 func (l *runLogs) check(err error) {
 	if err != nil {
 		l.warn.Do(func() { l.console.Progressf("Warning: the saved logs in %s are incomplete: %v", l.dir, err) })
@@ -207,8 +221,9 @@ func (l *logFile) Close() error {
 }
 
 // SandboxNames returns the names of the sandboxes of a run on record, each
-// replacement after the one it replaced. Until the run has a result, only the
-// replacements whose command has a log are known; see PossibleSandboxNames.
+// replacement after the one it replaced, and with those that an earlier run had for
+// it. Until the run has a result, only its own are known, and of the replacements
+// those whose command has a log; see PossibleSandboxNames.
 func SandboxNames(run *types.RunRecord) []string {
 	var res struct {
 		Sandboxes []struct {
@@ -252,9 +267,13 @@ func possibleNames(run *types.RunRecord) [][]string {
 	}
 	slots := make([][]string, run.SandboxesCount)
 	for i := range slots {
-		slots[i] = []string{sandboxName(base, run.ID, i)}
+		index := i
+		if run.Spec != nil && i < len(run.Spec.Indexes) {
+			index = run.Spec.Indexes[i]
+		}
+		slots[i] = []string{sandboxName(base, run.ID, index)}
 		for n := 1; n <= MaxReplacementsPerSlot; n++ {
-			slots[i] = append(slots[i], replacementName(base, run.ID, i, n))
+			slots[i] = append(slots[i], replacementName(base, run.ID, index, n))
 		}
 	}
 	return slots

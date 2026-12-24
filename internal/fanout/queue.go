@@ -75,6 +75,12 @@ type Queue struct {
 // NewQueue returns a queue of values; each may be retried up to retries times
 // after a failure.
 func NewQueue(values []string, retries int) *Queue {
+	return ContinueQueue(values, retries, nil)
+}
+
+// ContinueQueue is NewQueue for values of which some are finished already. done
+// has those by index. No worker gets them, but Items and Close include them.
+func ContinueQueue(values []string, retries int, done map[int]*Item) *Queue {
 	q := &Queue{
 		inFlight: map[*Item]bool{},
 		live:     map[string]bool{},
@@ -82,6 +88,10 @@ func NewQueue(values []string, retries int) *Queue {
 	}
 	q.cond = sync.NewCond(&q.mu)
 	for i, v := range values {
+		if it := done[i]; it != nil {
+			q.items = append(q.items, it)
+			continue
+		}
 		it := &Item{Index: i, Value: v, Status: ItemPending, tried: map[string]bool{}}
 		q.items = append(q.items, it)
 		q.pending = append(q.pending, it)

@@ -31,6 +31,10 @@ func (f *runFake) ExecStream(ctx context.Context, b *types.Box, argv []string, o
 	switch {
 	case slices.Contains(argv, "modalbox-run-prepare"), len(argv) == 1 && argv[0] == "true":
 		return execResult(strings.NewReader("")), nil
+	case slices.Contains(argv, "modalbox-run-input"):
+		p := execResult(strings.NewReader(""))
+		p.Stdin = discard{}
+		return p, nil
 	case slices.Contains(argv, "modalbox-run-collect"):
 		if f.collect != nil {
 			if err := f.collect(b.Name); err != nil {

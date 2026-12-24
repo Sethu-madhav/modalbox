@@ -45,20 +45,23 @@ type RunSpec struct {
 	// the prepared recipe, or the image asked for. It is empty for the default
 	// image and for one that a recipe describes. If set, it pins what From and
 	// Recipe meant at the time.
-	Image    string            `json:"image,omitempty"`
-	Profile  string            `json:"profile"`
-	GPU      string            `json:"gpu,omitempty"`
-	Idle     string            `json:"idle,omitempty"`
-	Secrets  []string          `json:"secrets,omitempty"`
-	Volumes  []VolumeMount     `json:"volumes,omitempty"`
-	EnvFile  string            `json:"env_file,omitempty"`
-	Ports    []string          `json:"ports,omitempty"`
-	Tags     map[string]string `json:"tags,omitempty"`
-	Count    int               `json:"count"`
-	BaseName string            `json:"base_name"`
-	Parallel int               `json:"parallel"`
-	Retries  int               `json:"retries,omitempty"`
-	Inputs   []RunInput        `json:"inputs,omitempty"`
+	Image   string            `json:"image,omitempty"`
+	Profile string            `json:"profile"`
+	GPU     string            `json:"gpu,omitempty"`
+	Idle    string            `json:"idle,omitempty"`
+	Secrets []string          `json:"secrets,omitempty"`
+	Volumes []VolumeMount     `json:"volumes,omitempty"`
+	EnvFile string            `json:"env_file,omitempty"`
+	Ports   []string          `json:"ports,omitempty"`
+	Tags    map[string]string `json:"tags,omitempty"`
+	Count   int               `json:"count"`
+	// Indexes are the sandboxes that the run creates, if not all Count of them:
+	// one that continues a run without items leaves out those that succeeded.
+	Indexes  []int      `json:"indexes,omitempty"`
+	BaseName string     `json:"base_name"`
+	Parallel int        `json:"parallel"`
+	Retries  int        `json:"retries,omitempty"`
+	Inputs   []RunInput `json:"inputs,omitempty"`
 	// CollectBaseDir is --collect; CollectDir is the run's own directory below
 	// it, as an absolute path.
 	CollectBaseDir string   `json:"collect_base_dir,omitempty"`
@@ -82,7 +85,7 @@ type RunInput struct {
 // RunRecord is one run on record.
 type RunRecord struct {
 	ID string `json:"run_id"`
-	// ParentRunID is the run that this one continues. Nothing sets it yet.
+	// ParentRunID is the run that this one continues.
 	ParentRunID string    `json:"parent_run_id,omitempty"`
 	Mode        string    `json:"mode"`
 	Status      RunStatus `json:"status"`
@@ -96,6 +99,7 @@ type RunRecord struct {
 	CollectDir  string    `json:"collect_dir,omitempty"` // absolute
 	LogDir      string    `json:"log_dir,omitempty"`     // absolute; "" if no logs were saved
 
+	// SandboxesCount is how many the run creates itself.
 	SandboxesCount int `json:"sandboxes_count"`
 	ItemsTotal     int `json:"items_total,omitempty"`
 	// ItemsDone counts items that succeeded and whose output, if it was to be

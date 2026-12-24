@@ -271,3 +271,30 @@ func TestQueueNotRunWhenAllWorkersGone(t *testing.T) {
 		t.Fatalf("counts = %v", counts)
 	}
 }
+
+func TestContinueQueue(t *testing.T) {
+	done := &Item{Index: 1, Value: "b", Status: ItemDone, Output: "/out/b"}
+	q := ContinueQueue([]string{"a", "b", "c"}, 1, map[int]*Item{1: done})
+	q.Join("w")
+	var got []int
+	for {
+		it, ok, returned := nextWithin(t, q, context.Background(), "w", 5*time.Second)
+		if !returned {
+			t.Fatal("Next blocks although nothing is left")
+		}
+		if !ok {
+			break
+		}
+		got = append(got, it.Index)
+		q.Finish(it, Attempt{Sandbox: "w"}, true)
+	}
+	if fmt.Sprint(got) != "[0 2]" {
+		t.Errorf("handed out %v", got)
+	}
+	if items := q.Items(); len(items) != 3 || items[1] != done || q.Snapshot(done).Output != "/out/b" {
+		t.Errorf("items = %+v", items)
+	}
+	if counts := q.Close(); counts[ItemDone] != 3 || len(done.Attempts) != 0 {
+		t.Errorf("counts = %v, done = %+v", counts, done)
+	}
+}
