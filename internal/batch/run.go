@@ -49,7 +49,7 @@ exec tar -c -f - .`
 
 const exitNoOutputDir = 3
 
-// Deps are the collaborators Run and Prepare need; tests substitute fakes.
+// Deps are the collaborators Run, Fork, and Prepare need; tests substitute fakes.
 type Deps struct {
 	Store     types.Store
 	Lifecycle types.LifecycleClient
@@ -133,14 +133,13 @@ func (d *Deps) template(create types.CreateOpts) types.CreateOpts {
 
 // runner holds the state of one run.
 type runner struct {
-	deps    Deps
-	opts    Options
-	console *fanout.Console
-	fleet   *fanout.Fleet
-	queue   *fanout.Queue
-	res     *Result
-	// collectRoot is CollectDir/<run id> ("" without CollectDir).
-	collectRoot string
+	deps      Deps
+	opts      Options
+	console   *fanout.Console
+	fleet     *fanout.Fleet
+	queue     *fanout.Queue
+	res       *Result
+	collector Collector // nil without CollectDir
 }
 
 // Run creates the sandboxes, runs the work, collects outputs, and applies
@@ -236,11 +235,12 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		r.res.Recipe = opts.recipe.Name
 	}
 	if opts.CollectDir != "" {
-		r.collectRoot = filepath.Join(opts.CollectDir, runID)
-		r.res.CollectDir = r.collectRoot
-		if err := os.MkdirAll(r.collectRoot, 0o755); err != nil {
+		collectRoot := filepath.Join(opts.CollectDir, runID)
+		r.res.CollectDir = collectRoot
+		if err := os.MkdirAll(collectRoot, 0o755); err != nil {
 			return nil, fmt.Errorf("create collect directory: %w", err)
 		}
+		r.collector = &tarCollector{deps: deps, console: console, collectRoot: collectRoot}
 	}
 
 	r.fleet = &fanout.Fleet{
@@ -306,11 +306,7 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	res.Estimate = fanout.EstimateCost(billed, time.Now())
 	res.BilledCostNote = fanout.BilledCostNote(billed)
 	r.fleet.ReportLeftovers(res.Interrupted, opts.After)
-	for _, s := range sandboxes {
-		if s.Unsaved != nil && s.Status != fanout.StatePaused {
-			console.Progressf("[%s] Before removing it, copy its output: %s", s.Name, s.Unsaved.CopyCommand)
-		}
-	}
+	reportUnsavedCopyHints(console, members, "output")
 	if prep != nil && prep.Cached && !res.Interrupted && noneCreated(members) {
 		console.Progressf("No sandbox could be created from the saved snapshot %s. If Modal no longer has its image %s, prepare the recipe again with --rebuild.", prep.SnapshotID, prep.ImageID)
 	}
@@ -368,7 +364,7 @@ func (r *runner) printPlan(names []string, first types.CreateOpts, hourly float6
 		opts.RunID, fanout.Plural(len(names), "sandbox", "sandboxes"), strings.Join(names, ", "), first.Profile, extra, opts.Parallel, opts.After,
 		opts.MaxRuntime, work, command, about, hourly)
 	if opts.recipe != nil {
-		console.Progressf("Recipe %q (%s): %s", opts.recipe.Name, opts.recipe.Status, opts.recipe.StatusNote)
+		console.Progressf("%s", opts.recipe.Heading())
 	}
 	if opts.countNote != "" {
 		console.Progressf("Note: %s.", opts.countNote)
@@ -586,13 +582,13 @@ func (r *runner) runOnce(ctx context.Context, s *Sandbox) {
 		s.ExitCode = &code
 		r.console.Progressf("[%s] exited %d after %s", s.Name, code, fanout.FormatDuration(time.Duration(s.DurationMS)*time.Millisecond))
 	}
-	if r.collectRoot == "" || !started || fanout.IsInterrupted(err) {
+	if r.collector == nil || !started || fanout.IsInterrupted(err) {
 		return
 	}
 	hold() // also after a timeout
-	c := r.collect(ctx, s, s.Name)
-	s.Output, s.CollectNote, s.CollectError = c.output, c.note, c.err
-	if c.unsaved {
+	c := r.collector.Collect(ctx, s.Member, CollectRequest{Label: s.Name, RemotePath: r.opts.OutputPath})
+	s.Output, s.CollectNote, s.CollectError = c.Path, c.Note, c.Err
+	if c.Unsaved {
 		r.keepOutput(ctx, s, nil)
 	} else {
 		r.deps.Live.Release(s.Name)
@@ -612,7 +608,7 @@ func (r *runner) unsaved(s *Sandbox, it *fanout.Item) *fanout.Unsaved {
 // hold tells others that s must not be removed: a command has finished, and its
 // output is yet to be collected.
 func (r *runner) hold(s *Sandbox, it *fanout.Item) {
-	if r.collectRoot != "" {
+	if r.collector != nil {
 		r.deps.Live.Hold(s.Name, r.unsaved(s, it))
 	}
 }
@@ -714,11 +710,11 @@ func (r *runner) runWorker(ctx context.Context, s *Sandbox) {
 				r.console.Progressf("[%s] failed (%s) after %s; re-queued", label, what, dur)
 			}
 		}
-		if final && started && r.collectRoot != "" {
+		if final && started && r.collector != nil {
 			r.hold(s, it) // also after a timeout
-			c := r.collect(ctx, s, itemLabel(it, width))
-			it.Output, it.CollectNote, it.CollectError = c.output, c.note, c.err
-			if c.unsaved {
+			c := r.collector.Collect(ctx, s.Member, CollectRequest{Label: itemLabel(it, width), RemotePath: r.opts.OutputPath})
+			it.Output, it.CollectNote, it.CollectError = c.Path, c.Note, c.Err
+			if c.Unsaved {
 				r.keepOutput(ctx, s, it)
 				r.console.Progressf("[%s] takes no more items, because the next one would replace the output of item #%d", s.Name, it.Index)
 				return
@@ -753,139 +749,15 @@ func itemLabel(it *fanout.Item, width int) string {
 	return label
 }
 
-// collected is how fetching an output directory ended.
-type collected struct {
-	output, note, err string
-	// unsaved is set when the directory's contents may exist only in the
-	// sandbox.
-	unsaved bool
-}
-
 // errNoOutputDir means that there is nothing to collect or to lose.
 var errNoOutputDir = errors.New("no output directory")
 
-// collect fetches the output directory into <collect root>/<label>, trying
-// again when the transfer breaks. Until it is complete it is in a temporary
-// directory; if that never happens the most that arrived in one try is kept as
-// <label>.partial.
-func (r *runner) collect(ctx context.Context, s *Sandbox, label string) collected {
-	dest := filepath.Join(r.collectRoot, label)
-	var partial string // directory with the most that arrived so far
-	var partialSize int64
-	var res fanout.TarResult
-	var changed bool
-
-	transfer := func() error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if _, err := os.Lstat(dest); err == nil {
-			return fanout.Permanent(fmt.Errorf("%s already exists", dest))
-		}
-		tmp, err := os.MkdirTemp(r.collectRoot, "."+label+".tmp-*")
-		if err != nil {
-			return fanout.Permanent(fmt.Errorf("create directory in %s: %w", r.collectRoot, err))
-		}
-		res, changed, err = r.fetch(ctx, s, tmp)
-		got := res.Files + res.Links + res.Dirs
-		switch {
-		case err == nil && got > 0:
-			if err := os.Rename(tmp, dest); err == nil {
-				return nil
-			} else {
-				partial, tmp = tmp, partial // complete, so more than any other
-				_ = os.RemoveAll(tmp)
-				return fanout.Permanent(fmt.Errorf("save output: %w", err))
-			}
-		case err != nil && got > 0 && (partial == "" || res.Bytes >= partialSize):
-			partial, tmp, partialSize = tmp, partial, res.Bytes
-		}
-		if tmp != "" {
-			_ = os.RemoveAll(tmp)
-		}
-		return err
-	}
-	err := fanout.RetryTransfer(ctx, r.deps.CollectBackoff, func(err error, wait time.Duration) {
-		r.console.Progressf("[%s] copying the output failed (%v); trying again in %s", s.Name, err, wait)
-	}, transfer)
-
-	if err != nil {
-		c := collected{err: err.Error(), unsaved: !errors.Is(err, errNoOutputDir)}
-		if ctx.Err() != nil && !fanout.IsPermanent(err) {
-			c.err = fanout.ErrInterrupted
-		}
-		if partial != "" {
-			kept := dest + ".partial"
-			if rerr := os.Rename(partial, kept); rerr != nil {
-				c.err += fmt.Sprintf(" (and naming the partial output %s failed: %v)", kept, rerr)
-			} else {
-				c.err += fmt.Sprintf(" (partial output kept in %s)", kept)
-			}
-		}
-		r.console.Progressf("[%s] collect failed: %s", s.Name, c.err)
-		return c
-	}
-	if partial != "" {
-		_ = os.RemoveAll(partial)
-	}
-
-	var c collected
-	var notes []string
-	if changed {
-		notes = append(notes, "tar reported files that changed while being read")
-	}
-	if res.Skipped > 0 {
-		notes = append(notes, fmt.Sprintf("skipped %d unsafe or special entries: %s", res.Skipped, strings.Join(res.Notes, "; ")))
-	}
-	if res.Files+res.Links+res.Dirs == 0 {
-		r.console.Progressf("[%s] %s is empty; nothing collected", s.Name, r.opts.OutputPath)
-		notes = append([]string{"no output files"}, notes...)
-	} else {
-		c.output = dest
-		r.console.Progressf("[%s] collected %d file(s), %d bytes into %s", s.Name, res.Files, res.Bytes, dest)
-		for _, n := range notes {
-			r.console.Progressf("[%s] note: %s", s.Name, n)
+// reportUnsavedCopyHints repeats how to copy what only a sandbox that was not
+// paused still has.
+func reportUnsavedCopyHints(console *fanout.Console, members []*fanout.Member, what string) {
+	for _, m := range members {
+		if m.Unsaved != nil && m.Status != fanout.StatePaused {
+			console.Progressf("[%s] Before removing it, copy its %s: %s", m.Name, what, m.Unsaved.CopyCommand)
 		}
 	}
-	c.note = strings.Join(notes, "; ")
-	return c
-}
-
-// fetch extracts the output directory into dir once. changed is set when files
-// changed while tar read them.
-func (r *runner) fetch(ctx context.Context, s *Sandbox, dir string) (res fanout.TarResult, changed bool, err error) {
-	cctx, cancel := context.WithTimeout(ctx, transferTimeout)
-	defer cancel()
-	pr, pw := io.Pipe()
-	extracted := make(chan error, 1)
-	go func() {
-		var err error
-		if res, err = fanout.ExtractTar(pr, dir); err != nil {
-			cancel() // no use in receiving the rest
-			_ = pr.CloseWithError(err)
-		}
-		_, _ = io.Copy(io.Discard, pr) // tar pads its archives
-		extracted <- err
-	}()
-	argv := core.DevArgv("/", []string{"/bin/bash", "-c", collectScript, "modalbox-run-collect", r.opts.OutputPath})
-	code, stderr, execErr := fanout.ExecCapture(cctx, r.deps.Lifecycle, s.Box, argv, nil, transferTimeout, pw)
-	timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded)
-	_ = pw.Close()
-	tarErr := <-extracted
-
-	switch {
-	case tarErr != nil && !errors.Is(tarErr, fanout.ErrTruncated) && !errors.Is(tarErr, io.ErrUnexpectedEOF):
-		return res, false, tarErr // came first, and cut the command short
-	case timedOut && ctx.Err() == nil:
-		return res, false, fanout.Permanent(fmt.Errorf("not finished after %s", transferTimeout))
-	case execErr != nil:
-		return res, false, execErr
-	case code == exitNoOutputDir:
-		return res, false, fanout.Permanent(fmt.Errorf("%w: %w", errNoOutputDir, fanout.ExitErrorWithStderr(code, stderr)))
-	case code >= 128: // killed, for example with the connection
-		return res, false, fanout.ExitErrorWithStderr(code, stderr)
-	case code > 1:
-		return res, false, fanout.Permanent(fanout.ExitErrorWithStderr(code, stderr))
-	}
-	return res, code == 1, tarErr
 }

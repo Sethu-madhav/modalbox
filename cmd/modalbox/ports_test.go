@@ -220,11 +220,3 @@ func TestExistingSSHConfigEntriesStillWork(t *testing.T) {
 		}
 	}
 }
-
-func TestForkKeepsThePrimaryPortOnlyWithItsAuthProxy(t *testing.T) {
-	for want, edit := range map[int]func(*types.Box){3773: legacyT3, 0: legacyPlain} {
-		if got := forkCreateOpts(portTestBox(edit), types.CreateOpts{}, "api-f1").EncryptedPort; got != want {
-			t.Errorf("EncryptedPort = %d, want %d", got, want)
-		}
-	}
-}

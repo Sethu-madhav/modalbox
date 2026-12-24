@@ -292,9 +292,6 @@ func (m *mockLifecycle) ExecCalls() int {
 func (m *mockLifecycle) RefreshStatus(_ context.Context, box *types.Box) (types.BoxStatus, error) {
 	return box.Status, nil
 }
-func (m *mockLifecycle) TunnelURL(_ context.Context, box *types.Box) (string, error) {
-	return box.TunnelURL, nil
-}
 func (m *mockLifecycle) CheckAuth(_ context.Context) error { return nil }
 
 func (m *mockLifecycle) EnsureCalls() int {

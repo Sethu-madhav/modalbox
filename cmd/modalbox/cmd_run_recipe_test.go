@@ -206,7 +206,7 @@ func TestRunRecipePreparesOnceThenReuses(t *testing.T) {
 		t.Errorf("prepare create opts = %+v", prep)
 	}
 	for _, c := range h.rl.createOpts[1:] {
-		if c.Image != "im-prepx" || c.ImageBuild.IsSet() || c.GPU != "L4,A10G" || len(c.Services) != 0 || c.EnvVars["MODE"] != "fast" ||
+		if c.Image != "im-prepx" || c.ImageBuild.IsSet() || c.GPU != "L4,A10G" || len(c.Services) != 0 || len(c.ExtraPorts) != 0 || c.EnvVars["MODE"] != "fast" ||
 			len(c.Volumes) != 1 || c.Secrets[0] != "hf" || c.Tags["modalbox_run"] != "first" || c.Tags["modalbox_recipe"] != "demo" {
 			t.Errorf("run create opts = %+v", c)
 		}
@@ -284,7 +284,7 @@ func TestRunRecipeEditsGetTheirOwnSnapshot(t *testing.T) {
 	step("first", runRecipeTOML, true, nil)
 	step("setup", rep("echo setup", "echo setup2"), true, nil)
 	step("image", rep("RUN echo hi", "RUN echo ho"), true, nil)
-	step("service", rep("sleep 1", "sleep 2"), true, nil)
+	step("service", rep("sleep 1", "sleep 2"), false, nil)
 	step("env", rep(`"fast"`, `"best"`), true, nil)
 	step("volume", rep("weights:/weights", "other:/weights"), true, nil)
 	step("--volume", runRecipeTOML, true, func(o *runOptions) { o.Volumes = []string{"mine:/weights"} })

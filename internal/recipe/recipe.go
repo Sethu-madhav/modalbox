@@ -29,8 +29,8 @@ import (
 	"github.com/Sethu-madhav/modalbox/recipes"
 )
 
-// Status values. A recipe is "untested" until someone has brought it up on
-// Modal and recorded where and when in StatusNote.
+// Status values. A built-in recipe is "untested" until someone has brought it up
+// on Modal and recorded where and when in StatusNote. Other recipes need neither.
 const (
 	StatusUntested  = "untested"
 	StatusValidated = "validated"
@@ -127,6 +127,19 @@ type Batch struct {
 	OutputDir string `toml:"output_dir"`
 }
 
+// Heading introduces the recipe in progress output: its name, and its status and
+// status note as far as it has them.
+func (r *Recipe) Heading() string {
+	s := fmt.Sprintf("Recipe %q", r.Name)
+	if r.Status != "" {
+		s += " (" + r.Status + ")"
+	}
+	if note := strings.TrimSpace(r.StatusNote); note != "" {
+		s += ": " + note
+	}
+	return s
+}
+
 // LicenceNote returns Licence, which says under what licences the recipe's
 // software and models may be used. Only built-in recipes must have one; for a
 // recipe without it, the note says that.
@@ -192,13 +205,31 @@ func LoadBuiltin(name string) (*Recipe, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.Name != name {
-		return nil, fmt.Errorf("%w: built-in recipe file %s.toml declares name %q", types.ErrInvalidConfig, name, r.Name)
-	}
-	if r.Licence == "" {
-		return nil, fmt.Errorf("%w: built-in recipe %s has no licence", types.ErrInvalidConfig, name)
+	if err := r.validateBuiltin(name); err != nil {
+		return nil, err
 	}
 	return r, nil
+}
+
+// validateBuiltin checks what only the built-in recipe in file name.toml has to
+// say about itself.
+func (r *Recipe) validateBuiltin(name string) error {
+	if r.Name != name {
+		return invalid("built-in recipe file %s.toml declares name %q", name, r.Name)
+	}
+	if strings.TrimSpace(r.Description) == "" {
+		return invalid("built-in recipe %s has no description", name)
+	}
+	if r.Status == "" {
+		return invalid("built-in recipe %s has no status (%q or %q)", name, StatusUntested, StatusValidated)
+	}
+	if strings.TrimSpace(r.StatusNote) == "" {
+		return invalid("built-in recipe %s has no status_note: say on what GPU and when the recipe was last brought up, or that it has not been", name)
+	}
+	if r.Licence == "" {
+		return invalid("built-in recipe %s has no licence", name)
+	}
+	return nil
 }
 
 // BuiltinNames lists the built-in recipes, sorted.
@@ -315,18 +346,10 @@ func (r *Recipe) validate() error {
 	if err := types.ValidateBoxName(r.Name); err != nil {
 		return invalid("name: recipe name %q must match ^[a-z0-9][a-z0-9-]{0,62}$ and not end with '-'", r.Name)
 	}
-	if strings.TrimSpace(r.Description) == "" {
-		return invalid("description is required")
-	}
 	switch r.Status {
-	case StatusUntested, StatusValidated:
-	case "":
-		return invalid("status is required (%q or %q)", StatusUntested, StatusValidated)
+	case "", StatusUntested, StatusValidated:
 	default:
 		return invalid("status %q must be %q or %q", r.Status, StatusUntested, StatusValidated)
-	}
-	if strings.TrimSpace(r.StatusNote) == "" {
-		return invalid("status_note is required: say on what GPU and when the recipe was last brought up, or that it has not been")
 	}
 
 	r.Licence = strings.TrimSpace(r.Licence)

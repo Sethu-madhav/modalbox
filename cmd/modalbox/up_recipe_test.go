@@ -63,8 +63,7 @@ func (f *recipeFakeLifecycle) Terminate(context.Context, *types.Box) error {
 func (f *recipeFakeLifecycle) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
 	return types.StatusRunning, nil
 }
-func (f *recipeFakeLifecycle) TunnelURL(context.Context, *types.Box) (string, error) { return "", nil }
-func (f *recipeFakeLifecycle) CheckAuth(context.Context) error                       { return nil }
+func (f *recipeFakeLifecycle) CheckAuth(context.Context) error { return nil }
 
 func (f *recipeFakeLifecycle) ExecStream(ctx context.Context, _ *types.Box, argv []string, _ *types.ExecOpts) (*types.ExecPipes, error) {
 	f.mu.Lock()

@@ -66,9 +66,10 @@ If this machine crashes or goes offline:
 Recipes:
   --recipe NAME|PATH supplies the machine, image, Volumes, Secrets and env, and the
   command from its [batch] section if there is none after '--'. Its service is not
-  started. The first run says what that costs, runs the recipe's setup in one extra
-  sandbox and saves a snapshot, from which later runs on this machine start.
-  Changing the image, setup, service, env, Volumes or Secrets prepares it again.
+  started and its ports are not opened; use --port for those you need. The first
+  run says what that costs, runs the recipe's setup in one extra sandbox and saves a
+  snapshot, from which later runs on this machine start.
+  Changing the image, setup, env, Volumes or Secrets prepares it again.
   The snapshot stays on Modal until 'modalbox snapshot rm'. 'modalbox recipe
   prepare' does only this step.
 
@@ -176,8 +177,8 @@ func refuseHubClient(cfg *types.Config, what string) error {
 	return fmt.Errorf("%s needs local Modal credentials, but this CLI is configured as a secondary hub client (%s); run it on the hub host", what, cfg.HubURL)
 }
 
-// openBatchDeps opens local state and the Modal client for `run` and `recipe
-// prepare`. close must be called when err is nil.
+// openBatchDeps opens local state and the Modal client for `run`, `fork` and
+// `recipe prepare`. close must be called when err is nil.
 func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll func(), err error) {
 	cfg, err := types.LoadConfig()
 	if err != nil {
@@ -206,7 +207,7 @@ func openBatchDeps(cmd *cobra.Command, name string) (deps batch.Deps, closeAll f
 	return deps, func() { lifecycle.Close(); _ = st.Close() }, nil
 }
 
-// newBatchDeps is what every way of starting a run has in common: `run`,
+// newBatchDeps is what every way of starting a run has in common: `run`, `fork`,
 // `recipe prepare` and the MCP server. The caller sets BaseOpts.SSHPubKey and
 // the writers. It must stay the only place that sets Workspace, or recipe
 // snapshots prepared one way would not be found another way.

@@ -1870,28 +1870,6 @@ func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.
 	return types.StatusRunning, nil
 }
 
-// TunnelURL returns the HTTPS tunnel URL for the box's encrypted port.
-func (c *ModalClient) TunnelURL(ctx context.Context, box *types.Box) (string, error) {
-	if box == nil || box.SandboxID == "" {
-		return "", fmt.Errorf("%w: box and sandbox_id are required", types.ErrInvalidConfig)
-	}
-	if box.EncryptedPort <= 0 {
-		return "", nil
-	}
-
-	backend, err := c.ensureBackend()
-	if err != nil {
-		return "", err
-	}
-
-	sb, err := backend.GetSandbox(ctx, box.SandboxID)
-	if err != nil {
-		return "", fmt.Errorf("load sandbox %s: %w", box.SandboxID, err)
-	}
-
-	return fetchTunnelURL(ctx, sb, box.EncryptedPort)
-}
-
 // refreshLatestBox returns the latest known state of box, which another request
 // or process may have woken, paused or snapshotted since box was read. It fails
 // with errNameReused if the name now belongs to a different box: acting on that
@@ -1997,17 +1975,6 @@ func fetchTunnelURLs(ctx context.Context, sb sandboxHandle, ports []int, primary
 		return nil, fmt.Errorf("no tunnels found for requested ports %v", ports)
 	}
 	return out, nil
-}
-
-func fetchTunnelURL(ctx context.Context, sb sandboxHandle, port int) (string, error) {
-	if port <= 0 {
-		return "", nil
-	}
-	urls, err := fetchTunnelURLs(ctx, sb, []int{port}, port)
-	if err != nil {
-		return "", err
-	}
-	return urls[port], nil
 }
 
 func needsTunnelRefresh(box *types.Box) bool {

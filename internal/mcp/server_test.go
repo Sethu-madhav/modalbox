@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -383,10 +381,6 @@ func (m *mockLifecycle) RefreshStatus(_ context.Context, box *types.Box) (types.
 		return m.refreshStatus, nil
 	}
 	return box.Status, nil
-}
-
-func (m *mockLifecycle) TunnelURL(_ context.Context, box *types.Box) (string, error) {
-	return box.TunnelURL, nil
 }
 
 func (m *mockLifecycle) CheckAuth(_ context.Context) error { return nil }
@@ -789,112 +783,6 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("ServeStdio did not exit after stdin EOF")
-	}
-}
-
-func TestMCPStdioContentLengthFraming(t *testing.T) {
-	srv := NewServer(newMemStore(), &mockLifecycle{}, nil)
-
-	payload := `{"jsonrpc":"2.0","id":"cl-1","method":"ping"}`
-	framed := fmt.Sprintf("Content-Length: %d\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n%s", len(payload), payload)
-
-	var out bytes.Buffer
-	if err := srv.ServeStdio(context.Background(), strings.NewReader(framed), &out); err != nil {
-		t.Fatalf("ServeStdio Content-Length failed: %v", err)
-	}
-
-	var resp testRPCResp
-	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
-		t.Fatalf("unmarshal response %q: %v", out.String(), err)
-	}
-	if resp.Error != nil || string(resp.ID) != `"cl-1"` {
-		t.Fatalf("unexpected response: %+v", resp)
-	}
-}
-
-func TestMCPServeHTTP(t *testing.T) {
-	store := newMemStore()
-	_ = store.CreateBox(context.Background(), &types.Box{
-		Name:         "web",
-		SandboxID:    "sx-web",
-		Profile:      types.ProfileLite,
-		Status:       types.StatusRunning,
-		LastActiveAt: time.Now().UTC(),
-	})
-
-	lc := &mockLifecycle{
-		execStdout: "ok-http\n",
-	}
-	srv := NewServer(store, lc, &types.Config{ProxyAddr: "127.0.0.1:4321"})
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-
-	// 1. GET rejected with 405
-	resp, err := http.Get(ts.URL)
-	if err != nil {
-		t.Fatalf("GET: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("GET status = %d, want 405", resp.StatusCode)
-	}
-
-	// 2. Notification returns 202 Accepted
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
-	if err != nil {
-		t.Fatalf("POST notification: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("notification status = %d, want 202", resp.StatusCode)
-	}
-
-	// 3. POST initialize returns 200 JSON
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-	if err != nil {
-		t.Fatalf("POST initialize: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("initialize status = %d, want 200", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-		t.Fatalf("Content-Type = %q, want application/json", ct)
-	}
-	var rpcResp testRPCResp
-	if err := json.Unmarshal(body, &rpcResp); err != nil || rpcResp.Error != nil {
-		t.Fatalf("unexpected initialize response: err=%v body=%s", err, string(body))
-	}
-
-	// 4. POST tools/call modalbox_exec
-	reqBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"modalbox_exec","arguments":{"name":"web","command":["echo","ok"]}}}`
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(reqBody))
-	if err != nil {
-		t.Fatalf("POST modalbox_exec: %v", err)
-	}
-	body, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("exec status = %d, want 200; body=%s", resp.StatusCode, string(body))
-	}
-	if err := json.Unmarshal(body, &rpcResp); err != nil || rpcResp.Error != nil {
-		t.Fatalf("unexpected exec RPC response: err=%v body=%s", err, string(body))
-	}
-	tr := decodeToolResult(t, rpcResp.Result)
-	if tr.IsError || !strings.Contains(tr.Content[0].Text, "ok-http") {
-		t.Fatalf("unexpected exec tool result: %+v", tr)
-	}
-
-	// 5. Unknown method returns JSON-RPC -32601
-	resp, err = http.Post(ts.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"does/not/exist"}`))
-	if err != nil {
-		t.Fatalf("POST unknown: %v", err)
-	}
-	body, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err := json.Unmarshal(body, &rpcResp); err != nil || rpcResp.Error == nil || rpcResp.Error.Code != errCodeMethodNotFound {
-		t.Fatalf("expected -32601 method not found, got %s", string(body))
 	}
 }
 

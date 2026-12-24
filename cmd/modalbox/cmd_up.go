@@ -196,7 +196,7 @@ func newUpCmd() *cobra.Command {
 			}
 
 			if rec != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Recipe %q (%s): %s\n", rec.Name, rec.Status, rec.StatusNote)
+				fmt.Fprintln(cmd.ErrOrStderr(), rec.Heading())
 				if rec.Licence != "" && !skipSetup {
 					fmt.Fprintf(cmd.ErrOrStderr(), "Licence of recipe %q:\n%s\n", rec.Name, indentLines(rec.Licence, "  "))
 				}
@@ -262,8 +262,6 @@ func newUpCmd() *cobra.Command {
 
 	return cmd
 }
-
-func storedSnapshotImage(box *types.Box) string { return boxops.StoredSnapshotImage(box) }
 
 func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
 	fmt.Fprintf(out, "Box %q is ready!\n\n", box.Name)

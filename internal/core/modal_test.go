@@ -586,12 +586,6 @@ func TestModalClientPersistentLifecycleAndFallback(t *testing.T) {
 		t.Fatalf("failPipes.Wait() = %v, want ExitError(42)", err)
 	}
 
-	// TunnelURL lookup.
-	tURL, err := client.TunnelURL(ctx, results[0])
-	if err != nil || tURL != "https://sx-001.modal.host" {
-		t.Fatalf("TunnelURL = (%q, %v)", tURL, err)
-	}
-
 	// Terminate & verify RefreshStatus returns stopped.
 	if err := client.Terminate(ctx, results[0]); err != nil {
 		t.Fatalf("Terminate error = %v", err)
@@ -1993,9 +1987,6 @@ func TestModalClientNoPortsAndExtraPortsOnly(t *testing.T) {
 	}
 	if devSB.tunnelsCalls.Load() != 0 {
 		t.Fatalf("plain-dev called sb.Tunnels %d times after wake, want 0", devSB.tunnelsCalls.Load())
-	}
-	if got, err := client.TunnelURL(ctx, plainDev); err != nil || got != "" {
-		t.Fatalf("TunnelURL(plain-dev) = (%q, %v), want (\"\", nil)", got, err)
 	}
 
 	// 2. Box with NO ports (GPU snapshot-backed): create, pause, wake without panic or Tunnels RPC.

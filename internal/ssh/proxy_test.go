@@ -253,10 +253,6 @@ func (l *fakeLifecycle) RefreshStatus(ctx context.Context, box *types.Box) (type
 	return box.Status, nil
 }
 
-func (l *fakeLifecycle) TunnelURL(ctx context.Context, box *types.Box) (string, error) {
-	return box.TunnelURL, nil
-}
-
 func (l *fakeLifecycle) CheckAuth(ctx context.Context) error { return nil }
 
 type fakeHub struct {

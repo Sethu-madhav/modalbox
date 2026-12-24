@@ -573,8 +573,7 @@ func (m *e2eMockLifecycle) Terminate(context.Context, *types.Box) error { return
 func (m *e2eMockLifecycle) RefreshStatus(context.Context, *types.Box) (types.BoxStatus, error) {
 	return types.StatusRunning, nil
 }
-func (m *e2eMockLifecycle) TunnelURL(context.Context, *types.Box) (string, error) { return "", nil }
-func (m *e2eMockLifecycle) CheckAuth(context.Context) error                       { return nil }
+func (m *e2eMockLifecycle) CheckAuth(context.Context) error { return nil }
 func (m *e2eMockLifecycle) ExecStream(_ context.Context, _ *types.Box, cmd []string, _ *types.ExecOpts) (*types.ExecPipes, error) {
 	m.execCmd = append([]string(nil), cmd...)
 	inR, inW := io.Pipe()

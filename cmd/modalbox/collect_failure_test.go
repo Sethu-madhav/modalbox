@@ -84,7 +84,7 @@ func TestForkCollectNoticesBrokenStream(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "dev1-f1: collect failed") {
 				t.Errorf("err = %v, want a failed collect", err)
 			}
-			if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+			if entries, err := os.ReadDir(filepath.Join(dir, "fk1")); err != nil || len(entries) != 0 {
 				t.Errorf("a patch that did not arrive was saved: %v", entries)
 			}
 			if strings.Contains(h.out.String()+h.errOut.String(), "changed nothing") {

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -52,18 +51,5 @@ func TestRejectedTagsAreShown(t *testing.T) {
 	box.Status = types.StatusPaused
 	if w := types.SandboxWarnings(box); w != nil {
 		t.Errorf("warnings for a paused box = %q", w)
-	}
-}
-
-func TestForkOfABoxWithTheMaximumOfTags(t *testing.T) {
-	source := map[string]string{}
-	for i := range core.MaxUserTags {
-		source[fmt.Sprintf("k%d", i)] = "v"
-	}
-	if _, err := core.NormalizeUserTags(forkTags(source, nil, "r1")); err != nil {
-		t.Error(err)
-	}
-	if _, err := core.NormalizeUserTags(forkTags(source, map[string]string{"extra": "v"}, "r1")); err == nil {
-		t.Error("17 caller tags were accepted")
 	}
 }
