@@ -81,6 +81,13 @@ Recipes:
 The summary has a cost estimate at list price, and the 'modalbox cost' command that
 shows what Modal billed.
 
+History:
+  modalbox keeps a record of every run and saves the output of its commands in
+  ~/.modalbox/runs/<run id>, readable only by you. 'modalbox run ls' lists the runs
+  and 'modalbox run show RUN-ID' shows one, with --logs its output. The record has the
+  command, the items and the path of --env-file, but not the variables in that file.
+  Nothing is deleted automatically.
+
 `
 
 func newRunCmd() *cobra.Command {
@@ -170,6 +177,7 @@ func newRunCmd() *cobra.Command {
 	f.DurationVar(&opts.Timeout, "timeout", 0, "Time limit per command run (per item with items) in whole seconds, e.g. 30m; default none")
 	f.DurationVar(&opts.MaxRuntime, "max-runtime", batch.DefaultMaxRuntime, "Hard lifetime of each sandbox (1m-24h). Modal enforces it even if this process dies; persistent sandboxes (dev, lite) are then paused, not removed")
 	f.BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")
+	cmd.AddCommand(newRunLsCmd(), newRunShowCmd())
 	return cmd
 }
 
@@ -223,6 +231,10 @@ func newBatchDeps(cfg *types.Config, st types.Store, lifecycle types.LifecycleCl
 	if creds, err := core.ResolveCredentials(cfg); err == nil {
 		workspace = creds.TokenID + "/" + creds.Environment
 	}
+	runsDir, err := types.RunsDir()
+	if err != nil {
+		runsDir = "" // no home directory: runs are not logged
+	}
 	return batch.Deps{
 		Store:     st,
 		Lifecycle: lifecycle,
@@ -233,6 +245,7 @@ func newBatchDeps(cfg *types.Config, st types.Store, lifecycle types.LifecycleCl
 			DockerLazyScript: image.DockerLazyScript,
 		},
 		Workspace: workspace,
+		RunsDir:   runsDir,
 		BeforeTeardown: func(ctx context.Context, b *types.Box) {
 			_ = ssh.CloseControlMaster(ctx, b.SSHHost())
 		},
@@ -276,13 +289,28 @@ func renderRunSummary(w io.Writer, res *batch.Result) {
 		from = res.Image
 	}
 	fmt.Fprintf(w, "Run %s: %s from %s (after=%s)\n\n", res.RunID, fanout.Plural(res.Count, "sandbox", "sandboxes"), from, res.After)
+	renderRunSandboxes(w, res)
+	if res.Mode == batch.ModeItems {
+		fmt.Fprintln(w)
+		renderRunItems(w, res.Items)
+	}
+	if res.CollectDir != "" {
+		fmt.Fprintf(w, "\nOutputs collected under %s\n", res.CollectDir)
+	}
+	if res.LogDir != "" {
+		fmt.Fprintf(w, "\nLogs saved in %s (`modalbox run show %s --logs`)\n", res.LogDir, res.RunID)
+	}
+	renderUnsavedOutputs(w, res)
+	renderCost(w, res.Estimate, res.BilledCostCommand, res.BilledCostNote)
+}
 
+func renderRunSandboxes(w io.Writer, res *batch.Result) {
 	tw := newSummaryTable(w)
 	if res.Mode == batch.ModeItems {
 		fmt.Fprintln(tw, "NAME\tSANDBOX\tSTATUS\tITEMS")
 		for _, s := range res.Sandboxes {
 			items := "-"
-			if s.Created() || s.ItemsDone+s.ItemsFailed > 0 {
+			if s.CreateError == "" && s.SandboxID != "" {
 				items = fmt.Sprintf("%d done, %d failed", s.ItemsDone, s.ItemsFailed)
 				if s.PrepareError != "" {
 					items = "prepare failed"
@@ -294,30 +322,6 @@ func renderRunSummary(w io.Writer, res *batch.Result) {
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", s.Name, dashIfEmpty(s.SandboxID), s.Status, items)
 		}
-		_ = tw.Flush()
-
-		fmt.Fprintln(w)
-		tw = newSummaryTable(w)
-		fmt.Fprintln(tw, "#\tITEM\tSTATUS\tEXIT\tTRIES\tSANDBOX\tDURATION\tOUTPUT")
-		for _, it := range res.Items {
-			exit, sandbox, dur := "-", "-", "-"
-			if a := it.LastAttempt(); a != nil {
-				sandbox = a.Sandbox
-				dur = fanout.FormatDuration(time.Duration(a.DurationMS) * time.Millisecond)
-				switch {
-				case a.ExitCode != nil:
-					exit = fmt.Sprint(*a.ExitCode)
-				case strings.HasPrefix(a.Error, "timed out"):
-					exit = "timeout"
-				case a.Error == fanout.ErrInterrupted:
-					exit = "interrupted"
-				case a.Error != "":
-					exit = "error"
-				}
-			}
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", it.Index, runTruncate(it.Value, 40), it.Status, exit, len(it.Attempts), sandbox, dur, runOutputColumn(it.Output, it.CollectNote, it.CollectError))
-		}
-		_ = tw.Flush()
 	} else {
 		fmt.Fprintln(tw, "NAME\tSANDBOX\tSTATUS\tEXIT\tDURATION\tOUTPUT")
 		for _, s := range res.Sandboxes {
@@ -327,11 +331,36 @@ func renderRunSummary(w io.Writer, res *batch.Result) {
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, dashIfEmpty(s.SandboxID), s.Status, runExitColumn(s), dur, runOutputColumn(s.Output, s.CollectNote, s.CollectError))
 		}
-		_ = tw.Flush()
 	}
-	if res.CollectDir != "" {
-		fmt.Fprintf(w, "\nOutputs collected under %s\n", res.CollectDir)
+	_ = tw.Flush()
+}
+
+func renderRunItems(w io.Writer, items []*fanout.Item) {
+	tw := newSummaryTable(w)
+	fmt.Fprintln(tw, "#\tITEM\tSTATUS\tEXIT\tTRIES\tSANDBOX\tDURATION\tOUTPUT")
+	for _, it := range items {
+		exit, sandbox, dur := "-", "-", "-"
+		if a := it.LastAttempt(); a != nil {
+			sandbox = a.Sandbox
+			dur = fanout.FormatDuration(time.Duration(a.DurationMS) * time.Millisecond)
+			switch {
+			case a.ExitCode != nil:
+				exit = fmt.Sprint(*a.ExitCode)
+			case strings.HasPrefix(a.Error, "timed out"):
+				exit = "timeout"
+			case a.Error == fanout.ErrInterrupted:
+				exit = "interrupted"
+			case a.Error != "":
+				exit = "error"
+			}
+		}
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", it.Index, runTruncate(it.Value, 40), it.Status, exit, len(it.Attempts), sandbox, dur, runOutputColumn(it.Output, it.CollectNote, it.CollectError))
 	}
+	_ = tw.Flush()
+}
+
+// renderUnsavedOutputs lists the output that is only in the run's sandboxes.
+func renderUnsavedOutputs(w io.Writer, res *batch.Result) {
 	heading := "\n" + fanout.UnsavedHeading + "\n"
 	for _, s := range res.Sandboxes {
 		if s.Unsaved != nil {
@@ -340,7 +369,6 @@ func renderRunSummary(w io.Writer, res *batch.Result) {
 			fanout.RenderUnsaved(w, s.Member, s.Unsaved)
 		}
 	}
-	renderCost(w, res.Estimate, res.BilledCostCommand, res.BilledCostNote)
 }
 
 func runExitColumn(s *batch.Sandbox) string {

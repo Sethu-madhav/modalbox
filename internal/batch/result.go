@@ -33,35 +33,65 @@ type Sandbox struct {
 	CollectError string
 }
 
+// sandboxJSON is the JSON form of a Sandbox.
+type sandboxJSON struct {
+	Index        int     `json:"index"`
+	Name         string  `json:"name"`
+	SandboxID    string  `json:"sandbox_id,omitempty"`
+	Status       string  `json:"status"`
+	CreateError  string  `json:"create_error,omitempty"`
+	PrepareError string  `json:"prepare_error,omitempty"`
+	ExitCode     *int    `json:"exit_code,omitempty"`
+	CommandError string  `json:"command_error,omitempty"`
+	DurationMS   int64   `json:"duration_ms,omitempty"`
+	ItemsDone    int     `json:"items_done,omitempty"`
+	ItemsFailed  int     `json:"items_failed,omitempty"`
+	Retired      string  `json:"retired,omitempty"`
+	Output       string  `json:"output,omitempty"`
+	CollectNote  string  `json:"collect_note,omitempty"`
+	CollectError string  `json:"collect_error,omitempty"`
+	AfterError   string  `json:"after_error,omitempty"`
+	RunningSecs  float64 `json:"running_secs"`
+	EstUSD       float64 `json:"est_usd"`
+
+	Unsaved *fanout.Unsaved `json:"unsaved_output,omitempty"`
+}
+
 func (s *Sandbox) MarshalJSON() ([]byte, error) {
 	now := time.Now()
-	return json.Marshal(struct {
-		Index        int     `json:"index"`
-		Name         string  `json:"name"`
-		SandboxID    string  `json:"sandbox_id,omitempty"`
-		Status       string  `json:"status"`
-		CreateError  string  `json:"create_error,omitempty"`
-		PrepareError string  `json:"prepare_error,omitempty"`
-		ExitCode     *int    `json:"exit_code,omitempty"`
-		CommandError string  `json:"command_error,omitempty"`
-		DurationMS   int64   `json:"duration_ms,omitempty"`
-		ItemsDone    int     `json:"items_done,omitempty"`
-		ItemsFailed  int     `json:"items_failed,omitempty"`
-		Retired      string  `json:"retired,omitempty"`
-		Output       string  `json:"output,omitempty"`
-		CollectNote  string  `json:"collect_note,omitempty"`
-		CollectError string  `json:"collect_error,omitempty"`
-		AfterError   string  `json:"after_error,omitempty"`
-		RunningSecs  float64 `json:"running_secs"`
-		EstUSD       float64 `json:"est_usd"`
-
-		Unsaved *fanout.Unsaved `json:"unsaved_output,omitempty"`
-	}{
+	return json.Marshal(sandboxJSON{
 		s.Index, s.Name, s.SandboxID, s.Status, s.CreateError, s.PrepareError, s.ExitCode, s.CommandError,
 		s.DurationMS, s.ItemsDone, s.ItemsFailed, s.Retired, s.Output, s.CollectNote, s.CollectError, s.AfterError,
 		s.RunningTime(now).Seconds(), s.EstimatedUSD(now),
 		s.Unsaved,
 	})
+}
+
+// UnmarshalJSON reads what MarshalJSON wrote, for showing a run from the history.
+// It does not restore Box, Opts, the running time or the estimate.
+func (s *Sandbox) UnmarshalJSON(data []byte) error {
+	var j sandboxJSON
+	if err := json.Unmarshal(data, &j); err != nil {
+		return err
+	}
+	*s = Sandbox{
+		Member: &fanout.Member{
+			Index: j.Index, Name: j.Name, SandboxID: j.SandboxID, Status: j.Status,
+			CreateError: j.CreateError, AfterError: j.AfterError, Unsaved: j.Unsaved,
+		},
+		PrepareError: j.PrepareError,
+		ExitCode:     j.ExitCode,
+		CommandError: j.CommandError,
+		DurationMS:   j.DurationMS,
+		Ran:          j.ExitCode != nil || j.DurationMS > 0,
+		ItemsDone:    j.ItemsDone,
+		ItemsFailed:  j.ItemsFailed,
+		Retired:      j.Retired,
+		Output:       j.Output,
+		CollectNote:  j.CollectNote,
+		CollectError: j.CollectError,
+	}
+	return nil
 }
 
 // Result is what a run did. Its JSON form is what `modalbox run --json`
@@ -83,6 +113,7 @@ type Result struct {
 	Retries        int               `json:"retries,omitempty"`
 	OutputPath     string            `json:"output_path"`
 	CollectDir     string            `json:"collect_dir,omitempty"`
+	LogDir         string            `json:"log_dir,omitempty"` // of the saved logs, if any
 	Inputs         []Input           `json:"inputs,omitempty"`
 	Tags           map[string]string `json:"tags"`
 	EstHourlyUSD   float64           `json:"est_hourly_usd"`
