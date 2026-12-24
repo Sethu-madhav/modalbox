@@ -441,9 +441,8 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 		execExitCode: 0,
 	}
 	cfg := &types.Config{
-		TailscaleDomain: "tail123.ts.net",
-		ProxyAddr:       "127.0.0.1:4321",
-		AppName:         "modalbox",
+		ProxyAddr: "127.0.0.1:4321",
+		AppName:   "modalbox",
 	}
 
 	const testPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey modalbox-test"
@@ -562,7 +561,7 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 		t.Fatalf("unmarshal create summary: %v", err)
 	}
 	// The box exposes no port, so there is no URL to offer.
-	if created.Name != "api" || created.Profile != types.ProfileDev || created.SSHHost != "modalbox-api" || created.ProxyURL != "" || created.PreviewURLs != nil {
+	if created.Name != "api" || created.Profile != types.ProfileDev || created.SSHHost != "modalbox-api" || created.TunnelURLs != nil {
 		t.Fatalf("unexpected created summary: %+v", created)
 	}
 	lc.mu.Lock()
@@ -1000,9 +999,8 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	store := newMemStore()
 	lc := &mockLifecycle{}
 	cfg := &types.Config{
-		TailscaleDomain: "tail99.ts.net",
-		ProxyAddr:       "127.0.0.1:4321",
-		AppName:         "modalbox",
+		ProxyAddr: "127.0.0.1:4321",
+		AppName:   "modalbox",
 	}
 	srv := NewServerWithOptions(store, lc, cfg, WithPublicKeyProvider(func(_ *types.Config) (string, error) {
 		return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey", nil
@@ -1028,13 +1026,13 @@ func TestMCPCreateVolumesPortsFromRepoAndPricing(t *testing.T) {
 	if !reflect.DeepEqual(summary.ExtraPorts, []int{3000, 8888, 3773}) {
 		t.Fatalf("ExtraPorts = %v, want [3000 8888 3773]", summary.ExtraPorts)
 	}
-	wantPreview := map[int]string{
-		3000: "https://mlbox-3000.tail99.ts.net",
-		3773: "https://mlbox-3773.tail99.ts.net",
-		8888: "https://mlbox-8888.tail99.ts.net",
+	wantTunnels := map[int]string{
+		3000: "https://mlbox-3000.modal.host",
+		3773: "https://mlbox-3773.modal.host",
+		8888: "https://mlbox-8888.modal.host",
 	}
-	if !reflect.DeepEqual(summary.PreviewURLs, wantPreview) {
-		t.Fatalf("PreviewURLs = %v, want %v", summary.PreviewURLs, wantPreview)
+	if !reflect.DeepEqual(summary.TunnelURLs, wantTunnels) {
+		t.Fatalf("TunnelURLs = %v, want %v", summary.TunnelURLs, wantTunnels)
 	}
 	wantVolumes := []types.VolumeMount{
 		{Name: "hf-cache", MountPath: "/home/dev/.cache/huggingface"},
@@ -1775,14 +1773,19 @@ func TestMCPListAndStatusWarnAboutSnapshots(t *testing.T) {
 }
 
 func TestSummarizeBoxURLs(t *testing.T) {
-	s := &Server{cfg: &types.Config{TailscaleDomain: "tail123.ts.net"}}
+	s := &Server{cfg: &types.Config{}}
 	got := s.summarizeBox(&types.Box{Name: "web", ExtraPorts: []int{3000}, TunnelURLs: map[int]string{3000: "https://t.example"}})
-	if got.ProxyURL != "" || got.PreviewURLs[3000] != "https://web-3000.tail123.ts.net" {
-		t.Errorf("box with --port 3000: proxy_url %q, preview_urls %v", got.ProxyURL, got.PreviewURLs)
+	if got.TunnelURLs[3000] != "https://t.example" {
+		t.Errorf("box with --port 3000: tunnel_urls %v", got.TunnelURLs)
 	}
-	// Boxes from older versions have a primary port, which the URL without a port goes to.
+	// Boxes from older versions have a primary port tunnel URL.
 	got = s.summarizeBox(&types.Box{Name: "old", EncryptedPort: 3773, TunnelURL: "https://t.example"})
-	if got.ProxyURL != "https://old.tail123.ts.net" {
-		t.Errorf("box from an older version: proxy_url %q", got.ProxyURL)
+	if got.TunnelURLs[3773] != "https://t.example" {
+		t.Errorf("box from an older version: tunnel_urls %v", got.TunnelURLs)
+	}
+	// Box with no ports has nil TunnelURLs.
+	got = s.summarizeBox(&types.Box{Name: "plain"})
+	if got.TunnelURLs != nil {
+		t.Errorf("plain box: tunnel_urls %v, want nil", got.TunnelURLs)
 	}
 }

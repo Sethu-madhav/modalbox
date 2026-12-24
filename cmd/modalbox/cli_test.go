@@ -41,7 +41,7 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 		"rm":        {"yes", "force"},
 		"snapshot":  {"name", "note"},
 		"setup":     {"uninstall", "dry-run", "config", "ssh-config"},
-		"serve":     {"addr", "tailscale", "install-launchd", "hub-token"},
+		"serve":     {"addr", "hub-token"},
 		"mcp":       nil,
 		"doctor":    nil,
 	}
@@ -77,6 +77,9 @@ func TestRootCommandStructureAndFlags(t *testing.T) {
 	}
 	if up, _, err := root.Find([]string{"up"}); err != nil || up.Flags().Lookup("t3") != nil {
 		t.Errorf("up must not have --t3 any more (err=%v)", err)
+	}
+	if serveCmd, _, err := root.Find([]string{"serve"}); err != nil || serveCmd.Flags().Lookup("tailscale") != nil || serveCmd.Flags().Lookup("install-launchd") != nil {
+		t.Errorf("serve must not have --tailscale or --install-launchd (err=%v)", err)
 	}
 
 	// Verify shorthand flags for ssh -A and pause -a.
@@ -219,14 +222,17 @@ func TestRenderBoxListTableAndJSON(t *testing.T) {
 	}
 	tableOut := tableBuf.String()
 	for _, want := range []string{
-		"NAME", "PROFILE", "GPU", "STATUS", "EST. RATE", "SSH HOST", "PROXY URL", "LAST ACTIVE",
-		"modalbox-api", "http://api.localhost:4321", "10m ago", "~$0.08/hr (up 10m)",
+		"NAME", "PROFILE", "GPU", "STATUS", "EST. RATE", "SSH HOST", "LAST ACTIVE",
+		"modalbox-api", "10m ago", "~$0.08/hr (up 10m)",
 		"train", "A10G", "paused", "$0/hr", "modalbox-train", "2h ago",
 		"Active spend: 1 running box(es), est. ~$0.08/hr (run 'modalbox pause --all' for $0/hr idle)",
 	} {
 		if !strings.Contains(tableOut, want) {
 			t.Errorf("table output missing %q\nOutput:\n%s", want, tableOut)
 		}
+	}
+	if strings.Contains(tableOut, "PROXY URL") || strings.Contains(tableOut, "localhost:4321") {
+		t.Errorf("table output must not include PROXY URL column:\n%s", tableOut)
 	}
 
 	// When all boxes are paused, no Active spend footer should be printed.
@@ -285,7 +291,7 @@ func TestRenderBoxStatusAndDoctorTable(t *testing.T) {
 	for _, want := range []string{
 		"Box:", "web", "sx-web", "modalbox-web",
 		"Volumes:      hf-cache:/cache",
-		"Ports:", "http://web-3000.localhost:4321", "http://web-8000.localhost:4321",
+		"Ports:", "3000", "8000", "modalbox tunnel web <port>",
 		"Repo:         https://github.com/example/repo.git",
 		"Recent Events:", "created", "profile=lite",
 	} {
@@ -297,7 +303,7 @@ func TestRenderBoxStatusAndDoctorTable(t *testing.T) {
 	var doctorBuf bytes.Buffer
 	err := renderDoctorTable(&doctorBuf, []doctorCheck{
 		{Name: "SSH / SFTP binaries", Status: severityPass, Detail: "ok"},
-		{Name: "Tailscale (optional)", Status: severityWarn, Detail: "not installed"},
+		{Name: "SSH config block", Status: severityWarn, Detail: "missing"},
 		{Name: "Modal credentials", Status: severityFail, Detail: "missing"},
 	})
 	if err != nil {
@@ -418,6 +424,8 @@ func TestDoctorReadOnlyAndHubConnectivity(t *testing.T) {
 			if !strings.Contains(c.Detail, "state.db not initialized yet") {
 				t.Errorf("Local state detail = %q, want mention of state.db not initialized yet", c.Detail)
 			}
+		case "Tailscale (optional)":
+			t.Errorf("unexpected Tailscale check in doctor output: %+v", c)
 		}
 	}
 	if !foundHub {
@@ -964,7 +972,7 @@ func TestResolveFromSourceAndUpFlags(t *testing.T) {
 		t.Errorf("expected --from + --image conflict error, got %v", err)
 	}
 
-	// renderUpSummary prints volumes, repo, and extra preview URLs.
+	// renderUpSummary prints volumes, repo, and exposed ports.
 	var sumBuf bytes.Buffer
 	renderUpSummary(&sumBuf, &types.Box{
 		Name:          "web",
@@ -980,9 +988,9 @@ func TestResolveFromSourceAndUpFlags(t *testing.T) {
 	for _, want := range []string{
 		"Volumes:     data:/data",
 		"Repo:        https://github.com/org/app.git",
-		"Previews:",
-		":3000 -> http://web-3000.localhost:4321",
-		":8000 -> http://web-8000.localhost:4321",
+		"Ports:",
+		":3000 (private: modalbox tunnel web 3000)",
+		":8000 (private: modalbox tunnel web 8000)",
 	} {
 		if !strings.Contains(sumBuf.String(), want) {
 			t.Errorf("up summary missing %q\nOutput:\n%s", want, sumBuf.String())

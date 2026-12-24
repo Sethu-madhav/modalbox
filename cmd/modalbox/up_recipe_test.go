@@ -435,3 +435,27 @@ func TestRecipeCommands(t *testing.T) {
 	}
 	var _ *cobra.Command = newRecipeCmd()
 }
+
+func TestRenderRecipeSummaryServiceOutput(t *testing.T) {
+	r := mustRecipe(t, testRecipe)
+	box := testBox()
+	box.ExtraPorts = []int{8188}
+
+	var buf bytes.Buffer
+	renderRecipeSummary(&buf, box, r, &types.Config{}, false)
+	out := buf.String()
+	if !strings.Contains(out, "Service:     demo on :8188 (private: modalbox tunnel b 8188)") {
+		t.Errorf("service line without tunnel URL:\n%s", out)
+	}
+	if strings.Contains(out, "localhost:4321") {
+		t.Errorf("service output must not contain proxy URL:\n%s", out)
+	}
+
+	box.TunnelURLs = map[int]string{8188: "https://b-8188.modal.host"}
+	buf.Reset()
+	renderRecipeSummary(&buf, box, r, &types.Config{}, false)
+	out = buf.String()
+	if !strings.Contains(out, "Service:     demo on :8188 -> https://b-8188.modal.host (private: modalbox tunnel b 8188)") {
+		t.Errorf("service line with tunnel URL:\n%s", out)
+	}
+}

@@ -3,16 +3,15 @@ package main
 import (
 	"fmt"
 
-	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
 const (
 	// publicTunnelNote is true because modalbox sets no InboundCIDRAllowlist and
 	// puts nothing in front of the port inside the box.
-	publicTunnelNote = "Each exposed port gets a public Modal tunnel URL: anyone who has the URL can reach the port, and modalbox does not ask them to log in."
-	proxyURLNote     = "Proxy URLs work while `modalbox serve` runs; from other machines they need the hub token."
-	publicPortHelp   = "Each gets a public Modal tunnel URL: anyone who has it can reach the port without logging in to modalbox"
+	publicTunnelNote  = "Each exposed port gets a public Modal tunnel URL: anyone who has the URL can reach the port, and modalbox does not ask them to log in."
+	privateTunnelNote = "For private access without exposing a public URL, use `modalbox tunnel <box> <port>`."
+	publicPortHelp    = "Each gets a public Modal tunnel URL: anyone who has it can reach the port without logging in to modalbox. For private access, use 'modalbox tunnel <box> <port>'"
 )
 
 // Values of statusPortEntry.TunnelAccess.
@@ -24,18 +23,16 @@ const (
 // statusPortEntry is one exposed port in `modalbox status`.
 type statusPortEntry struct {
 	Port      int    `json:"port"`
-	ProxyURL  string `json:"proxy_url"`
 	TunnelURL string `json:"tunnel_url,omitempty"`
 	// TunnelAccess says who can use the tunnel URL: "public" is anyone who has it.
 	TunnelAccess string `json:"tunnel_access"`
 }
 
-func portEntries(box *types.Box, cfg *types.Config) []statusPortEntry {
+func portEntries(box *types.Box) []statusPortEntry {
 	var entries []statusPortEntry
 	for _, p := range box.AllPorts() {
 		entries = append(entries, statusPortEntry{
 			Port:         p,
-			ProxyURL:     proxy.BoxPortProxyURL(box.Name, p, cfg),
 			TunnelURL:    box.TunnelURLForPort(p),
 			TunnelAccess: tunnelAccess(box, p),
 		})
@@ -71,23 +68,7 @@ func portNotes(box *types.Box) []string {
 		notes = append(notes, fmt.Sprintf("The tunnel of port %d asks for the box's token.", box.EncryptedPort))
 	}
 	if len(notes) > 0 {
-		notes = append(notes, proxyURLNote)
+		notes = append(notes, fmt.Sprintf("For private access without exposing a public URL, use `modalbox tunnel %s <port>`.", box.Name))
 	}
 	return notes
-}
-
-// listProxyURL is the PROXY URL cell of `modalbox ls`.
-func listProxyURL(box *types.Box, cfg *types.Config) string {
-	if u := proxy.MainProxyURL(box, cfg); u != "" {
-		return u
-	}
-	ports := box.AllPorts()
-	if len(ports) == 0 {
-		return "-"
-	}
-	cell := proxy.BoxPortProxyURL(box.Name, ports[0], cfg)
-	if more := len(ports) - 1; more > 0 {
-		cell += fmt.Sprintf(" (+%d more)", more)
-	}
-	return cell
 }

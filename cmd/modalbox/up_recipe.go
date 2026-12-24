@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
-	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/recipe"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -93,14 +92,18 @@ func recipeSetupFailed(ctx context.Context, lc types.LifecycleClient, st types.S
 }
 
 // renderRecipeSummary prints what the recipe set up, after renderUpSummary.
-func renderRecipeSummary(out io.Writer, box *types.Box, r *recipe.Recipe, cfg *types.Config, skipSetup bool) {
+func renderRecipeSummary(out io.Writer, box *types.Box, r *recipe.Recipe, _ *types.Config, skipSetup bool) {
 	status := ""
 	if r.Status != "" {
 		status = " (" + r.Status + ")"
 	}
 	fmt.Fprintf(out, "\nRecipe:        %s%s\n", r.Name, status)
 	if r.Service != nil {
-		fmt.Fprintf(out, "  Service:     %s on :%d -> %s\n", r.Name, r.Service.Port, proxy.BoxPortProxyURL(box.Name, r.Service.Port, cfg))
+		if u := box.TunnelURLForPort(r.Service.Port); u != "" {
+			fmt.Fprintf(out, "  Service:     %s on :%d -> %s (private: modalbox tunnel %s %d)\n", r.Name, r.Service.Port, u, box.Name, r.Service.Port)
+		} else {
+			fmt.Fprintf(out, "  Service:     %s on :%d (private: modalbox tunnel %s %d)\n", r.Name, r.Service.Port, box.Name, r.Service.Port)
+		}
 		fmt.Fprintf(out, "  Service log: modalbox ssh %s -- tail -f %s\n", box.Name, recipe.ServiceLogPath(r.Name))
 		fmt.Fprintf(out, "  It starts again after every wake; to restart it: modalbox ssh %s -- sudo modalbox-init --bootstrap\n", box.Name)
 	}

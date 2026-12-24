@@ -14,7 +14,6 @@ import (
 
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
-	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -531,7 +530,7 @@ func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "modalbox_list",
-			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, preview URLs of exposed ports, and last active timestamp.",
+			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, exposed port tunnel URLs, and last active timestamp.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -772,9 +771,8 @@ type boxSummary struct {
 	GPU                string              `json:"gpu"`
 	Status             types.BoxStatus     `json:"status"`
 	SSHHost            string              `json:"ssh_host"`
-	ProxyURL           string              `json:"proxy_url,omitempty"`
 	ExtraPorts         []int               `json:"extra_ports,omitempty"`
-	PreviewURLs        map[int]string      `json:"preview_urls,omitempty"`
+	TunnelURLs         map[int]string      `json:"tunnel_urls,omitempty"`
 	Services           []string            `json:"services,omitempty"`
 	Volumes            []types.VolumeMount `json:"volumes,omitempty"`
 	RepoURL            string              `json:"repo_url,omitempty"`
@@ -796,16 +794,13 @@ func boxWarnings(b *types.Box) []string {
 }
 
 func (s *Server) summarizeBox(b *types.Box) boxSummary {
-	var previewURLs map[int]string
-	if len(b.ExtraPorts) > 0 {
-		previewURLs = make(map[int]string, len(b.ExtraPorts))
-		for _, p := range b.ExtraPorts {
-			if p > 0 {
-				previewURLs[p] = proxy.BoxPortProxyURL(b.Name, p, s.cfg)
+	var tunnelURLs map[int]string
+	for _, p := range b.AllPorts() {
+		if u := b.TunnelURLForPort(p); u != "" {
+			if tunnelURLs == nil {
+				tunnelURLs = make(map[int]string)
 			}
-		}
-		if len(previewURLs) == 0 {
-			previewURLs = nil
+			tunnelURLs[p] = u
 		}
 	}
 
@@ -817,9 +812,8 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 		GPU:                b.GPU,
 		Status:             b.Status,
 		SSHHost:            b.SSHHost(),
-		ProxyURL:           proxy.MainProxyURL(b, s.cfg),
 		ExtraPorts:         b.ExtraPorts,
-		PreviewURLs:        previewURLs,
+		TunnelURLs:         tunnelURLs,
 		Services:           b.Services,
 		Volumes:            b.Volumes,
 		RepoURL:            b.RepoURL,
@@ -1308,10 +1302,9 @@ type statusArgs struct {
 }
 
 type statusOutput struct {
-	Box      boxSummary     `json:"box"`
-	Events   []*types.Event `json:"events"`
-	SSHHost  string         `json:"ssh_host"`
-	ProxyURL string         `json:"proxy_url,omitempty"`
+	Box     boxSummary     `json:"box"`
+	Events  []*types.Event `json:"events"`
+	SSHHost string         `json:"ssh_host"`
 }
 
 func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
@@ -1372,10 +1365,9 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 	summary := s.summarizeBox(box)
 	summary.Warnings = append(summary.Warnings, types.SnapshotWarnings([]*types.Box{box}, snaps, time.Now())...)
 	return toolJSONResult(statusOutput{
-		Box:      summary,
-		Events:   events,
-		SSHHost:  summary.SSHHost,
-		ProxyURL: summary.ProxyURL,
+		Box:     summary,
+		Events:  events,
+		SSHHost: summary.SSHHost,
 	})
 }
 

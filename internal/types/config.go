@@ -12,16 +12,15 @@ import (
 
 // Config represents ~/.modalbox/config.toml.
 type Config struct {
-	HubURL          string `toml:"hub_url,omitempty" json:"hub_url,omitempty"`
-	HubToken        string `toml:"hub_token,omitempty" json:"hub_token,omitempty"`
-	TailscaleDomain string `toml:"tailscale_domain,omitempty" json:"tailscale_domain,omitempty"`
-	ProxyAddr       string `toml:"proxy_addr,omitempty" json:"proxy_addr,omitempty"`
-	SSHKeyPath      string `toml:"ssh_key_path,omitempty" json:"ssh_key_path,omitempty"`
-	AppName         string `toml:"app_name,omitempty" json:"app_name,omitempty"`
-	DefaultImage    string `toml:"default_image,omitempty" json:"default_image,omitempty"`
-	ModalProfile    string `toml:"modal_profile,omitempty" json:"modal_profile,omitempty"`
-	ModalEnv        string `toml:"modal_env,omitempty" json:"modal_env,omitempty"`
-	ForwardAgent    bool   `toml:"forward_agent,omitempty" json:"forward_agent,omitempty"`
+	HubURL       string `toml:"hub_url,omitempty" json:"hub_url,omitempty"`
+	HubToken     string `toml:"hub_token,omitempty" json:"hub_token,omitempty"`
+	ProxyAddr    string `toml:"proxy_addr,omitempty" json:"proxy_addr,omitempty"`
+	SSHKeyPath   string `toml:"ssh_key_path,omitempty" json:"ssh_key_path,omitempty"`
+	AppName      string `toml:"app_name,omitempty" json:"app_name,omitempty"`
+	DefaultImage string `toml:"default_image,omitempty" json:"default_image,omitempty"`
+	ModalProfile string `toml:"modal_profile,omitempty" json:"modal_profile,omitempty"`
+	ModalEnv     string `toml:"modal_env,omitempty" json:"modal_env,omitempty"`
+	ForwardAgent bool   `toml:"forward_agent,omitempty" json:"forward_agent,omitempty"`
 }
 
 // StateDir returns the modalbox local state directory.
@@ -86,7 +85,7 @@ func DefaultKeyPath() (string, error) {
 }
 
 // LoadConfig reads config.toml (if it exists) and applies environment variable overrides
-// (MODALBOX_HUB, MODALBOX_HUB_TOKEN, MODALBOX_TAILSCALE_DOMAIN, MODALBOX_PROXY_ADDR).
+// (MODALBOX_HUB, MODALBOX_HUB_TOKEN, MODALBOX_PROXY_ADDR).
 func LoadConfig() (*Config, error) {
 	path, err := ConfigPath()
 	if err != nil {
@@ -125,9 +124,6 @@ func LoadConfigFromPath(path string) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("MODALBOX_HUB_TOKEN")); v != "" {
 		cfg.HubToken = v
-	}
-	if v := strings.TrimSpace(os.Getenv("MODALBOX_TAILSCALE_DOMAIN")); v != "" {
-		cfg.TailscaleDomain = v
 	}
 	if v := strings.TrimSpace(os.Getenv("MODALBOX_PROXY_ADDR")); v != "" {
 		cfg.ProxyAddr = v

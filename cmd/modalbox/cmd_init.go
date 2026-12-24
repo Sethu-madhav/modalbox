@@ -151,7 +151,7 @@ func newInitCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&hubURL, "hub", "", "Remote modalbox serve hub URL (e.g. https://mac-mini.tailnet.ts.net)")
+	cmd.Flags().StringVar(&hubURL, "hub", "", "Remote modalbox serve hub URL (e.g. https://hub.example.com or http://192.168.1.10:4321)")
 	cmd.Flags().StringVar(&hubToken, "hub-token", "", "Bearer token for authenticating against the hub API")
 	cmd.Flags().StringVar(&sshConfigPath, "ssh-config", "", "Path to SSH config file (default ~/.ssh/config)")
 	cmd.Flags().BoolVar(&forwardAgent, "forward-agent", false, "Enable OpenSSH ForwardAgent yes in the managed modalbox SSH config block")
