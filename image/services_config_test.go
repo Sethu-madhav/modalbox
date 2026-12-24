@@ -330,6 +330,20 @@ func TestInitScriptStopsWhatAServiceStartsMeanwhile(t *testing.T) {
 	b.eventually(t, "the service and what it started have stopped", func() bool { return !b.serviceRuns() })
 }
 
+// A service that TERM does not end can start another process until it is killed.
+func TestInitScriptStopsWhatAServiceStartsAfterTerm(t *testing.T) {
+	b := newInitBox(t)
+	b.write(t, "etc/modalbox/config.env", recordedService)
+	b.write(t, "usr/local/lib/modalbox/services/comfyui.sh", "#!/usr/bin/env bash\n"+
+		"trap '/bin/sleep 600 & echo $! > "+b.dir+"/service.pid; touch "+b.dir+"/late' TERM\n"+
+		"echo $$ > "+b.dir+"/service.pid\nwhile :; do /bin/sleep 0.05; done\n")
+	b.boot(t)
+	b.eventually(t, "the service runs", b.serviceRuns)
+	b.bootstrap(t, "MODALBOX_AUTH_TOKEN=new", "MODALBOX_SERVICES=,")
+	b.eventually(t, "the service has started another process", func() bool { return b.exists("late") })
+	b.eventually(t, "the service and what it started have stopped", func() bool { return !b.serviceRuns() })
+}
+
 func TestInitScriptStopsServicesOnTerm(t *testing.T) {
 	b := newInitBox(t)
 	b.write(t, "etc/modalbox/config.env", recordedService)

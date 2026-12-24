@@ -395,9 +395,6 @@ func (r *runner) printPlan(names []string, first types.CreateOpts, hourly float6
 	for _, n := range types.GPUNotes(first.GPU) {
 		console.Progressf("Note: %s.", n)
 	}
-	if first.Profile == types.ProfileGPU {
-		console.Progressf("Note: gpu sandboxes have a %s idle timeout. In one test a running command kept the sandbox alive past it, but Modal does not document this; if a long command is cut off early, this is the first suspect.", shortDuration(time.Duration(first.IdleSecs)*time.Second))
-	}
 }
 
 // shortDuration drops zero minutes and seconds: "10m", not "10m0s".

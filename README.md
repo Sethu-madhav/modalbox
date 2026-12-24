@@ -180,7 +180,7 @@ On 2026-12-24 the `lite`, `dev` (VM and gVisor) and `gpu` (T4) images were built
 
 - **The built-in recipes** and the images they build.
 - **`reap --yes`, `snapshot prune --delete`, the MCP run tools, and runs with many sandboxes** have unit tests with fakes but have not run against Modal.
-- **Idle timeout during a long command.** GPU boxes have an idle timeout of 5 to 10 minutes. In one test, a T4 sandbox with a 5-minute timeout ran a silent 7.5-minute command to its end, so a running command seems to count as activity. Modal doesn't document this, and `dev` and `lite` boxes were not tested. Try one job of your real length before you start many.
+- **Idle timeout during a long command.** GPU boxes have an idle timeout of 5 to 10 minutes. [Modal's documentation](https://modal.com/docs/guide/sandbox-lifecycle) says a sandbox is active while a command started with `exec` runs, which is how modalbox starts yours. One T4 sandbox with a 5-minute timeout did run a silent 7.5-minute command to its end. Work that you leave in the background after the command has ended does not count. `dev` and `lite` boxes were not tested.
 - **Snapshots of large disks.** modalbox allows 20 minutes for a snapshot. How long a box with many gigabytes installed takes has not been measured. Keep model weights on a Volume.
 - **Expired images.** How Modal reports a snapshot that has expired, as opposed to one that was deleted, has not been observed.
 
