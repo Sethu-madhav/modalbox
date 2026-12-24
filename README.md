@@ -92,7 +92,7 @@ modalbox run show <run id> --logs            # progress lines, then the output o
 modalbox run show <run id> --item 3          # one item, all attempts; --sandbox NAME in runs without items
 ```
 
-Both commands read local state and need no Modal credentials. A run is on record from the moment its sandboxes are about to be created, and each item is saved as it finishes, so the history also shows how far an interrupted run got. If modalbox was killed, its run stays `running`, and `run show` lists the sandboxes that are still in `modalbox ls`. An item whose output couldn't be copied counts as failed.
+Both commands read local state and need no Modal credentials. A run is on record from the moment its sandboxes are about to be created, and each item is saved as it finishes, so the history also shows how far an interrupted run got. If modalbox was killed, its run stays `running`, and `run show` lists the sandboxes that are still in `modalbox ls`, replacements included. If a sandbox was lost, `run show` says why and what replaced it, and the log of its command ends with the reason. An item whose output couldn't be copied counts as failed.
 
 The logs are in `~/.modalbox/runs/<run id>/`, readable only by you. **Commands, items and output are saved as they are, so a secret in one of them is saved too.** Of `--env-file`, only the path is recorded. modalbox never deletes logs; you can remove a run's directory yourself, and `run show` then works without `--logs`.
 

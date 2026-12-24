@@ -1,11 +1,13 @@
 package batch
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/Sethu-madhav/modalbox/internal/fanout"
@@ -204,15 +206,56 @@ func (l *logFile) Close() error {
 	return l.err
 }
 
-// SandboxNames returns the names of the sandboxes of a run on record.
+// SandboxNames returns the names of the sandboxes of a run on record, each
+// replacement after the one it replaced. Until the run has a result, only the
+// replacements whose command has a log are known; see PossibleSandboxNames.
 func SandboxNames(run *types.RunRecord) []string {
+	var res struct {
+		Sandboxes []struct {
+			Name string `json:"name"`
+		} `json:"sandboxes"`
+	}
+	if json.Unmarshal([]byte(run.ResultJSON), &res) == nil && len(res.Sandboxes) > 0 {
+		names := make([]string, len(res.Sandboxes))
+		for i, s := range res.Sandboxes {
+			names[i] = s.Name
+		}
+		return names
+	}
+	var names []string
+	for _, slot := range possibleNames(run) {
+		names = append(names, slot[0])
+		for _, name := range slot[1:] {
+			if run.LogDir == "" {
+				break
+			}
+			if _, err := os.Stat(filepath.Join(run.LogDir, filepath.FromSlash(SandboxLogFile(name)))); err == nil {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+// PossibleSandboxNames returns the names of all sandboxes that a run on record can
+// have created, also of replacements that it may never have needed.
+func PossibleSandboxNames(run *types.RunRecord) []string {
+	return slices.Concat(possibleNames(run)...)
+}
+
+// possibleNames has, for each sandbox that the run was to create, its name and
+// those of its replacements.
+func possibleNames(run *types.RunRecord) [][]string {
 	base := DefaultBaseName
 	if run.Spec != nil && run.Spec.BaseName != "" {
 		base = run.Spec.BaseName
 	}
-	names := make([]string, run.SandboxesCount)
-	for i := range names {
-		names[i] = sandboxName(base, run.ID, i)
+	slots := make([][]string, run.SandboxesCount)
+	for i := range slots {
+		slots[i] = []string{sandboxName(base, run.ID, i)}
+		for n := 1; n <= MaxReplacementsPerSlot; n++ {
+			slots[i] = append(slots[i], replacementName(base, run.ID, i, n))
+		}
 	}
-	return names
+	return slots
 }

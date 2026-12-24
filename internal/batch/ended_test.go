@@ -147,6 +147,7 @@ func (f *lostFake) ExecStream(ctx context.Context, b *types.Box, argv []string, 
 		f.mu.Lock()
 		f.envs = append(f.envs, o.Env)
 		f.mu.Unlock()
+		pipes.Stdout = io.NopCloser(strings.NewReader("output from " + b.Name + "\n"))
 		pipes.WaitContextFunc = func(ctx context.Context) (int, error) {
 			if f.command == nil {
 				return 0, nil
