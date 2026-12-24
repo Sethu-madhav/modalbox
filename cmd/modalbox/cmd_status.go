@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/proxy"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -99,7 +100,7 @@ func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, cfg *ty
 	if events == nil {
 		events = []*types.Event{}
 	}
-	proxyURL := mainProxyURL(box, cfg)
+	proxyURL := proxy.MainProxyURL(box, cfg)
 	ports := portEntries(box, cfg)
 
 	if asJSON {

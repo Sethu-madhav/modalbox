@@ -76,18 +76,9 @@ func portNotes(box *types.Box) []string {
 	return notes
 }
 
-// mainProxyURL is the proxy URL without a port, or "" if the box has no primary
-// port for it to go to. Only boxes from older versions have one.
-func mainProxyURL(box *types.Box, cfg *types.Config) string {
-	if box.EncryptedPort <= 0 && box.TunnelURL == "" {
-		return ""
-	}
-	return proxy.BoxProxyURL(box.Name, cfg)
-}
-
 // listProxyURL is the PROXY URL cell of `modalbox ls`.
 func listProxyURL(box *types.Box, cfg *types.Config) string {
-	if u := mainProxyURL(box, cfg); u != "" {
+	if u := proxy.MainProxyURL(box, cfg); u != "" {
 		return u
 	}
 	ports := box.AllPorts()

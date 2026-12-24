@@ -567,7 +567,8 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 	if err := json.Unmarshal([]byte(tr.Content[0].Text), &created); err != nil {
 		t.Fatalf("unmarshal create summary: %v", err)
 	}
-	if created.Name != "api" || created.Profile != types.ProfileDev || created.SSHHost != "modalbox-api" || created.ProxyURL != "https://api.tail123.ts.net" {
+	// The box exposes no port, so there is no URL to offer.
+	if created.Name != "api" || created.Profile != types.ProfileDev || created.SSHHost != "modalbox-api" || created.ProxyURL != "" || created.PreviewURLs != nil {
 		t.Fatalf("unexpected created summary: %+v", created)
 	}
 	lc.mu.Lock()
@@ -598,7 +599,7 @@ func TestMCPStdioFullLifecycleAndAllSixTools(t *testing.T) {
 	if len(listed) != 1 {
 		t.Fatalf("expected 1 listed box, got %d", len(listed))
 	}
-	for _, field := range []string{"name", "profile", "gpu", "status", "ssh_host", "proxy_url", "estimated_hourly_usd", "last_active_at"} {
+	for _, field := range []string{"name", "profile", "gpu", "status", "ssh_host", "estimated_hourly_usd", "last_active_at"} {
 		if _, ok := listed[0][field]; !ok {
 			t.Errorf("modalbox_list item missing required field %q: %+v", field, listed[0])
 		}
@@ -1882,5 +1883,18 @@ func TestMCPListAndStatusWarnAboutSnapshots(t *testing.T) {
 	}
 	if text := srv.callTool(ctx, "modalbox_status", json.RawMessage(`{"name":"running"}`)).Content[0].Text; !strings.Contains(text, "its pause snapshot im-exit expires on") {
 		t.Errorf("status after refresh: %s", text)
+	}
+}
+
+func TestSummarizeBoxURLs(t *testing.T) {
+	s := &Server{cfg: &types.Config{TailscaleDomain: "tail123.ts.net"}}
+	got := s.summarizeBox(&types.Box{Name: "web", ExtraPorts: []int{3000}, TunnelURLs: map[int]string{3000: "https://t.example"}})
+	if got.ProxyURL != "" || got.PreviewURLs[3000] != "https://web-3000.tail123.ts.net" {
+		t.Errorf("box with --port 3000: proxy_url %q, preview_urls %v", got.ProxyURL, got.PreviewURLs)
+	}
+	// Boxes from older versions have a primary port, which the URL without a port goes to.
+	got = s.summarizeBox(&types.Box{Name: "old", EncryptedPort: 3773, TunnelURL: "https://t.example"})
+	if got.ProxyURL != "https://old.tail123.ts.net" {
+		t.Errorf("box from an older version: proxy_url %q", got.ProxyURL)
 	}
 }

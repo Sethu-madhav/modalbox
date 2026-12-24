@@ -267,6 +267,15 @@ func BoxProxyURL(boxName string, cfg *types.Config) string {
 	return fmt.Sprintf("http://%s.localhost:%s", name, port)
 }
 
+// MainProxyURL is BoxProxyURL if box has a primary port for it to go to, and ""
+// otherwise. Only boxes from older versions have one.
+func MainProxyURL(box *types.Box, cfg *types.Config) string {
+	if box.EncryptedPort <= 0 && box.TunnelURL == "" {
+		return ""
+	}
+	return BoxProxyURL(box.Name, cfg)
+}
+
 // BoxPortProxyURL returns the user-facing proxy URL for a specific encrypted port on boxName.
 // When port <= 0, it delegates to BoxProxyURL.
 // Otherwise it returns https://<box>-<port>.<tailscale_domain> when TailscaleDomain is configured,

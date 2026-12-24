@@ -288,7 +288,7 @@ func renderUpSummary(out io.Writer, box *types.Box, cfg *types.Config) {
 	}
 	fmt.Fprintf(out, "  SSH host:    %s\n", box.SSHHost())
 	if box.TunnelURL != "" {
-		fmt.Fprintf(out, "  HTTPS/WSS:   %s\n", mainProxyURL(box, cfg))
+		fmt.Fprintf(out, "  HTTPS/WSS:   %s\n", proxy.MainProxyURL(box, cfg))
 		fmt.Fprintf(out, "  Tunnel URL:  %s\n", box.TunnelURL)
 	}
 	if len(box.ExtraPorts) > 0 {

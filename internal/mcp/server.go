@@ -505,7 +505,7 @@ func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "modalbox_list",
-			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, proxy URL, and last active timestamp.",
+			Description: "List all modalbox devboxes including profile, GPU, status, SSH host, preview URLs of exposed ports, and last active timestamp.",
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -553,7 +553,7 @@ func toolDefinitions() []toolDefinition {
 					"ports": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
-						"description": "Optional extra encrypted preview ports to expose (1-65535, e.g. [3000, 8000]).",
+						"description": "Optional ports to expose (1-65535, e.g. [3000, 8000]). Each gets a public Modal tunnel URL that anyone who has it can use without logging in, so expose only what may be public. SSH and modalbox_exec need no port.",
 					},
 					"from": map[string]any{
 						"type":        "string",
@@ -739,7 +739,7 @@ type boxSummary struct {
 	GPU                string              `json:"gpu"`
 	Status             types.BoxStatus     `json:"status"`
 	SSHHost            string              `json:"ssh_host"`
-	ProxyURL           string              `json:"proxy_url"`
+	ProxyURL           string              `json:"proxy_url,omitempty"`
 	ExtraPorts         []int               `json:"extra_ports,omitempty"`
 	PreviewURLs        map[int]string      `json:"preview_urls,omitempty"`
 	Services           []string            `json:"services,omitempty"`
@@ -784,7 +784,7 @@ func (s *Server) summarizeBox(b *types.Box) boxSummary {
 		GPU:                b.GPU,
 		Status:             b.Status,
 		SSHHost:            b.SSHHost(),
-		ProxyURL:           proxy.BoxProxyURL(b.Name, s.cfg),
+		ProxyURL:           proxy.MainProxyURL(b, s.cfg),
 		ExtraPorts:         b.ExtraPorts,
 		PreviewURLs:        previewURLs,
 		Services:           b.Services,
@@ -1275,7 +1275,7 @@ type statusOutput struct {
 	Box      boxSummary     `json:"box"`
 	Events   []*types.Event `json:"events"`
 	SSHHost  string         `json:"ssh_host"`
-	ProxyURL string         `json:"proxy_url"`
+	ProxyURL string         `json:"proxy_url,omitempty"`
 }
 
 func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCallResult {

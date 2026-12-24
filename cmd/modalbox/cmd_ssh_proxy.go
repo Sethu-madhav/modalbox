@@ -30,7 +30,7 @@ func newSSHProxyCmd() *cobra.Command {
 			ctx := cmd.Context()
 			host := args[0]
 
-			// Opt-in phase tracing for `modalbox bench`. OpenSSH SIGHUPs its
+			// Opt-in phase tracing for `modalbox-bench`. OpenSSH SIGHUPs its
 			// ProxyCommand when the client exits, so the trace is flushed at the
 			// first remote byte; the deferred flush only covers paths that never
 			// get there. Trace errors are ignored and nothing touches stdout/stderr.
