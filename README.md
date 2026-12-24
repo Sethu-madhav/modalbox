@@ -109,7 +109,7 @@ modalbox run --recipe blender -n 4 --input ./scene.blend:/home/dev/batch-in/scen
 modalbox up studio --recipe comfyui          # the same kind of recipe as an interactive box
 ```
 
-The first `run` of a recipe on a machine creates one extra billed sandbox, runs the setup in it, saves a snapshot and removes it. It prints the licence and the maximum cost of the setup time first. Later runs start from the snapshot until you change something that shapes it. `modalbox recipe prepare` does only this step. If another process on the machine is already preparing the same recipe, the second one stops with an error instead of paying for it again.
+The first `run` of a recipe on a machine creates one extra billed sandbox, runs the setup in it, saves a snapshot and removes it. It prints the licence and the maximum cost of the setup time first. Later runs start from the snapshot until you change something that shapes it: the image, setup, `env`, Volumes or Secrets. A run doesn't start the recipe's service and opens only the ports you give with `--port`. `modalbox recipe prepare` does only this step. If another process on the machine is already preparing the same recipe, the second one stops with an error instead of paying for it again.
 
 **All four built-in recipes are `untested`:** they were written from upstream documentation and have not been brought up on Modal.
 
@@ -120,7 +120,7 @@ The first `run` of a recipe on a machine creates one extra billed sandbox, runs 
 | `trellis` | A100, H100 | **Treat as non-commercial.** The TRELLIS.2 code and weights are MIT, but it loads nvdiffrast, nvdiffrec and RMBG-2.0, which are non-commercial. Needs a Modal secret `huggingface-secret` with an `HF_TOKEN` that has been granted access to two gated models (DINOv3 and RMBG-2.0). |
 | `hunyuan3d` | A100, H100 | **Tencent's licence does not apply in the EU, the UK or South Korea, so use there is unlicensed.** It also requires a separate licence above 1 million monthly active users and forbids using outputs to improve other AI models. |
 
-`modalbox recipe ls` prints each recipe's `licence` field in full. It is a summary, so read the upstream licences before you rely on it. To write your own recipe, save the output of `modalbox recipe show NAME` as `./name.toml`, edit it, and run `modalbox recipe check ./name.toml`.
+`modalbox recipe ls` prints each recipe's `licence` field in full. It is a summary, so read the upstream licences before you rely on it. To write your own recipe, save the output of `modalbox recipe show NAME` as `./name.toml`, edit it, and run `modalbox recipe check ./name.toml`. Your own recipes don't need a `description`, `status`, `status_note` or `licence`.
 
 ## Snapshots
 
@@ -226,11 +226,11 @@ ssh modalbox-dev1 -- codex app-server
 modalbox fork dev1 -n 5 --collect ./forks --timeout 45m -- claude -p "fix the flaky test in pkg/queue"
 ```
 
-This snapshots `dev1` once, starts `dev1-f1` to `dev1-f5` from it, and runs the command in each clone's repo checkout. Each clone's changes are saved as `./forks/<clone>.patch`, and the clones are then paused. Apply one with `git apply`, or open the clone with `modalbox ssh dev1-f3`.
+This snapshots `dev1` once, starts `dev1-f1` to `dev1-f5` from it, and runs the command in each clone's repo checkout. Each clone's changes are saved as `./forks/<run id>/<clone>.patch`, and the clone is paused as soon as that is done, without waiting for the others. Apply one with `git apply`, or open the clone with `modalbox ssh dev1-f3`.
 
-- The patch holds commits, edits and new untracked files made by the command. Ignored files, and uncommitted work that `dev1` already had, are left out. If a patch can't be copied, its clone is paused even with `--after rm`.
+- The patch holds commits, edits and new untracked files made by the command. Ignored files, and uncommitted work that `dev1` already had, are left out. An existing patch is never replaced. If a patch can't be copied, its clone is paused even with `--after rm`. **Outside a git repository there is no patch to collect**, and `--after rm` then removes the clone with its changes.
 - `--after pause|keep|rm` decides what happens to the clones. The default is `pause` with a command and `keep` without one. `-n` is 1 to 16, default 2.
-- Clones inherit the source's profile, GPU, ports, secrets, Volumes and tags. The command sees `MODALBOX_FORK_INDEX`, `_COUNT`, `_NAME` and `_SOURCE`.
+- Clones inherit the source's profile, GPU, exposed ports, secrets, Volumes and tags. The command sees `MODALBOX_FORK_INDEX` (1 to `_COUNT`, whatever the number in the clone's name), `_COUNT`, `_NAME` and `_SOURCE`.
 - Wake a paused persistent `dev` or `lite` box before you fork it.
 
 ## MCP server

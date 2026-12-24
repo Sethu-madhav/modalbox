@@ -145,6 +145,7 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 - `ExecCapture` and `ExecWithStdin` fail if stdout broke off, unless the writer is `io.Discard`. `StreamCommand`, which is for live output, only prints a note.
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
+- `run` and `fork` both copy through a `Collector` in `internal/batch/collect.go`, into `<dir>/<run id>`. A patch gets its final name with a hard link, not a rename, because a rename replaces an existing file without an error, on Windows too. On a disk without links it is copied into a file that must be new.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
 - `RetryTransfer` tries three times. Wrap an error in `fanout.Permanent` if another try can't help, such as a full local disk.
 - If the copy still fails, set `Unsaved` on the sandbox. `AfterUnsaved` then turns `rm` into `pause`, and the sandbox takes no more items, because the next one would empty the output directory. If there is no output directory, `Unsaved` stays unset and `--after` applies as usual.

@@ -255,7 +255,7 @@ func TestFallbackInitScriptNoDefault3773AndGeneratesHostKeys(t *testing.T) {
 func TestBuildImageSpecPrefersImageBuild(t *testing.T) {
 	opts := types.CreateOpts{Image: "ghcr.io/org/dev:latest", ImageBuild: types.ImageBuild{Commands: []string{"RUN true"}}}
 	spec := buildImageSpec(opts)
-	if spec.RegistryTag != defaultBaseRegistryImage || len(spec.DockerfileCommands) != 0 || len(spec.Layers) != 4 {
+	if spec.RegistryTag != defaultBaseRegistryImage || len(spec.Layers) != 4 {
 		t.Fatalf("spec = %+v, want default base with 4 layers", spec)
 	}
 	opts.ImageBuild.Base = "nvidia/cuda:12.4.1-devel-ubuntu22.04"
@@ -266,16 +266,16 @@ func TestBuildImageSpecPrefersImageBuild(t *testing.T) {
 	if spec := buildImageSpec(types.CreateOpts{Image: "im-abc"}); spec.ImageID != "im-abc" || len(spec.Layers) != 0 {
 		t.Fatalf("im- spec = %+v", spec)
 	}
-	if spec := buildImageSpec(types.CreateOpts{Image: "ghcr.io/org/dev:latest"}); spec.RegistryTag != "ghcr.io/org/dev:latest" || len(spec.Layers) != 0 || len(spec.DockerfileCommands) != 0 {
+	if spec := buildImageSpec(types.CreateOpts{Image: "ghcr.io/org/dev:latest"}); spec.RegistryTag != "ghcr.io/org/dev:latest" || len(spec.Layers) != 0 {
 		t.Fatalf("registry spec = %+v", spec)
 	}
-	if spec := buildImageSpec(types.CreateOpts{Profile: types.ProfileDev, Runtime: types.RuntimeVM}); spec.RegistryTag != defaultBaseRegistryImage || len(spec.DockerfileCommands) != 0 || len(spec.Layers) != 3 {
+	if spec := buildImageSpec(types.CreateOpts{Profile: types.ProfileDev, Runtime: types.RuntimeVM}); spec.RegistryTag != defaultBaseRegistryImage || len(spec.Layers) != 3 {
 		t.Fatalf("dev vm spec = %+v, want 3 layers", spec)
 	}
-	if spec := buildImageSpec(types.CreateOpts{Profile: types.ProfileLite, Runtime: types.RuntimeGVisor}); spec.RegistryTag != defaultBaseRegistryImage || len(spec.DockerfileCommands) != 0 || len(spec.Layers) != 2 {
+	if spec := buildImageSpec(types.CreateOpts{Profile: types.ProfileLite, Runtime: types.RuntimeGVisor}); spec.RegistryTag != defaultBaseRegistryImage || len(spec.Layers) != 2 {
 		t.Fatalf("lite spec = %+v, want 2 layers", spec)
 	}
-	if spec := buildImageSpec(types.CreateOpts{Profile: types.ProfileGPU, Runtime: types.RuntimeGVisor}); spec.RegistryTag != defaultBaseRegistryImage || len(spec.DockerfileCommands) != 0 || len(spec.Layers) != 2 {
+	if spec := buildImageSpec(types.CreateOpts{Profile: types.ProfileGPU, Runtime: types.RuntimeGVisor}); spec.RegistryTag != defaultBaseRegistryImage || len(spec.Layers) != 2 {
 		t.Fatalf("gpu spec = %+v, want 2 layers", spec)
 	}
 }

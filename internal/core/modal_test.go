@@ -617,7 +617,7 @@ func TestModalClientImageConstructionVariants(t *testing.T) {
 	if fb.createReqs[0].Image.ImageID != "im-abc123" || fb.createReqs[0].Params.Runtime != modal.SandboxRuntimeGVisor {
 		t.Fatalf("image from ID req = %+v", fb.createReqs[0])
 	}
-	if fb.createReqs[1].Image.RegistryTag != "ghcr.io/org/dev:latest" || len(fb.createReqs[1].Image.DockerfileCommands) != 0 || len(fb.createReqs[1].Image.Layers) != 0 {
+	if fb.createReqs[1].Image.RegistryTag != "ghcr.io/org/dev:latest" || len(fb.createReqs[1].Image.Layers) != 0 {
 		t.Fatalf("image from registry req = %+v", fb.createReqs[1])
 	}
 }

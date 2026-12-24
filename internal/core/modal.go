@@ -53,11 +53,10 @@ type sandboxHandle interface {
 }
 
 type imageSpec struct {
-	ImageID            string
-	RegistryTag        string
-	DockerfileCommands []string
-	// Layers are further DockerfileCommands calls applied in order after
-	// DockerfileCommands; Modal builds and caches each call as its own layer.
+	ImageID     string
+	RegistryTag string
+	// Layers are DockerfileCommands calls on top of RegistryTag, in order. Modal
+	// builds and caches each call as its own layer.
 	Layers [][]string
 }
 
@@ -106,26 +105,17 @@ func (b *modalSDKBackend) CreateSandbox(ctx context.Context, req sandboxCreateRe
 		if err != nil {
 			return nil, fmt.Errorf("load modal image %q: %w", req.Image.ImageID, err)
 		}
-	case len(req.Image.DockerfileCommands) > 0 || len(req.Image.Layers) > 0:
-		baseTag := req.Image.RegistryTag
-		if baseTag == "" {
-			baseTag = defaultBaseRegistryImage
-		}
-		img = b.client.Images.FromRegistry(baseTag, nil)
-		if len(req.Image.DockerfileCommands) > 0 {
-			img = img.DockerfileCommands(req.Image.DockerfileCommands, nil)
-		}
-		for _, layer := range req.Image.Layers {
-			if len(layer) > 0 {
-				img = img.DockerfileCommands(layer, nil)
-			}
-		}
 	default:
 		baseTag := req.Image.RegistryTag
 		if baseTag == "" {
 			baseTag = defaultBaseRegistryImage
 		}
 		img = b.client.Images.FromRegistry(baseTag, nil)
+		for _, layer := range req.Image.Layers {
+			if len(layer) > 0 {
+				img = img.DockerfileCommands(layer, nil)
+			}
+		}
 	}
 
 	params := *req.Params
