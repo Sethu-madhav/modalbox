@@ -218,8 +218,8 @@ type forkRunner struct {
 // snapshot, optionally runs opts.Command in each as soon as it is ready,
 // collects git patches into <CollectDir>/<runID>/<clone>.patch when
 // CollectDir is set, and applies opts.After to each clone as soon as its work
-// ends. A clone whose finished changes could not be copied is paused instead
-// of removed.
+// ends. A clone whose finished changes could not be copied, or that has no git
+// repository to make a patch from, is paused instead of removed.
 //
 // The error is non-nil unless every create succeeded and every command exited
 // 0 (and collection / --after worked). The ForkResult is non-nil whenever the
@@ -428,7 +428,7 @@ func (f *forkRunner) work(ctx context.Context, c *ForkClone) {
 	stderrW := f.console.StderrWriter(c.Name)
 	// Until the changes are copied, the clone has the only copy of them.
 	hold := func() {
-		if f.collector != nil && c.BaseCommit != "" {
+		if f.collector != nil {
 			f.deps.Live.Hold(c.Name, fanout.NewUnsaved(c.Name, workdir))
 		}
 	}
@@ -450,12 +450,17 @@ func (f *forkRunner) work(ctx context.Context, c *ForkClone) {
 	if f.collector == nil || !started || fanout.IsInterrupted(err) {
 		return
 	}
+	hold() // also after a timeout
 	if c.BaseCommit == "" {
-		c.CollectNote = "not a git repository"
 		f.console.Progressf("[%s] %s is not a git repository; skipping --collect for this clone", c.Name, workdir)
+		if f.opts.After == fanout.AfterRm {
+			c.CollectError = workdir + " is not a git repository, so there is no patch of the changes"
+			f.keepUnsaved(ctx, c)
+		} else {
+			c.CollectNote = "not a git repository"
+		}
 		return
 	}
-	hold() // also after a timeout
 
 	// Diff against the work tree as it was when the command started, so the
 	// patch holds only what the command did. Uncommitted changes the source box
@@ -471,11 +476,17 @@ func (f *forkRunner) work(ctx context.Context, c *ForkClone) {
 	})
 	c.Patch, c.PatchStat, c.CollectNote, c.CollectError = cr.Path, cr.Stat, cr.Note, cr.Err
 	if cr.Unsaved {
-		c.Unsaved = fanout.NewUnsaved(c.Name, workdir)
-		_ = f.deps.Store.LogEvent(context.WithoutCancel(ctx), c.Name, types.EventError, fmt.Sprintf("changes in %s could not be copied: %s", workdir, c.CollectError))
+		f.keepUnsaved(ctx, c)
 	} else {
 		f.deps.Live.Release(c.Name)
 	}
+}
+
+// keepUnsaved records that the clone has the only copy of its changes, because
+// of c.CollectError.
+func (f *forkRunner) keepUnsaved(ctx context.Context, c *ForkClone) {
+	c.Unsaved = fanout.NewUnsaved(c.Name, c.Workdir)
+	_ = f.deps.Store.LogEvent(context.WithoutCancel(ctx), c.Name, types.EventError, fmt.Sprintf("changes in %s could not be copied: %s", c.Workdir, c.CollectError))
 }
 
 // forkPrepare resolves the clone's working directory and git base commit.

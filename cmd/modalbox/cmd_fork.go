@@ -86,7 +86,7 @@ func newForkCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.BaseName, "name", "", "Base name for clones (<base>-f<i>; defaults to the source box name)")
 	cmd.Flags().IntVar(&opts.Parallel, "parallel", batch.ForkDefaultParallel, "Maximum concurrent clone creates")
 	cmd.Flags().StringVar(&opts.CollectDir, "collect", "", "Write each clone's changes as DIR/<run id>/<clone>.patch (requires a command)")
-	cmd.Flags().StringVar(&opts.After, "after", "", "What to do with clones afterwards: pause, keep, or rm (default: pause with a command, keep without). A clone whose changes cannot be copied to --collect is paused instead of removed")
+	cmd.Flags().StringVar(&opts.After, "after", "", "What to do with clones afterwards: pause, keep, or rm (default: pause with a command, keep without). A clone whose changes cannot be copied to --collect, also because it has no git repository, is paused instead of removed")
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 0, "Per-clone time limit for the command, in whole seconds (e.g. 30m; default: none)")
 	cmd.Flags().StringArrayVar(&tagSpecs, "tag", nil, tagFlagHelp+". Overrides an inherited tag with the same key")
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the summary as JSON on stdout (live output and progress go to stderr)")

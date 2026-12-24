@@ -29,6 +29,7 @@ type forkFake struct {
 	paused     []string
 	terminated []string
 
+	noGit     bool // the clones' working directory is not in a git repository
 	snapshots int
 
 	onCreate  func(ctx context.Context, name string) error
@@ -81,6 +82,8 @@ func (f *forkFake) Terminate(_ context.Context, b *types.Box) error {
 
 func (f *forkFake) ExecStream(ctx context.Context, b *types.Box, argv []string, o *types.ExecOpts) (*types.ExecPipes, error) {
 	switch {
+	case slices.Contains(argv, "modalbox-fork-prepare") && f.noGit:
+		return execResult(strings.NewReader("workdir=/home/dev/workspace\ndone=1\n")), nil
 	case slices.Contains(argv, "modalbox-fork-prepare"):
 		return execResult(strings.NewReader("workdir=/home/dev/workspace/app\nbase=abc\ntree=def\ndone=1\n")), nil
 	case slices.Contains(argv, "modalbox-fork-collect"):
@@ -334,6 +337,54 @@ func TestForkKeepsACloneWhoseChangesWereNotCopied(t *testing.T) {
 				t.Errorf("an incomplete patch was saved: %v", entries)
 			}
 		})
+	}
+}
+
+// Without a git repository there is no patch, so removing the clone would lose
+// everything its command did.
+func TestForkKeepsACloneWithoutAGitRepository(t *testing.T) {
+	for after, want := range map[string]struct{ ended, status string }{
+		fanout.AfterRm:    {"[dev1-f1] []", fanout.StatePaused},
+		fanout.AfterPause: {"[dev1-f1] []", fanout.StatePaused},
+		fanout.AfterKeep:  {"[] []", fanout.StateRunning},
+	} {
+		t.Run(after, func(t *testing.T) {
+			lc := &forkFake{noGit: true}
+			opts := forkOpts(1, t.TempDir())
+			opts.After = after
+			res, err := Fork(context.Background(), forkDeps(forkStore(t, "dev1"), lc, "r1"), opts)
+			if got := fmt.Sprint(lc.paused, lc.terminated); got != want.ended {
+				t.Errorf("paused and terminated: %s, want %s", got, want.ended)
+			}
+			c := res.Clones[0]
+			if c.Status != want.status {
+				t.Errorf("status = %s", c.Status)
+			}
+			if after != fanout.AfterRm { // what the user asked for, so no problem
+				if err != nil || !strings.Contains(c.CollectNote, "not a git repository") {
+					t.Errorf("err = %v, note = %q", err, c.CollectNote)
+				}
+				return
+			}
+			for _, part := range []string{"/home/dev/workspace is not a git repository", "the output was not copied and exists only in this sandbox", "paused"} {
+				if err == nil || !strings.Contains(err.Error(), part) {
+					t.Errorf("error lacks %q: %v", part, err)
+				}
+			}
+			if c.Unsaved == nil || !strings.Contains(c.Unsaved.CopyCommand, "/home/dev/workspace") {
+				t.Errorf("unsaved = %+v", c.Unsaved)
+			}
+		})
+	}
+}
+
+// Without a command that ran there is nothing to lose.
+func TestForkRemovesACloneWithoutGitWhoseCommandDidNotStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	lc := &forkFake{noGit: true, onCreate: func(context.Context, string) error { cancel(); return nil }}
+	_, _ = Fork(ctx, forkDeps(forkStore(t, "dev1"), lc, "r1"), forkOpts(1, t.TempDir()))
+	if fmt.Sprint(lc.paused, lc.terminated) != "[] [dev1-f1]" {
+		t.Errorf("paused %v, terminated %v", lc.paused, lc.terminated)
 	}
 }
 

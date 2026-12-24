@@ -163,6 +163,7 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
 - `run` and `fork` both copy through a `Collector` in `internal/batch/collect.go`, into `<dir>/<run id>`. A patch gets its final name with a hard link, not a rename, because a rename replaces an existing file without an error, on Windows too. On a disk without links it is copied into a file that must be new.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
+- A clone whose working directory isn't in a git repository has no patch. With `--collect` and `--after rm` it counts as a failed copy, so it is paused.
 - `RetryTransfer` tries three times. Wrap an error in `fanout.Permanent` if another try can't help, such as a full local disk.
 - The `--collect` directory is created before anything is billed, so that a wrong path costs nothing. It is removed again if the run or fork ends before its sandboxes.
 - The output directory is emptied before each item, so it must not overlap `MODALBOX_INPUT` or contain an input. `Options.normalizePaths` and the recipe's validation check this.

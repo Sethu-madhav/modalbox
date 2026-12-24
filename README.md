@@ -230,7 +230,7 @@ modalbox fork dev1 -n 5 --collect ./forks --timeout 45m -- claude -p "fix the fl
 
 This snapshots `dev1` once, starts `dev1-f1` to `dev1-f5` from it, and runs the command in each clone's repo checkout. Each clone's changes are saved as `./forks/<run id>/<clone>.patch`, and the clone is paused as soon as that is done, without waiting for the others. Apply one with `git apply`, or open the clone with `modalbox ssh dev1-f3`.
 
-- The patch holds commits, edits and new untracked files made by the command. Ignored files, and uncommitted work that `dev1` already had, are left out. An existing patch is never replaced. If a patch can't be copied, its clone is paused even with `--after rm`. **Outside a git repository there is no patch to collect**, and `--after rm` then removes the clone with its changes.
+- The patch holds commits, edits and new untracked files made by the command. Ignored files, and uncommitted work that `dev1` already had, are left out. An existing patch is never replaced. If a patch can't be copied, its clone is paused even with `--after rm`. That includes a clone whose working directory isn't in a git repository, because there is no patch to make from it. The summary says why, and how to copy the files or discard them, and `fork` exits with an error.
 - `--after pause|keep|rm` decides what happens to the clones. The default is `pause` with a command and `keep` without one. `-n` is 1 to 16, default 2.
 - Clones inherit the source's profile, GPU, exposed ports, secrets, Volumes and tags. The command sees `MODALBOX_FORK_INDEX` (1 to `_COUNT`, whatever the number in the clone's name), `_COUNT`, `_NAME` and `_SOURCE`.
 - Wake a paused persistent `dev` or `lite` box before you fork it.
