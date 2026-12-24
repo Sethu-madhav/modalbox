@@ -683,11 +683,23 @@ func TestRunCollectSkipsEscapingLinks(t *testing.T) {
 // out to be broken before the command could start.
 func TestRunHealthyWorkerWaitsForItemThatHasNotStarted(t *testing.T) {
 	h := newRunHarness(t)
+	// The healthy worker must not do both items before the other one, on a busy
+	// machine, has taken any.
+	taken := make(chan struct{})
+	var once sync.Once
 	h.lc.execErr = func(box *types.Box, argv []string) error {
 		line := strings.Join(argv, " ")
-		if box.Name == "run-abc123-0" && (strings.Contains(line, "item-marker") || line == "true") {
+		item := strings.Contains(line, "item-marker")
+		if box.Name == "run-abc123-0" && (item || line == "true") {
+			once.Do(func() { close(taken) })
 			time.Sleep(300 * time.Millisecond)
 			return errors.New("sandbox sb-dead has terminated")
+		}
+		if item {
+			select {
+			case <-taken:
+			case <-time.After(20 * time.Second):
+			}
 		}
 		return nil
 	}
