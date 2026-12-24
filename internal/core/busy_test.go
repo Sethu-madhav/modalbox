@@ -145,7 +145,11 @@ func TestWaitingWakeNoticesASnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	time.AfterFunc(300*time.Millisecond, func() { client.markSnapshotting(ctx, "b") })
+	// Keep what markSnapshotting returns: without it the garbage collector may
+	// close the lock file, and that ends the lock.
+	marked := make(chan func(), 1)
+	defer func() { (<-marked)() }()
+	time.AfterFunc(300*time.Millisecond, func() { marked <- client.markSnapshotting(ctx, "b") })
 	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if _, err := client.EnsureRunning(wctx, box); err != nil {
