@@ -314,7 +314,7 @@ process_tree() {
 # Stops the services with the given pid files and everything they have started,
 # and waits until that is gone, so that a new one can take over their port.
 stop_services() {
-    local pid_file pid _i
+    local pid_file pid child _i
     local pids=()
     for pid_file in "$@"; do
         pid_alive "$pid_file" || continue
@@ -332,11 +332,19 @@ stop_services() {
         kill -CONT "${pids[@]}" 2>/dev/null || break
         sleep 0.2
     done
+    # TERM did not end what is left. It can have started more since, and a service
+    # that was only just starting can have missed the signal.
+    local left=()
     for pid in "${pids[@]}"; do
-        kill -KILL "$pid" 2>/dev/null || true
+        kill -0 "$pid" 2>/dev/null || continue
+        for child in $(process_tree "$pid"); do
+            left+=("$child")
+        done
     done
+    [ "${#left[@]}" -eq 0 ] && return 0
+    kill -KILL "${left[@]}" 2>/dev/null || true
     for _i in 1 2 3 4 5; do
-        kill -0 "${pids[@]}" 2>/dev/null || break
+        kill -0 "${left[@]}" 2>/dev/null || break
         sleep 0.1
     done
 }
