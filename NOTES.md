@@ -189,7 +189,8 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 `--after rm` deletes the originals, so an incomplete copy must never count as success. Exit code 0 doesn't prove that the output arrived.
 
-- `ExecCapture` and `ExecWithStdin` fail if stdout broke off, unless the writer is `io.Discard`. `StreamCommand`, which is for live output, only prints a note.
+- The SDK gives up reading an exec's stdout or stderr after 10 failed tries in a row, but `Wait` tries for ever (SDK). After an outage, a command can therefore have exit code 0 and incomplete output. Never ignore an error from reading `ExecPipes`, unless nobody needs that stream.
+- `ExecCapture` and `ExecWithStdin` fail if stdout broke off, unless the writer is `io.Discard`. `StreamCommand`, which is for live output, only prints a note if stdout or stderr did. `modalbox_exec` returns an error with the exit code, followed by the output that did arrive.
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
 - `run` and `fork` both copy through a `Collector` in `internal/batch/collect.go`, into `<dir>/<run id>`. A patch gets its final name with a hard link, not a rename, because a rename replaces an existing file without an error, on Windows too. On a disk without links it is copied into a file that must be new.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
@@ -224,7 +225,7 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 
 - `fanout.Live` knows at any moment what each sandbox is doing and, from the exit of a command until its output is copied, that it has the only copy (`Hold`, `Release`).
 - `finishOrQuit` in `cmd/modalbox/interrupt.go` handles further Ctrl-Cs in `run`, `fork`, `recipe prepare` and `up`. The second lists what is still going on. The third exits with status 130, leaves the rest as it is, and prints how to save or remove each sandbox. It is ignored within a second of the list, so that pressing the keys several times in a row doesn't leave sandboxes behind.
-- When the MCP server stops, its client may kill it within seconds. `beginStop` therefore removes the sandboxes at once, except those with the only copy of an output, which are paused. `pauseToKeep` sets `keep` on a sandbox before it pauses it, and the mark stays even if the pause fails. `removeOnce` refuses a sandbox that is marked or held in `Live`; both are checked under one lock. The server waits up to 5 minutes, and `types.PauseTimeout` longer for such a pause. It logs these sandboxes first, in case it is killed.
+- When the MCP server stops, its client may kill it within seconds. `beginStop` therefore removes the sandboxes at once, except those with the only copy of an output, which are paused. `pauseToKeep` sets `keep` on a sandbox before it pauses it, and the mark stays even if the pause fails. `removeOnce` refuses a sandbox that is marked or held in `Live`; both are checked under one lock. The server waits up to 5 minutes, and `types.PauseTimeout` longer for such a pause. Right after it has told the runs to stop, it logs these sandboxes, in case it is killed. A pause that is already done by then is logged too (`keptSince`). The log comes after the stop because writing it can block.
 
 ### Run history
 

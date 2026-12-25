@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/Sethu-madhav/modalbox/internal/core"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -1695,6 +1698,103 @@ func TestMCPExecReportsWarningsOfTheWake(t *testing.T) {
 		if res := exec(types.StatusPaused); !res.IsError || !strings.Contains(res.Content[0].Text, "Warning: work was lost at wake") {
 			t.Errorf("%s fails: %+v", name, res)
 		}
+	}
+}
+
+// brokenReader returns err once text has been read.
+type brokenReader struct {
+	text io.Reader
+	err  error
+}
+
+func (r *brokenReader) Read(p []byte) (int, error) {
+	n, err := r.text.Read(p)
+	if err == io.EOF {
+		err = r.err
+	}
+	return n, err
+}
+
+// After an outage of some minutes the SDK has given up reading the output, but
+// still gets the exit code.
+func TestMCPExecReportsLostOutput(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, "connection refused")
+	text := func(s string) io.Reader { return strings.NewReader(s) }
+	broken := func(s string, err error) io.Reader { return &brokenReader{strings.NewReader(s), err} }
+	tooMuch := strings.Repeat("x", maxExecOutputBytes+100_000)
+	waitFails := errors.New("lost connection")
+
+	for name, tc := range map[string]struct {
+		stdout, stderr io.Reader
+		code           int
+		waitErr        error
+		want           []string // in the error; none means success
+		wantPartial    execOutput
+	}{
+		"stdout": {
+			stdout: broken("half", unavailable), stderr: text("note"),
+			want: []string{"output was lost", "read stdout", "connection refused", "exit code 0"}, wantPartial: execOutput{Stdout: "half", Stderr: "note"},
+		},
+		"stderr": {
+			stdout: text("all"), stderr: broken("half", io.ErrUnexpectedEOF),
+			want: []string{"output was lost", "read stderr", "unexpected EOF", "exit code 0"}, wantPartial: execOutput{Stdout: "all", Stderr: "half"},
+		},
+		"both, and the command failed": {
+			stdout: broken("", unavailable), stderr: broken("", io.ErrUnexpectedEOF), code: 3,
+			want: []string{"read stdout", "read stderr", "exit code 3"}, wantPartial: execOutput{ExitCode: 3},
+		},
+		"after the part that is kept": {
+			stdout: broken(tooMuch, unavailable), stderr: text(""),
+			want: []string{"read stdout"}, wantPartial: execOutput{Stdout: tooMuch[:maxExecOutputBytes]},
+		},
+		"exit code unknown too": {
+			stdout: broken("half", unavailable), stderr: text(""), waitErr: waitFails,
+			want: []string{"wait exec", "lost connection"},
+		},
+		"more than is kept, but complete": {
+			stdout: text(tooMuch), stderr: text(tooMuch),
+			wantPartial: execOutput{Stdout: tooMuch[:maxExecOutputBytes], Stderr: tooMuch[:maxExecOutputBytes]},
+		},
+		"exactly what is kept": {
+			stdout: text(tooMuch[:maxExecOutputBytes]), stderr: text(""),
+			wantPartial: execOutput{Stdout: tooMuch[:maxExecOutputBytes]},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newMemStore()
+			if err := store.CreateBox(context.Background(), &types.Box{Name: "ml", SandboxID: "sb-1", Status: types.StatusRunning}); err != nil {
+				t.Fatal(err)
+			}
+			lc := &mockLifecycle{execStreamF: func(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error) {
+				return &types.ExecPipes{
+					Stdout:          io.NopCloser(tc.stdout),
+					Stderr:          io.NopCloser(tc.stderr),
+					WaitContextFunc: func(context.Context) (int, error) { return tc.code, tc.waitErr },
+				}, nil
+			}}
+			res := NewServer(store, lc, nil).callTool(context.Background(), "modalbox_exec", json.RawMessage(`{"name":"ml","command":"x"}`))
+			if res.IsError != (len(tc.want) > 0) {
+				t.Fatalf("isError = %v: %.300s", res.IsError, res.Content[0].Text)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(res.Content[0].Text, want) {
+					t.Errorf("error %.300q lacks %q", res.Content[0].Text, want)
+				}
+			}
+			if tc.waitErr != nil {
+				return
+			}
+			// What did arrive is still there.
+			var out execOutput
+			if err := json.Unmarshal([]byte(res.Content[len(res.Content)-1].Text), &out); err != nil {
+				t.Fatal(err)
+			}
+			tc.wantPartial.Box = "ml"
+			if !reflect.DeepEqual(out, tc.wantPartial) {
+				t.Errorf("exit code %d, %d bytes of stdout, %d of stderr; want %d, %d, %d", out.ExitCode, len(out.Stdout), len(out.Stderr),
+					tc.wantPartial.ExitCode, len(tc.wantPartial.Stdout), len(tc.wantPartial.Stderr))
+			}
+		})
 	}
 }
 

@@ -367,6 +367,65 @@ func TestStoppedRunKeepsFinishedOutput(t *testing.T) {
 	}
 }
 
+// The pause and the whole run can be done before the stopping server gets to
+// write its log.
+func TestStoppingServerLogsAPauseThatIsAlreadyDone(t *testing.T) {
+	h := newRunHarness(t)
+	collecting := h.hangingCollect()
+	var log bytes.Buffer
+	h.srv.runs.cfg.Log = &log
+	id := h.start(t, map[string]any{"count": 2, "collect_dir": filepath.Join(h.dir, "out")})
+	h.waitStarted(t, 2)
+	<-collecting
+	r, err := h.srv.runs.get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel := r.cancel
+	r.cancel = func() {
+		cancel()
+		select {
+		case <-r.done:
+		case <-time.After(testWait):
+			t.Error("the run did not finish")
+		}
+	}
+	h.srv.StopRuns()
+	name := "run-" + id + "-0"
+	pausing := strings.Index(log.String(), name+" has the only copy of finished output and is being paused. If this server is killed first")
+	paused := strings.Index(log.String(), name+" is paused ($0/hr) and has the only copy")
+	if pausing < 0 || paused < pausing || strings.Count(log.String(), "is being paused") != 1 {
+		t.Errorf("log:\n%s", log.String())
+	}
+}
+
+// Only what a stop has to do with is logged as being paused.
+func TestKeptSinceLeavesOutEarlierPauses(t *testing.T) {
+	deps := batch.Deps{
+		Lifecycle: &mockLifecycle{},
+		Pause:     func(_ context.Context, b *types.Box) (*types.Box, error) { return b, nil },
+	}
+	boxes := trackBoxes(&deps)
+	pause := func(name string) {
+		t.Helper()
+		box := &types.Box{Name: name}
+		boxes.add(box)
+		boxes.live.Creating(name)
+		boxes.live.Hold(name, fanout.NewUnsaved(name, "/out"))
+		if _, err := deps.Pause(context.Background(), box); err != nil {
+			t.Fatal(err)
+		}
+		boxes.live.Ended(name)
+	}
+	pause("before")
+	time.Sleep(20 * time.Millisecond) // the clock of Windows is coarse
+	start := time.Now()
+	pause("after")
+	if kept := boxes.keptSince(start); len(kept) != 1 || kept[0].box.Name != "after" || kept[0].unsaved == nil {
+		t.Errorf("kept = %+v", kept)
+	}
+}
+
 // The usual time limit for stopping is not enough for saving a disk.
 func TestStoppingServerWaitsLongerForAPause(t *testing.T) {
 	for _, tc := range []struct {

@@ -68,8 +68,9 @@ func probeGrantedGPU(ctx context.Context, sb sandboxHandle, phase string) (strin
 		return "", fmt.Errorf("run nvidia-smi: %w", err)
 	}
 	var out []byte
+	var readErr error
 	if pipes.Stdout != nil {
-		out, _ = io.ReadAll(io.LimitReader(pipes.Stdout, 8192))
+		out, readErr = io.ReadAll(io.LimitReader(pipes.Stdout, 8192))
 		_ = pipes.Stdout.Close()
 	}
 	if pipes.Stderr != nil {
@@ -82,6 +83,10 @@ func probeGrantedGPU(ctx context.Context, sb sandboxHandle, phase string) (strin
 	}
 	if code != 0 {
 		return "", fmt.Errorf("nvidia-smi exited with code %d", code)
+	}
+	if readErr != nil {
+		// There is one line per GPU, so a part of them would pass for fewer GPUs.
+		return "", fmt.Errorf("read the output of nvidia-smi: %w", readErr)
 	}
 	granted := grantedGPUFromNvidiaSMI(string(out))
 	if granted == "" {

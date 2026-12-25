@@ -1254,25 +1254,10 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 	}
 
 	var stdoutBuf, stderrBuf bytes.Buffer
+	var stdoutErr, stderrErr error
 	var wg sync.WaitGroup
-	if pipes.Stdout != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer pipes.Stdout.Close()
-			_, _ = io.Copy(&stdoutBuf, io.LimitReader(pipes.Stdout, maxExecOutputBytes))
-			_, _ = io.Copy(io.Discard, pipes.Stdout)
-		}()
-	}
-	if pipes.Stderr != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer pipes.Stderr.Close()
-			_, _ = io.Copy(&stderrBuf, io.LimitReader(pipes.Stderr, maxExecOutputBytes))
-			_, _ = io.Copy(io.Discard, pipes.Stderr)
-		}()
-	}
+	wg.Go(func() { stdoutErr = readExecOutput(&stdoutBuf, pipes.Stdout) })
+	wg.Go(func() { stderrErr = readExecOutput(&stderrBuf, pipes.Stderr) })
 	wg.Wait()
 
 	exitCode, waitErr := pipes.WaitContext(execCtx)
@@ -1287,13 +1272,44 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 
 	_ = s.store.UpdateBoxStatus(ctx, box, box.Status, time.Now().UTC())
 
-	return toolJSONResult(execOutput{
+	out := execOutput{
 		Box:      box.Name,
 		ExitCode: exitCode,
 		Stdout:   stdoutBuf.String(),
 		Stderr:   stderrBuf.String(),
-		Warnings: warnings,
-	})
+	}
+	var lost []string
+	if stdoutErr != nil {
+		lost = append(lost, fmt.Sprintf("read stdout: %v", stdoutErr))
+	}
+	if stderrErr != nil {
+		lost = append(lost, fmt.Sprintf("read stderr: %v", stderrErr))
+	}
+	if len(lost) > 0 {
+		// The SDK stops reading output after a few failed tries but waits for the
+		// exit code without limit, so after an outage the code can be 0 here.
+		res := withWarnings(toolErrorResult(fmt.Sprintf("exec in box %q: part of the output was lost: %s. The command itself has ended, with exit code %d, so running it again repeats its effects. What did arrive follows.",
+			name, strings.Join(lost, "; "), exitCode)), warnings)
+		res.Content = append(res.Content, toolJSONResult(out).Content...)
+		return res
+	}
+	out.Warnings = warnings
+	return toolJSONResult(out)
+}
+
+// readExecOutput reads r to its end, keeps the first maxExecOutputBytes in buf,
+// and closes r. It returns an error if r broke off, also after the part that is
+// kept. A nil r is an empty one.
+func readExecOutput(buf *bytes.Buffer, r io.ReadCloser) error {
+	if r == nil {
+		return nil
+	}
+	defer r.Close() // only now: closing a stream of the SDK earlier makes it look finished
+	if _, err := io.Copy(buf, io.LimitReader(r, maxExecOutputBytes)); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, r)
+	return err
 }
 
 type statusArgs struct {

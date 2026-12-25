@@ -279,6 +279,26 @@ func TestCreateGPUPreferenceListProbeFailureIsNotFatal(t *testing.T) {
 	}
 }
 
+// Half of the answer names fewer GPUs than there are.
+func TestGPUProbeRejectsBrokenOutput(t *testing.T) {
+	client, fb, _ := newTestGPUClient(t)
+	fb.nextExecHandler = func(context.Context, []string, *modal.SandboxExecParams) (*types.ExecPipes, error) {
+		r, w := io.Pipe()
+		go func() {
+			_, _ = io.WriteString(w, "NVIDIA H100 80GB HBM3\n")
+			_ = w.CloseWithError(errors.New("stream reset"))
+		}()
+		return &types.ExecPipes{Stdout: r, WaitContextFunc: func(context.Context) (int, error) { return 0, nil }}, nil
+	}
+	box, err := client.Create(context.Background(), types.CreateOpts{Name: "render", Profile: types.ProfileGPU, GPU: "H100:2,A100:2"})
+	if err != nil {
+		t.Fatalf("Create error = %v", err)
+	}
+	if box.GPUGranted != "" {
+		t.Errorf("GPUGranted = %q, want it unknown", box.GPUGranted)
+	}
+}
+
 func TestCreatePersistentSkipsTagsButKeepsThemOnBox(t *testing.T) {
 	ctx := context.Background()
 	client, fb, _ := newTestGPUClient(t)
