@@ -46,8 +46,14 @@ func run(ctx context.Context, p *types.ExecPipes, timeout time.Duration) (string
 	return out.String(), err
 }
 
+// closeSignal is a stdin whose Close closes the channel.
+type closeSignal chan struct{}
+
+func (closeSignal) Write(p []byte) (int, error) { return len(p), nil }
+func (c closeSignal) Close() error              { close(c); return nil }
+
 func TestRunInBoxClosesStdinAndJoinsOutput(t *testing.T) {
-	stdin := &closeSpy{Writer: io.Discard}
+	stdin := make(closeSignal)
 	out, err := run(context.Background(), &types.ExecPipes{Stdin: stdin, Stdout: io.NopCloser(strings.NewReader("one\n")),
 		Stderr: io.NopCloser(strings.NewReader("two\n")), WaitContextFunc: exited(3)}, time.Minute)
 	if err == nil || err.Error() != "exit status 3" {
@@ -56,7 +62,9 @@ func TestRunInBoxClosesStdinAndJoinsOutput(t *testing.T) {
 	if !strings.Contains(out, "one\n") || !strings.Contains(out, "two\n") {
 		t.Errorf("output %q", out)
 	}
-	if !stdin.closed {
+	select {
+	case <-stdin:
+	case <-time.After(10 * time.Second):
 		t.Error("a command that reads stdin would wait until the timeout")
 	}
 }

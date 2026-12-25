@@ -12,7 +12,7 @@ PLATFORMS := \
 	windows/amd64 \
 	windows/arm64
 
-.PHONY: all build install build-all test vet fmt-check check smoke bench clean
+.PHONY: all build install build-all test test-outage vet fmt-check check smoke bench clean
 
 all: build
 
@@ -48,6 +48,11 @@ vet:
 
 test:
 	go test -race -count=1 ./...
+
+# What the SDK does when the network goes away, against local servers. About a
+# minute, most of it waiting, so it is not part of `check`.
+test-outage:
+	MODALBOX_TEST_OUTAGE=1 go test -race -count=1 -v -run TestRunInputDuringAnOutage ./internal/batch
 
 fmt-check:
 	@unformatted="$$(gofmt -l .)"; \

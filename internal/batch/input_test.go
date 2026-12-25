@@ -539,3 +539,25 @@ func TestUploadThatEndsEarlyLeavesNothingBehind(t *testing.T) {
 		}
 	}
 }
+
+// A read from a network disk that is gone does not return, whatever has happened to
+// the upload. The error is then the only thing to report.
+func TestStuckLocalReadDoesNotHoldUpAFailedUpload(t *testing.T) {
+	lost := errors.New("no such sandbox")
+	synctest.Test(t, func(t *testing.T) {
+		disk := make(chan struct{})
+		defer close(disk)
+		archiveInput = func(io.Writer, string, string, bool) (fanout.TarResult, error) {
+			<-disk
+			return fanout.TarResult{}, errors.New("disk error")
+		}
+		defer func() { archiveInput = writeInput }()
+		r := &runner{deps: Deps{Lifecycle: stuckBox{err: lost}}}
+		s := &Sandbox{Member: &fanout.Member{Name: "b", Box: &types.Box{Name: "b"}}}
+		start := time.Now()
+		_, err := r.upload(t.Context(), s, Input{Local: "x", Remote: "/in", isDir: true}, true)
+		if !errors.Is(err, lost) || time.Since(start) != archiverGrace {
+			t.Errorf("error = %v after %s, want %v after %s", err, time.Since(start), lost, archiverGrace)
+		}
+	})
+}

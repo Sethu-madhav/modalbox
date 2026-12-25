@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -28,6 +31,20 @@ const (
 	// stdinFinishGrace bounds how long to wait for the stdin feeder after the
 	// remote process has exited.
 	stdinFinishGrace = 10 * time.Second
+
+	// lostInputGrace is how long a command may take to exit by itself once its
+	// input could not be delivered, before waitDrained stops waiting for it.
+	lostInputGrace = 10 * time.Second
+
+	// inputStallLimit is how long a part of the input may take to be accepted,
+	// tries that failed included. The SDK sends without a limit, so a router that
+	// is connected but does not answer would hold it up for ever. The limit has to
+	// leave room for a silent connection, which gRPC gives up after 40 s, and for
+	// 256 KiB on a slow link.
+	inputStallLimit = time.Minute
+
+	// eofRetryWait is the wait between attempts of CloseStdin.
+	eofRetryWait = time.Second
 )
 
 var errInterrupted = errors.New(ErrInterrupted)
@@ -140,7 +157,9 @@ func ExecCapture(ctx context.Context, lc types.LifecycleClient, box *types.Box, 
 // the remote command exited 0, because the command then saw truncated input.
 // So is a failure to read stdout to its end or to write it to the given writer,
 // because the caller then has truncated output; only with io.Discard, which says
-// that nobody wants the output, is that ignored.
+// that nobody wants the output, is that ignored. A command that does not exit
+// after its input could not be sent, or was refused, is not waited for; it may
+// still be running.
 func ExecWithStdin(ctx context.Context, lc types.LifecycleClient, box *types.Box, argv []string, env map[string]string, timeout time.Duration, stdin io.Reader, stdout io.Writer) (code int, stderr string, err error) {
 	pipes, err := lc.ExecStream(ctx, box, argv, &types.ExecOpts{Env: env, Timeout: timeout})
 	if err == nil && pipes == nil {
@@ -165,8 +184,12 @@ func ExecWithStdin(ctx context.Context, lc types.LifecycleClient, box *types.Box
 		}
 		return code, stderr, fmt.Errorf("read output: %w", res.stdoutErr)
 	}
-	if res.stdinErr != nil && code == 0 {
+	switch {
+	case res.stdinErr == nil:
+	case code == 0:
 		return code, stderr, fmt.Errorf("send input: %w", res.stdinErr)
+	case !inputRefused(res.stdinErr): // which is probably why the command failed
+		return code, stderr, fmt.Errorf("send input: %w (the command failed too: %v)", res.stdinErr, ExitErrorWithStderr(code, stderr))
 	}
 	return code, stderr, nil
 }
@@ -186,24 +209,49 @@ type drained struct {
 	cut bool
 }
 
-// waitDrained feeds stdin to the exec (nil closes it at once), copies its
+// waitDrained feeds stdin to the exec (nil closes it, without waiting for that), copies its
 // stdout/stderr into the writers while waiting for it to exit, and after exit
 // keeps draining output for up to grace (0 = until ctx is done); then, or if ctx
 // ends first, the streams are closed so the caller stops waiting.
+//
+// If the input cannot be delivered, the command may wait for the rest of it for
+// ever. It then gets lostInputGrace to exit, and after that waitErr says why it
+// is no longer waited for. That includes input that was refused: usually the
+// command has exited then, but a router that refuses the rest after an answer was
+// lost looks the same. Input that is neither accepted nor fails for
+// inputStallLimit ends the wait at once.
 func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, stdout, stderr io.Writer, grace time.Duration) drained {
 	var res drained
+	wctx, stopWaiting := context.WithCancelCause(ctx)
+	defer stopWaiting(nil)
 	var stdinDone chan error
 	switch {
 	case stdin == nil:
 		if pipes.Stdin != nil {
-			_ = pipes.Stdin.Close()
+			// The EOF takes a round trip, in which the output can be read already.
+			go CloseStdin(wctx, pipes.Stdin)
 		}
 	case pipes.Stdin == nil:
 		stdinDone = make(chan error, 1)
 		stdinDone <- errors.New("exec has no stdin")
 	default:
 		stdinDone = make(chan error, 1)
-		go func() { stdinDone <- feedStdin(pipes.Stdin, stdin) }()
+		go func() {
+			w := &watchedStdin{dst: pipes.Stdin, stalled: func() {
+				stopWaiting(&lostInputError{errInputStalled})
+			}}
+			err := feedStdin(w, stdin)
+			w.stop() // from here on lostInputGrace counts, with the error of the write
+			stdinDone <- err
+			if err == nil {
+				return
+			}
+			select {
+			case <-wctx.Done():
+			case <-time.After(lostInputGrace):
+				stopWaiting(&lostInputError{err})
+			}
+		}()
 	}
 
 	var wg sync.WaitGroup
@@ -227,7 +275,13 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 		close(allDone)
 	}()
 
-	res.code, res.waitErr = pipes.WaitContext(ctx)
+	res.code, res.waitErr = pipes.WaitContext(wctx)
+	var lost *lostInputError
+	var exited *types.ExitError
+	if res.waitErr != nil && !errors.As(res.waitErr, &exited) && ctx.Err() == nil && errors.As(context.Cause(wctx), &lost) {
+		res.waitErr = lost
+		ctx = wctx // do not wait for the output either
+	}
 
 	var graceC <-chan time.Time
 	if grace > 0 {
@@ -269,7 +323,9 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 		}
 	}
 
-	if stdinDone != nil {
+	// Only of a command that has exited does it matter what became of its input.
+	// Otherwise the feeder may be stuck, and the sandbox is billed meanwhile.
+	if stdinDone != nil && (res.waitErr == nil || errors.As(res.waitErr, &exited)) {
 		select {
 		case res.stdinErr = <-stdinDone:
 		case <-time.After(stdinFinishGrace):
@@ -279,21 +335,132 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 	return res
 }
 
+// lostInputError is why waitDrained stopped waiting for a command.
+type lostInputError struct{ err error }
+
+func (e *lostInputError) Error() string {
+	return fmt.Sprintf("send input: %v (the command did not exit after that and may still be running)", e.err)
+}
+func (e *lostInputError) Unwrap() error { return e.err }
+
+// IsInputLost reports whether ExecWithStdin returned err because it no longer waits
+// for a command whose input could not be sent.
+func IsInputLost(err error) bool {
+	var lost *lostInputError
+	return errors.As(err, &lost)
+}
+
+var errInputStalled = fmt.Errorf("the sandbox accepted no input for %s", inputStallLimit)
+
+// watchedStdin calls stalled when dst has not accepted a write or the EOF within
+// inputStallLimit. The time goes on after a failure, so that a lost write and the
+// EOF after it have one limit together. Like dst, it is not for concurrent use.
+type watchedStdin struct {
+	dst     io.WriteCloser
+	stalled func()
+	timer   *time.Timer // nil unless something is not accepted yet
+}
+
+func (w *watchedStdin) Write(p []byte) (int, error) {
+	w.start()
+	n, err := w.dst.Write(p)
+	w.accepted(err)
+	return n, err
+}
+
+func (w *watchedStdin) Close() error {
+	w.start()
+	err := w.dst.Close()
+	w.accepted(err)
+	return err
+}
+
+func (w *watchedStdin) start() {
+	if w.timer == nil {
+		w.timer = time.AfterFunc(inputStallLimit, w.stalled)
+	}
+}
+
+func (w *watchedStdin) accepted(err error) {
+	if err == nil {
+		w.stop()
+	}
+}
+
+// stop ends the watch. Nothing may be in flight.
+func (w *watchedStdin) stop() {
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+}
+
+// inputRefused reports whether err, from writing to or closing the stdin of a
+// command, is an answer from the sandbox's side: the command no longer reads its
+// stdin, or has exited. Any other error means that the command did not get what
+// was sent, or that nobody knows. That includes the codes that the SDK retries,
+// because a connection that breaks can end in each of them.
+func inputRefused(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Internal, codes.Unknown:
+		return false
+	}
+	return true
+}
+
+// CloseStdin sends the EOF of a command that gets no input. That it fails does
+// not mean that the command has, since few commands read stdin. But one that does
+// would never exit without the EOF, so it is sent again until ctx ends, which
+// must happen when the command has exited.
+func CloseStdin(ctx context.Context, stdin io.Closer) {
+	for {
+		if err := stdin.Close(); err == nil || inputRefused(err) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(eofRetryWait):
+		}
+	}
+}
+
 // feedStdin copies src into the remote stdin and then closes it (EOF). It goes
 // through stream.WrapExecStdin like the SSH path, so both batch small writes
 // the same way, send at most stream.ExecStdinChunk bytes per write, and obey
 // MODALBOX_EXEC_STDIN_CHUNK.
+//
+// If that fails, it closes src if it can, which unblocks a producer still writing
+// into it (e.g. an io.Pipe).
 func feedStdin(dst io.WriteCloser, src io.Reader) error {
 	w := stream.WrapExecStdin(dst)
-	if _, err := io.Copy(w, src); err != nil {
-		w.Abort(err)
-		<-w.Done()
-		// Unblock a producer still writing into src (e.g. an io.Pipe).
+	closeSrc := func() {
 		if c, ok := src.(io.Closer); ok {
 			_ = c.Close()
 		}
-		return err
 	}
+	copied := make(chan struct{})
+	go func() {
+		select {
+		case <-copied:
+		case <-w.Done():
+			// A write has failed after w had accepted it. The copy would notice
+			// only once src has more, and src may be waiting for something else.
+			closeSrc()
+		}
+	}()
+	_, err := io.Copy(w, src)
+	close(copied)
+	if err != nil {
+		w.Abort(err)
+		closeSrc()
+	}
+	// After an Abort, too, this is the first error: that of a write rather than
+	// that of a src which was closed because of it.
 	return w.Close()
 }
 
