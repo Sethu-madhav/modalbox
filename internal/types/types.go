@@ -101,6 +101,7 @@ var (
 	ErrAuthRequired     = errors.New("modal credentials not found")
 	ErrSandboxPaused    = errors.New("sandbox is paused")
 	ErrSandboxStopped   = errors.New("sandbox is stopped")
+	ErrModalUnreachable = errors.New("could not connect to Modal")
 )
 
 // ExitError reports a non-zero exit code from a remote command execution.

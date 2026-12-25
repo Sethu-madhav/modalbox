@@ -58,7 +58,12 @@ func newLsCmd() *cobra.Command {
 					if _, credErr := core.ResolveCredentials(cfg); credErr == nil {
 						if lc, lcErr := newLifecycleClient(cfg, st); lcErr == nil {
 							defer lc.Close()
-							refreshBoxesStatus(ctx, boxes, st, lc, time.Now().UTC())
+							if failed, refErr := refreshBoxesStatus(ctx, boxes, st, lc, time.Now().UTC()); refErr != nil {
+								if ctx.Err() != nil {
+									return ctx.Err()
+								}
+								printNotLive(cmd.ErrOrStderr(), fmt.Sprintf("%d of %d box(es)", failed, len(boxes)), refErr)
+							}
 							// A refresh can also record a new snapshot for a box.
 							if boxes, err = st.ListBoxes(ctx); err != nil {
 								return err
@@ -86,17 +91,23 @@ func newLsCmd() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output boxes as JSON")
-	cmd.Flags().BoolVar(&refresh, "refresh", false, "Refresh live box status from Modal before displaying")
+	cmd.Flags().BoolVar(&refresh, "refresh", false, "Refresh live box status from Modal before displaying; warns if Modal cannot be asked")
 
 	return cmd
 }
 
-func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store, lc types.LifecycleClient, now time.Time) {
+// refreshBoxesStatus updates boxes and their records from Modal. It returns how
+// many could not be checked, which stay as they are, and the reason for one of them.
+func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store, lc types.LifecycleClient, now time.Time) (failed int, err error) {
 	if len(boxes) == 0 || lc == nil {
-		return
+		return 0, nil
 	}
 
 	statuses := make([]types.BoxStatus, len(boxes))
+	errs := make([]error, len(boxes))
+	// Without a connection, the other boxes would only wait for one in turn.
+	checkCtx, stopChecks := context.WithCancelCause(ctx)
+	defer stopChecks(nil)
 	sem := make(chan struct{}, lsRefreshConcurrency)
 	var wg sync.WaitGroup
 
@@ -107,15 +118,15 @@ func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store,
 		wg.Add(1)
 		go func(idx int, boxCopy types.Box) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if checkCtx.Err() != nil {
+				errs[idx] = context.Cause(checkCtx)
 				return
 			}
-			liveStatus, err := lc.RefreshStatus(ctx, &boxCopy)
-			if err == nil && liveStatus != "" {
-				statuses[idx] = liveStatus
+			statuses[idx], errs[idx] = lc.RefreshStatus(ctx, &boxCopy)
+			if errors.Is(errs[idx], types.ErrModalUnreachable) {
+				stopChecks(errs[idx])
 			}
 		}(i, *b)
 	}
@@ -123,6 +134,13 @@ func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store,
 
 	for i, liveStatus := range statuses {
 		b := boxes[i]
+		if errs[i] != nil {
+			failed++
+			if err == nil {
+				err = errs[i]
+			}
+			continue
+		}
 		if b == nil || liveStatus == "" || liveStatus == b.Status {
 			continue
 		}
@@ -142,6 +160,7 @@ func refreshBoxesStatus(ctx context.Context, boxes []*types.Box, st types.Store,
 		b.Status = liveStatus
 		b.LastActiveAt = lastActive
 	}
+	return failed, err
 }
 
 func renderBoxList(w io.Writer, boxes []*types.Box, _ *types.Config, asJSON bool, now time.Time) error {

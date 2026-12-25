@@ -37,7 +37,7 @@ func (c *ModalClient) InspectTermination(ctx context.Context, box *types.Box) (*
 	if box == nil || box.SandboxID == "" || box.IsPersistent() {
 		return nil, nil // the SDK has no status for persistent sandboxes
 	}
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}

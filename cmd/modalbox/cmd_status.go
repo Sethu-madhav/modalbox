@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -28,7 +29,8 @@ func newStatusCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status <name>",
 		Short: "Show live status, metadata, and recent events for a devbox",
-		Long: "Shows the live status of a devbox, how to connect to it, the ports it exposes with their tunnel URLs, and its recent events.\n\n" +
+		Long: "Shows the live status of a devbox, how to connect to it, the ports it exposes with their tunnel URLs, and its recent events. " +
+			"If Modal cannot be asked, it prints a warning and shows the local record.\n\n" +
 			publicTunnelNote + " " + privateTunnelNote,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -58,7 +60,13 @@ func newStatusCmd() *cobra.Command {
 				if _, credErr := core.ResolveCredentials(cfg); credErr == nil {
 					if lc, lcErr := newLifecycleClient(cfg, st); lcErr == nil {
 						defer lc.Close()
-						if liveStatus, refErr := lc.RefreshStatus(ctx, box); refErr == nil && liveStatus != "" {
+						liveStatus, refErr := lc.RefreshStatus(ctx, box)
+						switch {
+						case ctx.Err() != nil:
+							return ctx.Err()
+						case refErr != nil:
+							printNotLive(cmd.ErrOrStderr(), "box "+strconv.Quote(box.Name), refErr)
+						case liveStatus != "":
 							if liveStatus != box.Status {
 								lastActive := box.LastActiveAt
 								if liveStatus == types.StatusRunning {
@@ -92,6 +100,11 @@ func newStatusCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output status as JSON")
 
 	return cmd
+}
+
+// printNotLive says that the state shown of what is not what Modal says now.
+func printNotLive(w io.Writer, what string, err error) {
+	fmt.Fprintf(w, "Warning: the live check of %s failed: %v. The state shown is the local record, which can be out of date.\n", what, err)
 }
 
 func renderBoxStatus(w io.Writer, box *types.Box, events []*types.Event, _ *types.Config, asJSON bool, now time.Time) error {

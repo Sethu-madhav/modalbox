@@ -1331,7 +1331,7 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) toolCa
 
 	liveStatus, err := s.lifecycle.RefreshStatus(ctx, box)
 	if err != nil {
-		return toolErrorResult(fmt.Sprintf("refresh status for box %q: %v", name, err))
+		return toolErrorResult(fmt.Sprintf("refresh status for box %q: %v (the local record, which can be out of date, says %s)", name, err, box.Status))
 	}
 	if liveStatus != "" && liveStatus != box.Status {
 		// After a conflict, the record is newer than liveStatus, and is read below.

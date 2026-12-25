@@ -92,7 +92,7 @@ func (c *ModalClient) runningWhileSnapshotted(ctx context.Context, box *types.Bo
 	if err != nil || cur.SandboxID == "" || cur.Status != types.StatusRunning || needsTunnelRefresh(cur) {
 		return nil
 	}
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil
 	}

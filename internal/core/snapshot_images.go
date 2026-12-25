@@ -34,7 +34,7 @@ func (c *ModalClient) DeleteImage(ctx context.Context, imageID string) error {
 	if !strings.HasPrefix(imageID, "im-") {
 		return fmt.Errorf("%w: %q is not a Modal image ID", types.ErrInvalidConfig, imageID)
 	}
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return err
 	}

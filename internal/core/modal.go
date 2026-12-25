@@ -388,8 +388,9 @@ type ModalClient struct {
 	disableFileLock  bool
 	onWait           func(msg string)
 
-	backendMu sync.Mutex
-	backend   sandboxBackend
+	backendMu  sync.Mutex
+	backend    sandboxBackend
+	connecting map[patience]*connectAttempt // see connectBackend
 
 	boxLocks    sync.Map // map[string]chan struct{}, which holds one value while locked
 	recentBoxes sync.Map // map[string]cachedBoxTransition
@@ -434,50 +435,39 @@ func (c *ModalClient) PersistsTo(st types.Store) bool {
 func (c *ModalClient) Close() {
 	c.backendMu.Lock()
 	defer c.backendMu.Unlock()
+	for p, a := range c.connecting {
+		c.stopConnecting(p, a)
+	}
 	if c.backend != nil {
 		c.backend.Close()
 		c.backend = nil
 	}
 }
 
-func (c *ModalClient) ensureBackend() (sandboxBackend, error) {
-	c.backendMu.Lock()
-	defer c.backendMu.Unlock()
+// ensureBackend returns the connection to Modal. While there is none, it waits as
+// long as the SDK would, or until ctx ends. See connectBackend.
+func (c *ModalClient) ensureBackend(ctx context.Context) (sandboxBackend, error) {
+	return c.connectBackend(ctx, patient)
+}
 
-	if c.backend != nil {
-		return c.backend, nil
-	}
-
-	creds := c.creds
-	if creds == nil {
+// clientParams resolves the credentials. It needs backendMu.
+func (c *ModalClient) clientParams() (modal.ClientParams, error) {
+	if c.creds == nil {
 		resolver := c.credResolver
 		if resolver == nil {
 			resolver = DefaultCredentialResolver()
 		}
-		var err error
-		creds, err = resolver.Resolve(c.cfg)
+		creds, err := resolver.Resolve(c.cfg)
 		if err != nil {
-			return nil, err
+			return modal.ClientParams{}, err
 		}
 		c.creds = creds
 	}
-
-	clientParams := modal.ClientParams{
-		TokenID:     creds.TokenID,
-		TokenSecret: creds.TokenSecret,
-		Environment: creds.Environment,
-	}
-	sdkClient, err := newSDKClient(clientParams, nil)
-	if err != nil {
-		return nil, fmt.Errorf("initialize modal sdk client: %w", err)
-	}
-
-	c.backend = &modalSDKBackend{
-		client:       sdkClient,
-		environment:  creds.Environment,
-		clientParams: clientParams,
-	}
-	return c.backend, nil
+	return modal.ClientParams{
+		TokenID:     c.creds.TokenID,
+		TokenSecret: c.creds.TokenSecret,
+		Environment: c.creds.Environment,
+	}, nil
 }
 
 // lockBox serializes work on a box in this process and across processes. The
@@ -556,10 +546,12 @@ func boxLockKey(box *types.Box) string {
 	return box.SandboxID
 }
 
-// CheckAuth verifies Modal credentials and connectivity against the configured Modal app.
+// CheckAuth verifies Modal credentials and connectivity against the configured
+// Modal app. If Modal cannot be reached, it fails within seconds with
+// types.ErrModalUnreachable.
 func (c *ModalClient) CheckAuth(ctx context.Context) error {
 	stop := timing.Start(ctx, "auth.init")
-	backend, err := c.ensureBackend()
+	backend, err := c.connectBackend(ctx, brief)
 	stop()
 	if err != nil {
 		return err
@@ -600,7 +592,7 @@ func (c *ModalClient) Create(ctx context.Context, opts types.CreateOpts) (create
 		return nil, err
 	}
 
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1110,7 +1102,7 @@ func (c *ModalClient) ensureRunning(ctx context.Context, box *types.Box, opts Wa
 		return nil, err
 	}
 
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1451,9 +1443,9 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 	}
 
 	if cur.IsPersistent() {
-		backend, err := c.ensureBackend()
+		backend, err := c.ensureBackend(ctx)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
 		}
 		stop := timing.Start(ctx, "pause.get_sandbox")
 		sb, err := backend.GetSandbox(ctx, cur.SandboxID)
@@ -1485,9 +1477,9 @@ func (c *ModalClient) Pause(ctx context.Context, box *types.Box) (*types.Box, er
 		return c.savePaused(ctx, cur)
 	}
 
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
 	}
 
 	stop := timing.Start(ctx, "pause.get_sandbox")
@@ -1620,7 +1612,7 @@ func (c *ModalClient) snapshot(ctx context.Context, box *types.Box, ttl time.Dur
 		return "", fmt.Errorf("%w: box %q has no sandbox_id or snapshot_image_id", types.ErrInvalidConfig, cur.Name)
 	}
 
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -1823,9 +1815,9 @@ func (c *ModalClient) terminateSandboxOf(ctx context.Context, cur *types.Box) er
 		return nil
 	}
 
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("load sandbox %s: %w", cur.SandboxID, err)
 	}
 
 	stop := timing.Start(ctx, "terminate.get_sandbox")
@@ -1857,7 +1849,7 @@ func (c *ModalClient) ExecStream(ctx context.Context, box *types.Box, cmd []stri
 		return nil, fmt.Errorf("%w: command must not be empty", types.ErrInvalidConfig)
 	}
 
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1884,7 +1876,8 @@ func (c *ModalClient) ExecStream(ctx context.Context, box *types.Box, cmd []stri
 // RefreshStatus queries Modal to determine whether the box is running, paused, or stopped.
 // When a snapshot-backed box turns out to have exited by itself, its exit
 // snapshot is recorded in the store as the box's snapshot; box itself is not
-// modified.
+// modified. If Modal cannot be reached, it fails within seconds with
+// types.ErrModalUnreachable, and another box would fail as well.
 func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.BoxStatus, error) {
 	if box == nil {
 		return "", fmt.Errorf("%w: box is nil", types.ErrInvalidConfig)
@@ -1896,7 +1889,7 @@ func (c *ModalClient) RefreshStatus(ctx context.Context, box *types.Box) (types.
 		return types.StatusStopped, nil
 	}
 
-	backend, err := c.ensureBackend()
+	backend, err := c.connectBackend(ctx, brief)
 	if err != nil {
 		return "", err
 	}
