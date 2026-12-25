@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -228,19 +229,22 @@ func (m *runManager) beginStop() {
 	m.stopOnce.Do(func() {
 		m.mu.Lock()
 		close(m.stopping)
-		runs := append([]*managedRun(nil), m.runs...)
-		m.mu.Unlock()
-		for _, r := range runs {
+		var active []*managedRun
+		for _, r := range m.runs {
 			if !r.finished() {
-				r.stop()
-				r.boxes.removeAll(&m.wg)
+				active = append(active, r)
 			}
 		}
-		for _, r := range runs {
-			if r.finished() {
-				continue
-			}
-			for _, k := range r.boxes.keeping() {
+		m.mu.Unlock()
+		// The log can block if the client does not read it, so it comes second. A
+		// pause, and with it the run, may be done by then; it is logged all the same.
+		start := time.Now()
+		for _, r := range active {
+			r.stop()
+			r.boxes.removeAll(&m.wg)
+		}
+		for _, r := range active {
+			for _, k := range r.boxes.keptSince(start) {
 				if k.pauseFailed {
 					m.logKept(r, k)
 					continue
@@ -447,6 +451,10 @@ type trackedBox struct {
 	// of an output, and stays set. removing is set while a removal is going on.
 	keep, pauseFailed, removing bool // guarded by boxTracker.mu
 
+	// unsaved is the output for which keep was set. Live forgets it once the
+	// sandbox is paused.
+	unsaved *fanout.Unsaved // guarded by boxTracker.mu
+
 	removeMu  sync.Mutex // held while removing or pausing
 	removed   bool       // guarded by removeMu
 	removeErr error      // of the last removal; guarded by removeMu
@@ -639,7 +647,7 @@ func (t *boxTracker) pauseToKeep(ctx context.Context, box *types.Box) (*types.Bo
 		return t.pause(ctx, box)
 	}
 	t.mu.Lock()
-	b.keep = true
+	b.keep, b.unsaved = true, t.live.Unsaved(box.Name)
 	t.mu.Unlock()
 	b.removeMu.Lock()
 	defer b.removeMu.Unlock()
@@ -656,7 +664,7 @@ func (t *boxTracker) pauseToKeep(ctx context.Context, box *types.Box) (*types.Bo
 	}
 	t.mu.Lock()
 	if errors.Is(err, types.ErrSandboxStopped) {
-		b.keep = false // it has ended, and there is no disk to keep
+		b.keep, b.unsaved = false, nil // it has ended, and there is no disk to keep
 	} else {
 		b.pauseFailed = true
 	}
@@ -697,6 +705,21 @@ func (t *boxTracker) keeping() []keptBox {
 	for _, b := range t.boxes {
 		if u := t.live.Unsaved(b.member.Name); u != nil && b.member.EndedAt.IsZero() && !b.removing {
 			out = append(out, keptBox{box: b.member.Box, unsaved: u, pauseFailed: b.pauseFailed})
+		}
+	}
+	return out
+}
+
+// keptSince returns what keeping does, and also the sandboxes that were paused
+// for their output after start.
+func (t *boxTracker) keptSince(start time.Time) []keptBox {
+	out := t.keeping()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, b := range t.boxes {
+		if b.unsaved != nil && b.member.Status == fanout.StatePaused && !b.member.EndedAt.Before(start) &&
+			!slices.ContainsFunc(out, func(k keptBox) bool { return k.box == b.member.Box }) {
+			out = append(out, keptBox{box: b.member.Box, unsaved: b.unsaved})
 		}
 	}
 	return out
