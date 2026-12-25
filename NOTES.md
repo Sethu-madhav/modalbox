@@ -126,12 +126,15 @@ Several modalbox processes often run at once; desktop clients start one `ssh-pro
 
 | Lock | Kind | Purpose |
 | :--- | :--- | :--- |
-| `<box>` | Exclusive | `lockBox`: one wake, pause, snapshot or removal at a time. Waiting ends with the caller's context, because a snapshot can hold the lock for minutes. |
+| `<box>` | Exclusive; shared to check a running box | `lockBox`: one wake, pause, snapshot or removal at a time. Waiting ends with the caller's context, because a snapshot can hold the lock for minutes. `runningShared`: any number of wakes can find out together that the box runs and needs nothing. |
+| `want_<box>` | Exclusive; checked with a shared lock | Held by one that waits for `<box>` exclusively, until it has it. No new shared check begins meanwhile. |
 | `snapshot_<box>` | Exclusive; checked with a shared lock | `markSnapshotting`: the holder of `<box>` is only taking a snapshot of a running sandbox. A wake that finds the sandbox running then returns without `<box>`, so new connections don't wait. A pause doesn't take it. |
 | `create_<box>` | Shared | `markCreating`: tells `reap` that a sandbox may exist before its record does. `Create` holds it until 2 minutes after it returns, so save the box within that time. |
 | `reserve_<box>` | Exclusive | `core.ReserveName`: claims a name before a long create. `recipe prepare` uses it so that two processes don't pay for the same setup. |
 | `run_<run id>` | Exclusive, never waits | `core.LockRun`: `batch.Run` holds it for its own run and, with `--resume`, for the run that it continues. So a held lock means that the run is active or being resumed. |
 
+- **A wake of a running box** (`lockToWake`) connects to Modal before it takes a lock, and then asks under the shared lock whether the sandbox runs. It saves only the activity time, with `UpdateBoxStatus`. If the box needs anything else, the wake releases the shared lock, takes the exclusive one and reads the state again. Never change a shared lock into an exclusive one in place: `flock` may let another process in between, and two processes that both try block each other. Of many wakes of a paused box, one gets the exclusive lock and resumes it, and the others go back to the shared check.
+- **Why there is `want_<box>`.** Checks that overlap would otherwise keep `<box>` shared all the time, and a `pause` or `rm`, which tries every 50 ms, might never get it. With it they wait at most for the checks that have already begun. Versions from before it exclude the shared checks correctly, because they take `<box>` exclusively, but don't announce that they wait, so a steady stream of new connections can delay their `pause`.
 - After you get a reservation, look at local state again: the previous holder may just have finished.
 - The age of a sandbox doesn't tell `reap` whether its create is over, because the creation tag is set before the image build and the wait for a GPU. Call `BoxInProgress` first and read local state after it, not the other way round. Neither covers other machines.
 - **Removing.** `boxops.Remove` and `ForceRemove` delete the record while `<box>` is still locked, through the optional interface `types.BoxRemover`. A wake that gets the lock afterwards finds no record and fails, instead of starting a sandbox that nothing points at.
