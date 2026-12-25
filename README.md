@@ -283,7 +283,7 @@ modalbox setup claude-code --allow-dir ~/renders     # or claude-desktop, codex,
 modalbox setup all --dry-run                         # preview; --uninstall removes it
 ```
 
-- **Box tools:** `modalbox_list`, `_create`, `_wake`, `_pause`, `_exec`, `_status`, `_snapshot`, `_rm`. For `_create`, giving a `gpu` implies the `gpu` profile.
+- **Box tools:** `modalbox_list`, `_create`, `_wake`, `_pause`, `_exec`, `_status`, `_snapshot`, `_rm`. For `_create`, giving a `gpu` implies the `gpu` profile. If the connection breaks and part of a command's output is lost, `_exec` returns an error with the exit code and the output that did arrive.
 - **Run tools:** `modalbox_recipes`, `modalbox_run` (with `dry_run` to see the plan first), `modalbox_run_status`, `modalbox_run_cancel`.
 - All tools refuse arguments they don't know, so a misspelled one has no silent effect.
 

@@ -187,7 +187,8 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 `--after rm` deletes the originals, so an incomplete copy must never count as success. Exit code 0 doesn't prove that the output arrived.
 
-- `ExecCapture` and `ExecWithStdin` fail if stdout broke off, unless the writer is `io.Discard`. `StreamCommand`, which is for live output, only prints a note.
+- The SDK gives up reading an exec's stdout or stderr after 10 failed tries in a row, but `Wait` tries for ever (SDK). After an outage, a command can therefore have exit code 0 and incomplete output. Never ignore an error from reading `ExecPipes`, unless nobody needs that stream.
+- `ExecCapture` and `ExecWithStdin` fail if stdout broke off, unless the writer is `io.Discard`. `StreamCommand`, which is for live output, only prints a note if stdout or stderr did. `modalbox_exec` returns an error with the exit code, followed by the output that did arrive.
 - `ExtractTar` requires the archive's end marker and returns `ErrTruncated` without it. Go's `tar.Reader` alone returns the same `io.EOF` for a stream that ends between two entries.
 - `run` and `fork` both copy through a `Collector` in `internal/batch/collect.go`, into `<dir>/<run id>`. A patch gets its final name with a hard link, not a rename, because a rename replaces an existing file without an error, on Windows too. On a disk without links it is copied into a file that must be new.
 - A fork patch ends with the line `modalbox-patch-complete`, which `cutPatchEnd` checks and removes. The answer of fork's prepare step ends with `done=1`.
