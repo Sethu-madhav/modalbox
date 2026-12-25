@@ -75,8 +75,9 @@ func (e eofReader) Read([]byte) (int, error) { return 0, e.err }
 //     separators and rejects reserved names) abort the extraction: a
 //     well-formed archive of one directory never has them;
 //   - nothing is written through a symlink: every parent directory is checked
-//     with Lstat and must be a real directory, and files are created with
-//     O_EXCL, so an existing name (including a symlink) is an error;
+//     with Lstat and must be a real directory (openParent does this once for
+//     entries that follow each other in one directory), and files are created
+//     with O_EXCL, so an existing name (including a symlink) is an error;
 //   - symlinks are recreated only if their target is relative and stays inside
 //     dest, also when followed through the other links in the archive;
 //     hard links only if they point at a regular file already extracted;
@@ -112,6 +113,9 @@ func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 		}
 	}()
 
+	parent := openParent{root: root}
+	defer parent.close() // before the links are checked, and before the caller renames dest
+
 	tr := tar.NewReader(src)
 	for {
 		hdr, err := tr.Next()
@@ -119,7 +123,7 @@ func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 			if src.ended != nil {
 				return res, ErrTruncated
 			}
-			return res, nil
+			return res, parent.leave()
 		}
 		if err != nil {
 			return res, fmt.Errorf("read archive: %w", err)
@@ -131,23 +135,31 @@ func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 		if name == "." {
 			continue
 		}
-		if err := ensureParents(root, name); err != nil {
+		// Links name a second path, below root, so they don't use the open parent.
+		dir, base := root, name
+		switch hdr.Typeflag {
+		case tar.TypeDir, tar.TypeReg, tar.TypeGNUSparse:
+			dir, base, err = parent.of(name)
+		default:
+			err = ensureParents(root, name)
+		}
+		if err != nil {
 			return res, err
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if fi, err := root.Lstat(name); err == nil {
+			if fi, err := dir.Lstat(base); err == nil {
 				if !fi.IsDir() {
 					return res, fmt.Errorf("archive entry %q: exists and is not a directory", hdr.Name)
 				}
 				continue
 			}
-			if err := root.Mkdir(name, dirPerm(hdr.Mode)); err != nil {
-				return res, fmt.Errorf("create directory %q: %w", name, err)
+			if err := dir.Mkdir(base, dirPerm(hdr.Mode)); err != nil {
+				return res, fmt.Errorf("create directory %q: %w", name, withPath(err, name))
 			}
 			res.Dirs++
 		case tar.TypeReg, tar.TypeGNUSparse: // the reader maps the legacy '\x00' flag to TypeReg
-			n, err := writeFileExclusive(root, name, filePerm(hdr.Mode), tr)
+			n, err := writeFileExclusive(dir, base, name, filePerm(hdr.Mode), tr)
 			res.Bytes += n
 			if err != nil {
 				return res, err
@@ -182,7 +194,7 @@ func ExtractTar(r io.Reader, dest string) (res TarResult, err error) {
 				if oerr != nil {
 					return res, fmt.Errorf("copy %q for hard link %q: %w", target, name, oerr)
 				}
-				n, werr := writeFileExclusive(root, name, fi.Mode().Perm(), src)
+				n, werr := writeFileExclusive(root, name, name, fi.Mode().Perm(), src)
 				_ = src.Close()
 				res.Bytes += n
 				if werr != nil {
@@ -250,19 +262,113 @@ func ensureParents(root *os.Root, name string) error {
 	return nil
 }
 
+// openParent keeps the directory of the last entry open. The entries of a
+// directory follow each other in an archive, and going through its whole path for
+// each of them takes longer than writing a small file. Only one directory is
+// open, and no other is remembered: each change of directory checks all parents.
+//
+// Nothing in an archive can replace a directory that was extracted, but another
+// process can. What goes through sub then still lands in the directory that was
+// checked, never behind a symlink, but perhaps no longer below root. So leave
+// looks for it under its name.
+type openParent struct {
+	root *os.Root
+	dir  string   // path of sub below root
+	sub  *os.Root // nil if none is open
+	// unchecked is the last name used in sub since its parents were checked.
+	unchecked string
+}
+
+// of returns the directory in which to create name, and the name to use there.
+// The parents of name exist afterwards and are real directories.
+func (p *openParent) of(name string) (*os.Root, string, error) {
+	dir, base := path.Dir(name), path.Base(name)
+	// Windows also splits names at a backslash.
+	if dir == "." || strings.Contains(name, `\`) {
+		return p.root, name, ensureParents(p.root, name)
+	}
+	if p.sub != nil && p.dir == dir {
+		p.unchecked = base
+		return p.sub, base, nil
+	}
+	if err := p.leave(); err != nil {
+		return nil, "", err
+	}
+	if p.sub = openRealDir(p.root, dir); p.sub == nil {
+		// Missing, refused or not to be opened. This creates it or says why not.
+		return p.root, name, ensureParents(p.root, name)
+	}
+	p.dir = dir
+	return p.sub, base, nil
+}
+
+// leave closes the open directory. It is an error if the last entry isn't
+// found under its name.
+func (p *openParent) leave() error {
+	last := p.unchecked
+	p.close()
+	if last == "" {
+		return nil
+	}
+	if dir := openRealDir(p.root, p.dir); dir != nil {
+		_, err := dir.Lstat(last)
+		_ = dir.Close()
+		if err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("directory %q was moved or replaced while files were written to it", p.dir)
+}
+
+func (p *openParent) close() {
+	if p.sub != nil {
+		_ = p.sub.Close()
+	}
+	p.sub, p.unchecked = nil, ""
+}
+
+// openRealDir opens dir below root, one path element at a time. It returns nil if
+// one of them is not a real directory or can't be opened.
+func openRealDir(root *os.Root, dir string) *os.Root {
+	at := root
+	for elem := range strings.SplitSeq(dir, "/") {
+		var next *os.Root
+		if fi, err := at.Lstat(elem); err == nil && fi.IsDir() {
+			next, _ = at.OpenRoot(elem)
+		}
+		if at != root {
+			_ = at.Close()
+		}
+		if next == nil {
+			return nil
+		}
+		at = next
+	}
+	return at
+}
+
+// withPath makes err, from an operation in an open parent, name the whole path.
+func withPath(err error, name string) error {
+	if pe, ok := errors.AsType[*fs.PathError](err); ok {
+		pe.Path = name
+	}
+	return err
+}
+
 // nameTaken is the error for an entry whose name exists already. tar archives a
 // file once, so this is nearly always the disk's doing.
 func nameTaken(name string) error {
 	return fmt.Errorf("create %q: %w; this disk may not tell apart names that differ only in upper and lower case", name, fs.ErrExist)
 }
 
-func writeFileExclusive(root *os.Root, name string, perm fs.FileMode, src io.Reader) (int64, error) {
-	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+// writeFileExclusive creates base in dir. Errors call it name.
+func writeFileExclusive(dir *os.Root, base, name string, perm fs.FileMode, src io.Reader) (int64, error) {
+	f, err := dir.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if errors.Is(err, fs.ErrExist) {
 		return 0, nameTaken(name)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("create %q: %w", name, err)
+		return 0, fmt.Errorf("create %q: %w", name, withPath(err, name))
 	}
 	n, err := io.Copy(f, src)
 	if cerr := f.Close(); err == nil {
