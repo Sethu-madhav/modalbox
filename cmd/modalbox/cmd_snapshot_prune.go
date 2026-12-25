@@ -142,11 +142,11 @@ func findUnusedImages(ctx context.Context, st types.Store, defaultImage string, 
 	if !ok {
 		return nil, errors.New("this state store keeps no record of snapshot images")
 	}
-	records, err := index.ListSnapshotImages(ctx)
+	users, boxes, err := snapshotImageUsers(ctx, "", st, defaultImage)
 	if err != nil {
 		return nil, err
 	}
-	boxes, err := st.ListBoxes(ctx)
+	records, err := index.ListSnapshotImages(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -156,23 +156,42 @@ func findUnusedImages(ctx context.Context, st types.Store, defaultImage string, 
 	}
 	res := &pruneResult{Images: []*unusedImage{}}
 	for _, rec := range records {
-		users, err := snapshotImageUsers(ctx, rec.ImageID, "", st, defaultImage)
-		if err != nil {
-			return nil, err
-		}
-		latest := rec.LatestUse()
 		switch {
-		case len(users) > 0:
+		case len(users[rec.ImageID]) > 0:
 			res.InUse++
 		case rec.Keep:
 			res.Kept++
-		case latest.IsZero() || latest.After(usedBefore):
+		case usedRecently(rec, usedBefore):
 			res.Recent++
 		default:
 			res.Images = append(res.Images, &unusedImage{SnapshotImageRecord: *rec, Reason: unusedReason(rec, current)})
 		}
 	}
 	return res, nil
+}
+
+func usedRecently(rec *types.SnapshotImageRecord, usedBefore time.Time) bool {
+	latest := rec.LatestUse()
+	return latest.IsZero() || latest.After(usedBefore)
+}
+
+// stillUnused applies the rules of findUnusedImages to one image, with fresh
+// data. The image's own record is read last: a create notes the use there before
+// it starts a sandbox, and saves the box only afterwards.
+func stillUnused(ctx context.Context, st types.Store, defaultImage string, usedBefore time.Time, imageID string) (bool, error) {
+	index, ok := st.(types.SnapshotImageIndex)
+	if !ok {
+		return false, errors.New("this state store keeps no record of snapshot images")
+	}
+	users, _, err := snapshotImageUsers(ctx, "", st, defaultImage)
+	if err != nil || len(users[imageID]) > 0 {
+		return false, err
+	}
+	rec, err := index.GetSnapshotImage(ctx, imageID)
+	if err != nil || rec == nil {
+		return false, err
+	}
+	return !rec.Keep && !usedRecently(rec, usedBefore), nil
 }
 
 func unusedReason(rec *types.SnapshotImageRecord, boxes map[string]*types.Box) string {
@@ -193,24 +212,21 @@ func unusedReason(rec *types.SnapshotImageRecord, boxes map[string]*types.Box) s
 // pruneImage deletes one image, unless something started to use it since it was
 // listed. What remains is the moment between this check and the delete.
 func pruneImage(ctx context.Context, st types.Store, images types.ImageDeleter, defaultImage string, usedBefore time.Time, img *unusedImage) error {
-	now, err := findUnusedImages(ctx, st, defaultImage, usedBefore)
+	unused, err := stillUnused(ctx, st, defaultImage, usedBefore, img.ImageID)
 	if err != nil {
 		return err
 	}
-	for _, still := range now.Images {
-		if still.ImageID != img.ImageID {
-			continue
-		}
-		if err := images.DeleteImage(ctx, img.ImageID); err != nil {
-			return err
-		}
-		img.Deleted = true
-		if img.BoxName != "" {
-			_ = st.LogEvent(ctx, img.BoxName, types.EventRemoved, fmt.Sprintf("image=%s deleted on Modal by snapshot prune", img.ImageID))
-		}
+	if !unused {
+		img.Skipped = "came into use, or was deleted, since it was listed"
 		return nil
 	}
-	img.Skipped = "came into use, or was deleted, since it was listed"
+	if err := images.DeleteImage(ctx, img.ImageID); err != nil {
+		return err
+	}
+	img.Deleted = true
+	if img.BoxName != "" {
+		_ = st.LogEvent(ctx, img.BoxName, types.EventRemoved, fmt.Sprintf("image=%s deleted on Modal by snapshot prune", img.ImageID))
+	}
 	return nil
 }
 

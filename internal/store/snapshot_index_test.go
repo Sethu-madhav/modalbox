@@ -60,7 +60,14 @@ func TestSnapshotImageIndexAndMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if old := list()["im-old"]; old.LastUsedAt.Before(start) || !old.Keep {
+	old := list()["im-old"]
+	if old.LastUsedAt.Before(start) || !old.Keep {
 		t.Errorf("touched record = %+v", old)
+	}
+	if one, err := st.GetSnapshotImage(ctx, "im-old"); err != nil || one == nil || *one != *old {
+		t.Errorf("GetSnapshotImage = %+v, %v, want %+v", one, err, old)
+	}
+	if one, err := st.GetSnapshotImage(ctx, "im-unknown"); err != nil || one != nil {
+		t.Errorf("GetSnapshotImage without a record = %+v, %v", one, err)
 	}
 }

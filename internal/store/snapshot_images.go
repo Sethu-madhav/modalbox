@@ -92,6 +92,15 @@ func (s *SQLiteStore) ListSnapshotImages(ctx context.Context) ([]*types.Snapshot
 	return s.querySnapshotImages(ctx, "")
 }
 
+// GetSnapshotImage implements types.SnapshotImageIndex.
+func (s *SQLiteStore) GetSnapshotImage(ctx context.Context, imageID string) (*types.SnapshotImageRecord, error) {
+	recs, err := s.querySnapshotImages(ctx, "WHERE image_id = ?", imageID)
+	if err != nil || len(recs) == 0 {
+		return nil, err
+	}
+	return recs[0], nil
+}
+
 // TouchSnapshotImage implements types.SnapshotImageIndex.
 func (s *SQLiteStore) TouchSnapshotImage(ctx context.Context, imageID string) error {
 	if _, err := s.db.ExecContext(ctx, `UPDATE snapshot_images SET last_used_at = ? WHERE image_id = ?;`, formatTime(time.Now()), imageID); err != nil {
@@ -108,11 +117,11 @@ func (s *SQLiteStore) KeepSnapshotImage(ctx context.Context, imageID string) err
 	return nil
 }
 
-func (s *SQLiteStore) querySnapshotImages(ctx context.Context, where string) ([]*types.SnapshotImageRecord, error) {
+func (s *SQLiteStore) querySnapshotImages(ctx context.Context, where string, args ...any) ([]*types.SnapshotImageRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT image_id, kind, sandbox_id, created_at, expires_at, no_expiry, box_name, last_used_at, keep_image
 FROM snapshot_images `+where+`
-ORDER BY rowid;`)
+ORDER BY rowid;`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list snapshot images: %w", err)
 	}

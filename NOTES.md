@@ -108,6 +108,8 @@ The SDK has no call to list snapshots or to read an image's expiry. The `snapsho
 
 **Code that starts a sandbox from an image must call `noteImageUse(ctx, imageID)` before the create call.** Until the box is saved, nothing else shows that the image is in use, and a `snapshot prune --delete` in another process could delete it. `Create` and the wake path already do this.
 
+What counts as a use is decided in one place, `snapshotImageUsers`, for all images at once. Deleting can't be undone, so `prune --delete` asks again right before each delete (`stillUnused`), with fresh data for that image. It reads the image's own record last. A create notes the use there first and saves the box much later, so in the other order a use noted during the check would be missed. The deletes go one at a time on purpose: with several at once, images that are past their check would be deleted even if another process claims them while an earlier delete is under way.
+
 ## 5. Processes, names and cleanup
 
 ### Locks
