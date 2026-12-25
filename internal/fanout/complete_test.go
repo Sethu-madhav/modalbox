@@ -78,6 +78,18 @@ func TestStreamCommandToleratesLostOutput(t *testing.T) {
 	}
 }
 
+func TestStreamCommandMentionsLostStderr(t *testing.T) {
+	lc := &pipesLC{pipes: &types.ExecPipes{Stdout: io.NopCloser(strings.NewReader("all\n")), Stderr: brokenAfter("half\n"), WaitContextFunc: exits(0)}}
+	var out, errOut bytes.Buffer
+	code, _, err := StreamCommand(context.Background(), lc, &types.Box{}, []string{"x"}, nil, 0, Hooks{}, nopWriteCloser{&out}, nopWriteCloser{&errOut})
+	if code != 0 || err != nil || out.String() != "all\n" {
+		t.Errorf("code %d, err %v, out %q; the exit code decides", code, err, out.String())
+	}
+	if got := errOut.String(); !strings.HasPrefix(got, "half\n") || !strings.Contains(got, "stderr: stream reset") {
+		t.Errorf("lost stderr must be mentioned, got %q", got)
+	}
+}
+
 // A background child keeps the output open after the command has exited.
 func TestWaitDrainedStopsAfterGrace(t *testing.T) {
 	r, w := io.Pipe()

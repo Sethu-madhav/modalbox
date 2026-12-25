@@ -103,8 +103,13 @@ func StreamCommand(ctx context.Context, lc types.LifecycleClient, box *types.Box
 		}
 	}
 	res := waitDrained(cctx, pipes, nil, stdoutW, stderrW, OutputDrainGrace)
-	if res.stdoutErr != nil && !res.cut && cctx.Err() == nil {
-		fmt.Fprintf(stderrW, "(modalbox lost part of this command's output: %v)\n", res.stdoutErr)
+	if cctx.Err() == nil {
+		if res.stdoutErr != nil && !res.cut {
+			fmt.Fprintf(stderrW, "(modalbox lost part of this command's output: %v)\n", res.stdoutErr)
+		}
+		if res.stderrErr != nil {
+			fmt.Fprintf(stderrW, "(modalbox lost part of this command's stderr: %v)\n", res.stderrErr)
+		}
 	}
 	if waitErr := res.waitErr; waitErr != nil {
 		var exitErr *types.ExitError
@@ -173,6 +178,9 @@ type drained struct {
 	stdinErr error
 	// stdoutErr is set unless stdout was copied up to its end.
 	stdoutErr error
+	// stderrErr is set if stderr broke off, but not if waitDrained stopped reading
+	// it. ExecWithStdin ignores it, because it uses stderr only in messages.
+	stderrErr error
 	// cut is set when stdoutErr only says that waitDrained stopped reading: ctx
 	// ended, or something held the stream open for longer than grace.
 	cut bool
@@ -212,7 +220,7 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 		return done
 	}
 	stdoutDone := copyStream(pipes.Stdout, stdout)
-	copyStream(pipes.Stderr, stderr) // only used in messages, so its errors do not matter
+	stderrDone := copyStream(pipes.Stderr, stderr)
 	allDone := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -241,6 +249,10 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 		if res.stdoutErr = ctx.Err(); res.stdoutErr == nil {
 			res.stdoutErr = errors.New("the output stream was still open after the command had exited")
 		}
+	}
+	select {
+	case res.stderrErr = <-stderrDone:
+	default:
 	}
 	select {
 	case <-allDone:
