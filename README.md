@@ -284,6 +284,7 @@ modalbox setup all --dry-run                         # preview; --uninstall remo
 - **Box tools:** `modalbox_list`, `_create`, `_wake`, `_pause`, `_exec`, `_status`, `_snapshot`, `_rm`. For `_create`, giving a `gpu` implies the `gpu` profile.
 - **Run tools:** `modalbox_recipes`, `modalbox_run` (with `dry_run` to see the plan first), `modalbox_run_status`, `modalbox_run_cancel`.
 - All tools refuse arguments they don't know, so a misspelled one has no silent effect.
+- **Overlapping calls.** Commands in up to 16 different boxes run at the same time, if the client sends the calls without waiting for each answer. Those in the same box run one after another. `_list` and `modalbox_recipes` are answered meanwhile, but calls that create or change boxes wait for everything before them, and later calls wait for those. Not every client sends overlapping calls: Claude Code's documentation promises them only for tools that change nothing, so `_exec` calls of one conversation may still come one by one, and Codex has a setting for it, `supports_parallel_tool_calls`, which is off by default.
 
 **An agent can upload any file in an allowed directory** to a sandbox with network access, so allow only directories you would share. `--allow-dir` can be repeated, and `setup` writes it into the client's registration. Running `setup` again without it keeps the registered directories; with it, they are replaced. If none are registered, runs may use the directory the server was started in, or no local files at all if that is, or contains, your home directory.
 
