@@ -9,6 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -34,6 +37,14 @@ const (
 // context detached from Ctrl-C so an interrupted fan-out still parks or removes
 // its sandboxes. A pause gets at least types.PauseTimeout.
 const DefaultAfterTimeout = 5 * time.Minute
+
+// unreachableRetry is how long --after is tried again while Modal cannot be
+// reached. What ended the work in a sandbox is often the same outage, and a
+// sandbox that is given up here is billed until somebody notices.
+const (
+	unreachableRetry        = 2 * time.Minute
+	unreachableRetryMaxWait = 10 * time.Second
+)
 
 // ErrNotStarted is the CreateError of a member whose create never began
 // because the run was interrupted first.
@@ -373,6 +384,31 @@ func (f *Fleet) applyAfter(ctx context.Context, m *Member, after string) {
 	f.Console.ReportUnsaved(m, u, after)
 }
 
+// whileUnreachable calls teardown, which must be safe to repeat, until it succeeds
+// or fails for another reason than that Modal cannot be reached, for up to
+// unreachableRetry.
+func (f *Fleet) whileUnreachable(ctx context.Context, m *Member, what string, teardown func() error) error {
+	deadline := time.Now().Add(unreachableRetry)
+	for wait := time.Second; ; wait = min(2*wait, unreachableRetryMaxWait) {
+		err := teardown()
+		if !isUnreachable(err) || !time.Now().Add(wait).Before(deadline) {
+			return err
+		}
+		if wait == time.Second {
+			f.Console.Progressf("[%s] %s failed, trying again for up to %s: %v", m.Name, what, unreachableRetry, err)
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+
+func isUnreachable(err error) bool {
+	return errors.Is(err, types.ErrModalUnreachable) || status.Code(err) == codes.Unavailable
+}
+
 // end pauses or removes m.
 func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.afterTimeout(after))
@@ -380,7 +416,11 @@ func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 	switch after {
 	case AfterPause:
 		f.Live.set(m.Name, doingPause)
-		updated, err := f.Pause(actx, m.Box)
+		var updated *types.Box
+		err := f.whileUnreachable(actx, m, "pause", func() (err error) {
+			updated, err = f.Pause(actx, m.Box)
+			return err
+		})
 		if errors.Is(err, ErrAlreadyRemoved) {
 			m.Status = StateRemoved
 			m.markEnded(time.Now())
@@ -413,7 +453,10 @@ func (f *Fleet) end(ctx context.Context, m *Member, after string) {
 		f.Console.Progressf("[%s] paused ($0/hr)", m.Name)
 	case AfterRm:
 		f.Live.set(m.Name, doingRemove)
-		if err := f.Remove(actx, m.Box, f.Console.ErrWriter()); err != nil {
+		err := f.whileUnreachable(actx, m, "rm", func() error {
+			return f.Remove(actx, m.Box, f.Console.ErrWriter())
+		})
+		if err != nil {
 			f.Live.set(m.Name, doingRemoveError)
 			m.Status = StateRmFailed
 			m.AfterError = err.Error()

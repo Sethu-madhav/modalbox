@@ -30,6 +30,11 @@ const (
 	prepareTimeout        = 2 * time.Minute
 	transferTimeout       = 30 * time.Minute
 	probeTimeout          = 30 * time.Second
+
+	// archiverGrace is how long a failed upload waits for the reader of the local
+	// files, which may know the reason but may also be stuck, for example on a
+	// network disk, while the sandbox is billed.
+	archiverGrace = 2 * time.Second
 )
 
 // prepareScript creates the output directory $1 and the input directory $2 if
@@ -645,7 +650,9 @@ func (r *runner) work(ctx context.Context, s *Sandbox) {
 	if err := r.prepare(work, s); err != nil {
 		s.PrepareError = err.Error()
 		if ctx.Err() == nil {
-			if info, _ := r.checkEnded(ctx, s, true); info != nil {
+			// After a lost input, another exec would only wait for the same
+			// connection, while the sandbox is billed.
+			if info, _ := r.checkEnded(ctx, s, !fanout.IsInputLost(err)); info != nil {
 				s.PrepareError = info.Summary()
 				s.wantsReplacement = info.IsInfrastructureLoss() || r.queue != nil && info.ShouldReplaceWorker()
 			}
@@ -735,6 +742,8 @@ func writeInput(w io.Writer, local, fileName string, compress bool) (fanout.TarR
 	return res, bw.Flush()
 }
 
+var archiveInput = writeInput // replaced by a test
+
 // upload streams one input into the sandbox as a tar archive on stdin,
 // compressed if compress is set, which needs gzip there.
 func (r *runner) upload(ctx context.Context, s *Sandbox, in Input, compress bool) (fanout.TarResult, error) {
@@ -746,9 +755,10 @@ func (r *runner) upload(ctx context.Context, s *Sandbox, in Input, compress bool
 	var res fanout.TarResult
 	var readErr error
 	written := make(chan struct{})
+	archive := archiveInput
 	go func() {
 		defer close(written)
-		res, readErr = writeInput(pw, in.Local, fileName, compress)
+		res, readErr = archive(pw, in.Local, fileName, compress)
 		_ = pw.CloseWithError(readErr)
 	}()
 
@@ -761,7 +771,18 @@ func (r *runner) upload(ctx context.Context, s *Sandbox, in Input, compress bool
 	argv := core.DevArgv("/", []string{"/bin/bash", "-c", script, "modalbox-run-input", destDir})
 	code, stderr, err := fanout.ExecWithStdin(uctx, r.deps.Lifecycle, s.Box, argv, nil, transferTimeout, pr, io.Discard)
 	_ = pr.CloseWithError(io.ErrClosedPipe) // unblock the archiver if the exec ended early
-	<-written
+	var stuck <-chan time.Time
+	if err != nil || code != 0 {
+		stuck = time.After(archiverGrace)
+	}
+	select {
+	case <-written:
+	case <-stuck:
+		if err == nil {
+			err = fanout.ExitErrorWithStderr(code, stderr)
+		}
+		return fanout.TarResult{}, err // res still belongs to the archiver
+	}
 	if readErr != nil && !errors.Is(readErr, io.ErrClosedPipe) {
 		// Reading the input failed here. The box saw only a stream that stops,
 		// and its complaint about that would hide the reason.
