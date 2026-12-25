@@ -14,6 +14,16 @@ Each platform statement has one of these sources:
 - The module path is also the package path: `github.com/modal-labs/modal-client/go`, package `modal`. There is no `/modal` subpackage.
 - Create a client with `modal.NewClient()` or `modal.NewClientWithOptions(&modal.ClientParams{TokenID, TokenSecret, Environment})`.
 
+### Connecting
+
+**The SDK's constructor can block for 60 seconds** (SDK; also measured with local addresses that refuse or drop connections, not with Modal's servers). It has two servers by default. With more than one it returns only when one is connected or after 60 seconds, even if every attempt fails at once, and it takes no context. It also reads its settings from the environment, so `newSDKClient` holds `sdkEnvMu` and its overrides until the constructor returns. With one server it returns immediately, and the first request connects.
+
+`connectSDKClient` in `internal/core/sdk_connect.go` therefore creates one client per server and chooses between them by the SDK's rules: the next server starts when the one before it has failed, or after 3 seconds. No constructor blocks, and nothing is left running when the caller gives up. The SDK exposes neither its list of servers nor a client's connection. `sdkServers` reads an unexported field, and `sdkConn` finds the connection with a request that an interceptor stops. After an SDK upgrade, `TestSDKServers` fails if the field is gone; compare `dialWithFallbacks` by hand.
+
+- **Two kinds of patience.** `RefreshStatus` and `CheckAuth` are `brief`: they fail with `types.ErrModalUnreachable` after 6 seconds, or as soon as every server has failed once. gRPC reports that only after it has tried all addresses of a server, IPv4 and IPv6, or the proxy from `HTTPS_PROXY`. A separate test connection would not know about the proxy. Everything else is `patient`, and tries for 60 seconds as the SDK does. Only the connection has these limits, never the requests that follow.
+- **Callers that wait at the same time share one attempt** and its result, per kind of patience. A failure is not kept, because `mcp` and `serve` run for a long time: the next caller tries again. A loop over boxes should stop at the first `ErrModalUnreachable`, as `ls --refresh` does.
+- A caller that shows the local record after a failed check has to say so.
+
 ## 2. Persistent sandboxes (`sx-`)
 
 `dev` and `lite` boxes ask for a persistent sandbox (`ExperimentalPersistent: true`) and are paused and resumed with `ExperimentalPause` and `ExperimentalResume`.
@@ -24,7 +34,7 @@ Each platform statement has one of these sources:
 
 **Create waits for the first session.** Modal answers a create before the sandbox runs. Up to v0.12.0 the SDK returned at that point, and an exec in the next few seconds failed with `SandboxPaused` (observed 2026-12-24: 5 of 6 sandboxes; all accepted one 4 s later). Every modalbox up to v0.2.0 therefore fails to create a persistent box with "bootstrap persistent sandbox". v0.12.1 waits. If that wait fails or is interrupted, `Sandboxes.Create` returns no handle for a sandbox that may be running, so `noteCreatedSandbox` records its ID from the RPC and `CreateSandbox` terminates it.
 
-**Only a wake may resume.** By default, v0.12.1 resumes a paused sandbox on every exec, snapshot and `WaitUntilReady`, so `modalbox ls` would wake every paused box. `newSDKClient` turns this off with `MODAL_SANDBOX_EXPLICIT_RESUME`, the only way besides the user's `.modal.toml` (SDK). Create clients only through it.
+**Only a wake may resume.** By default, v0.12.1 resumes a paused sandbox on every exec, snapshot and `WaitUntilReady`, so `modalbox ls` would wake every paused box. `newSDKClient` turns this off with `MODAL_SANDBOX_EXPLICIT_RESUME`, the only way besides the user's `.modal.toml` (SDK). Create clients only through `connectSDKClient`, which calls it.
 
 **Pause has to wait.** `ExperimentalPause` returns when Modal has accepted the request, unless `Wait` is set. Only the wait reports that the state could not be saved (SDK).
 

@@ -161,7 +161,7 @@ func (c *ModalClient) SandboxCost(ctx context.Context, q CostQuery) (*CostReport
 	if now.Sub(since) > MaxCostWindow+time.Hour {
 		return nil, fmt.Errorf("%w: cost window starting %s is longer than Modal's maximum of 7 days", types.ErrInvalidConfig, since.Format(time.RFC3339))
 	}
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +250,7 @@ func sortCostGroups(groups []CostGroup) {
 // that carry TagMarker, with their tags. Persistent sx- sandboxes are
 // not tagged and are therefore never listed.
 func (c *ModalClient) ListManagedSandboxes(ctx context.Context) (*SandboxListing, error) {
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -281,9 +281,9 @@ func (c *ModalClient) TerminateSandbox(ctx context.Context, sandboxID string) er
 	if sandboxID == "" {
 		return fmt.Errorf("%w: sandbox id is required", types.ErrInvalidConfig)
 	}
-	backend, err := c.ensureBackend()
+	backend, err := c.ensureBackend(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("load sandbox %s: %w", sandboxID, err)
 	}
 	sb, err := backend.GetSandbox(ctx, sandboxID)
 	if err != nil {
@@ -347,7 +347,7 @@ func (b *modalSDKBackend) ListSandboxes(ctx context.Context, appName string, tag
 		return nil, err
 	}
 
-	v1Client, err := newSandboxV1ProfileClient(b.clientParams)
+	v1Client, err := newSandboxV1ProfileClient(ctx, b.clientParams)
 	if err != nil {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("could not open a V1 listing client, so GPU (V1) sandboxes may be missing: %v", err))
 		return out, nil
@@ -396,8 +396,8 @@ func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environ
 
 // newSandboxV1ProfileClient creates a Modal client whose profile has
 // SandboxV2 disabled.
-func newSandboxV1ProfileClient(params modal.ClientParams) (*modal.Client, error) {
-	return newSDKClient(params, map[string]string{"MODAL_SANDBOX_V2": "0"})
+func newSandboxV1ProfileClient(ctx context.Context, params modal.ClientParams) (*modal.Client, error) {
+	return connectSDKClient(ctx, params, map[string]string{"MODAL_SANDBOX_V2": "0"}, limitsFor[patient])
 }
 
 // SandboxStats calls App.Sandboxes.Stats (Modal Go SDK >= 0.11.2).

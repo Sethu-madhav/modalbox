@@ -235,6 +235,8 @@ modalbox pause --all
 
 SSH and SFTP run over Modal's exec stream into an on-demand `sshd -i`, so no SSH port is open. A box has no open ports at all unless you ask for them with `--port` or use a recipe that lists some.
 
+`ls` shows what this machine has on record. `ls --refresh` and `status` ask Modal first. If they can't connect within 6 seconds, or every server refuses, they print a warning and show the record, which can be out of date; `doctor` reports a failure. Commands that start, change or remove a box try for a minute. Ctrl-C ends the wait at once.
+
 **A port you expose is public.** `--port 3000` gives the box a Modal tunnel URL for that port, and anyone who has the URL can use whatever listens there. modalbox puts no login in front of it. To reach a port privately, leave out `--port` and forward it over SSH: `modalbox tunnel dev1 3000` (binds `127.0.0.1` by default; `<local>:<remote>` and multiple ports work too, or pass `-L` to `modalbox ssh`). `modalbox status <box>` lists the exposed ports and who can reach them.
 
 Every box has Ubuntu 24.04, Python 3 and `git`. `dev` boxes also have `claude`, `codex`, Go, Node.js 22, `gh`, a C compiler, `ripgrep`, `fd` and `tmux`, and Docker, which starts on first use. `lite` and `gpu` boxes leave these out so that their image stays small; install what a job needs with `sudo apt-get install` (`build-essential python3-dev` for Python packages that compile), and Python packages in a virtual environment (`python3 -m venv`).

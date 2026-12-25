@@ -352,7 +352,7 @@ func TestNewSandboxV1ProfileClientRestoresEnv(t *testing.T) {
 	params := modal.ClientParams{TokenID: "ak-test", TokenSecret: "as-test"}
 
 	t.Setenv("MODAL_SANDBOX_V2", "1")
-	c, err := newSandboxV1ProfileClient(params)
+	c, err := newSandboxV1ProfileClient(context.Background(), params)
 	if err != nil {
 		t.Fatalf("newSandboxV1ProfileClient error = %v", err)
 	}
@@ -364,7 +364,7 @@ func TestNewSandboxV1ProfileClientRestoresEnv(t *testing.T) {
 	if err := os.Unsetenv("MODAL_SANDBOX_V2"); err != nil {
 		t.Fatal(err)
 	}
-	c, err = newSandboxV1ProfileClient(params)
+	c, err = newSandboxV1ProfileClient(context.Background(), params)
 	if err != nil {
 		t.Fatalf("newSandboxV1ProfileClient error = %v", err)
 	}

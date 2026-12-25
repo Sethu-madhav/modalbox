@@ -9,7 +9,7 @@ import (
 	"google.golang.org/grpc"
 )
 
-// sdkEnvMu serializes the brief environment overrides in newSDKClient.
+// sdkEnvMu serializes the environment overrides in newSDKClient.
 var sdkEnvMu sync.Mutex
 
 // newSDKClient creates a Modal client that never resumes a paused persistent
@@ -20,6 +20,9 @@ var sdkEnvMu sync.Mutex
 // The SDK reads this setting, and those in env, only from the environment or
 // its unexported config type while a client is constructed. So the variables
 // are set for that long and then restored.
+//
+// Call connectSDKClient instead: with several servers, which is the default, this
+// blocks for up to 60 s and holds sdkEnvMu.
 func newSDKClient(params modal.ClientParams, env map[string]string) (*modal.Client, error) {
 	sdkEnvMu.Lock()
 	defer sdkEnvMu.Unlock()
@@ -40,7 +43,7 @@ func newSDKClient(params modal.ClientParams, env map[string]string) (*modal.Clie
 			}
 		}()
 	}
-	params.GRPCUnaryInterceptors = append([]grpc.UnaryClientInterceptor{noteCreatedSandbox}, params.GRPCUnaryInterceptors...)
+	params.GRPCUnaryInterceptors = append([]grpc.UnaryClientInterceptor{answerProbe, noteCreatedSandbox}, params.GRPCUnaryInterceptors...)
 	return modal.NewClientWithOptions(&params)
 }
 
