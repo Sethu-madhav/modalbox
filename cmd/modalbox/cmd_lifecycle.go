@@ -132,7 +132,17 @@ func newPauseCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pause [<name> | --all]",
 		Short: "Pause a running devbox or all running devboxes ($0/hr idle)",
-		Args:  cobra.MaximumNArgs(1),
+		Long: `Pauses a box, so that it costs nothing while it is idle. A persistent box is
+paused as it is. Of any other, such as a GPU box, the disk is saved as a snapshot
+and the sandbox ends, which can take minutes with a large disk; the box is billed
+until then.
+
+--all pauses up to 8 boxes at the same time and reports them in the order of
+` + "`modalbox ls`" + `. If one cannot be paused, the others still are, and the command
+names those that may still be running and exits with an error. After Ctrl-C it
+starts no more pauses. A box whose snapshot was not finished keeps running; one
+whose snapshot exists is still paused.`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			out := cmd.OutOrStdout()
@@ -271,6 +281,35 @@ func filterRunningBoxes(boxes []*types.Box) []*types.Box {
 	return running
 }
 
+const (
+	// pauseAllConcurrency is how many boxes `pause --all` pauses at once. How many
+	// snapshots Modal takes at the same time for one workspace is unknown.
+	pauseAllConcurrency = 8
+
+	// pauseAllBoxTimeout is the time each box gets, counted from the start of its
+	// own pause. Before that the box may have to wait for a snapshot that another
+	// process takes of it, so it is longer than types.PauseTimeout.
+	pauseAllBoxTimeout = 2 * types.PauseTimeout
+
+	// pauseAllStatusEvery is how often a long pause says what it waits for.
+	pauseAllStatusEvery = 30 * time.Second
+)
+
+var errPauseNotStarted = errors.New("interrupted before its pause began, so it was left running")
+
+type pauseResult struct {
+	index int
+	box   *types.Box
+	err   error
+}
+
+// pauseAllBoxes pauses the running ones of boxes, several at a time, because each
+// is billed until its own pause is done. A failure does not affect the others.
+// Once ctx is cancelled it starts no more pauses, but waits for those under way.
+//
+// Results are printed by this goroutine only and in the order of boxes, so one
+// that takes long holds back those after it. Until then the status lines on
+// errOut tell about them.
 func pauseAllBoxes(
 	ctx context.Context,
 	boxes []*types.Box,
@@ -282,33 +321,123 @@ func pauseAllBoxes(
 		fmt.Fprintln(out, "All boxes are already paused ($0/hr idle).")
 		return nil
 	}
+	if len(running) > 1 {
+		fmt.Fprintf(errOut, "Pausing %d boxes, up to %d at a time: %s\n", len(running), pauseAllConcurrency, boxNames(running))
+	}
+
+	started := make(chan int, len(running))
+	finished := make(chan pauseResult, len(running))
+	queue := make(chan int, len(running))
+	for i := range running {
+		queue <- i
+	}
+	close(queue)
+	for range min(pauseAllConcurrency, len(running)) {
+		go func() {
+			for i := range queue {
+				if ctx.Err() != nil {
+					finished <- pauseResult{index: i, err: errPauseNotStarted}
+					continue
+				}
+				started <- i
+				boxCtx, cancel := context.WithTimeout(ctx, pauseAllBoxTimeout)
+				box, err := pauseFn(boxCtx, running[i])
+				cancel()
+				finished <- pauseResult{index: i, box: box, err: err}
+			}
+		}()
+	}
 
 	var (
+		begun       = make([]bool, len(running))
+		results     = make([]*pauseResult, len(running))
+		since       = time.Now()
+		status      = time.NewTicker(pauseAllStatusEvery)
 		pausedCount int
 		errs        []error
+		mayRun      []*types.Box
 	)
-	for _, b := range running {
-		updated, err := pauseFn(ctx, b)
-		if err != nil {
-			fmt.Fprintf(errOut, "Error pausing box %q: %v\n", b.Name, err)
-			errs = append(errs, fmt.Errorf("pause %s: %w", b.Name, err))
+	defer status.Stop()
+	for next := 0; next < len(running); {
+		select {
+		case i := <-started:
+			begun[i] = true
 			continue
+		case <-status.C:
+			fmt.Fprintln(errOut, pauseAllStatus(running, begun, results, time.Since(since)))
+			continue
+		case r := <-finished:
+			results[r.index] = &r
 		}
-		if updated == nil {
-			updated = b
+		for ; next < len(running) && results[next] != nil; next++ {
+			b, r := running[next], results[next]
+			if r.err != nil {
+				fmt.Fprintf(errOut, "Error pausing box %q: %v\n", b.Name, r.err)
+				errs = append(errs, fmt.Errorf("pause %s: %w", b.Name, r.err))
+				if !boxops.IsGone(r.err) && !errors.Is(r.err, types.ErrPausedNotSaved) {
+					mayRun = append(mayRun, b)
+				}
+				continue
+			}
+			pausedCount++
+			updated := r.box
+			if updated == nil {
+				updated = b
+			}
+			text := fmt.Sprintf("Paused box %q ($0/hr idle).\n", updated.Name)
+			if updated.SnapshotImageID != "" {
+				text += fmt.Sprintf("  Snapshot: %s\n", formatPauseSnapshot(updated))
+			}
+			fmt.Fprint(out, text)
+			printBoxWarning(errOut, updated)
 		}
-		pausedCount++
-		fmt.Fprintf(out, "Paused box %q ($0/hr idle).\n", updated.Name)
-		if updated.SnapshotImageID != "" {
-			fmt.Fprintf(out, "  Snapshot: %s\n", formatPauseSnapshot(updated))
-		}
-		printBoxWarning(errOut, updated)
 	}
 
 	if pausedCount > 0 {
 		fmt.Fprintf(out, "Paused %d box(es) ($0/hr idle).\n", pausedCount)
 	}
+	if len(mayRun) > 0 {
+		fmt.Fprintf(errOut, "May still be running and billed: %s. Run `modalbox pause --all` again.\n", boxNames(mayRun))
+	}
 	return errors.Join(errs...)
+}
+
+// pauseAllStatus names the boxes that `pause --all` waits for and those it could
+// not pause.
+func pauseAllStatus(boxes []*types.Box, begun []bool, results []*pauseResult, elapsed time.Duration) string {
+	var pausing, failed []*types.Box
+	paused, waiting := 0, 0
+	for i, b := range boxes {
+		switch r := results[i]; {
+		case r != nil && r.err != nil:
+			failed = append(failed, b)
+		case r != nil:
+			paused++
+		case begun[i]:
+			pausing = append(pausing, b)
+		default:
+			waiting++
+		}
+	}
+	text := fmt.Sprintf("After %s: %d of %d paused", elapsed.Round(time.Second), paused, len(boxes))
+	if len(pausing) > 0 {
+		text += "; still pausing " + boxNames(pausing)
+	}
+	if waiting > 0 {
+		text += fmt.Sprintf("; %d not started yet", waiting)
+	}
+	if len(failed) > 0 {
+		text += "; failed: " + boxNames(failed)
+	}
+	return text
+}
+
+func boxNames(boxes []*types.Box) string {
+	names := make([]string, len(boxes))
+	for i, b := range boxes {
+		names[i] = b.Name
+	}
+	return strings.Join(names, ", ")
 }
 
 type rmDeps struct {

@@ -83,6 +83,12 @@ These are all GPU boxes, and `dev` and `lite` boxes after the fallback. The SDK 
 
 **Pause** takes a snapshot with `NoExpiryTTL`, records it, and then terminates the sandbox. Once the snapshot exists, the rest ignores cancellation and has `types.SandboxCleanupTimeout`. If the sandbox can't be terminated, the box stays recorded as running and gets the image as an `ImageKindSaved` one: as a pause image it would count as the box's last state, and the next wake would lose what the sandbox did afterwards.
 
+**Pausing all boxes.** `pauseAllBoxes` in `cmd/modalbox` runs up to 8 pauses at once with one client and one store. How many snapshots or pauses Modal handles at the same time for a workspace is unknown, and so is whether they slow each other down; 8 is a guess. Keep these properties:
+
+- Each box has its own time limit, `pauseAllBoxTimeout`, which starts with its own pause and not while it waits for a free place. It is longer than `types.PauseTimeout` because the box may first wait for the lock while another process takes a snapshot. A limit is needed: for a persistent sandbox the SDK waits without one until the session has stopped (SDK).
+- After a cancellation no pause begins, but the command waits for those under way, because one that has its snapshot still ends its sandbox and saves the box.
+- Only one goroutine prints, in the order of the list. A slow box therefore holds back the lines of those after it, which is why there are status lines.
+
 **Exit snapshots.** With `enable_exit_snapshot`, Modal also saves the disk whenever the sandbox exits. We can't choose the lifetime of that image; it is 30 days (docs). If Modal rejects the option, the box is created without it and gets `ExitSnapshotRejected`, because its files are then lost if it stops by itself.
 
 **Which snapshot a wake uses:**

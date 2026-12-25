@@ -247,6 +247,8 @@ Every box has Ubuntu 24.04, Python 3 and `git`. `dev` boxes also have `claude`, 
 
 Persistent sandboxes are not available in every workspace. Where Modal refuses them, `dev` and `lite` boxes are snapshot-backed like `gpu` ones.
 
+`modalbox pause --all` pauses up to 8 boxes at the same time, because each is billed until its own pause is done. It reports them in the order of `modalbox ls`, and while a large disk is being saved it says every 30 seconds what it is waiting for. If a box can't be paused, the others still are; the command names every box that may still be running and exits with an error. After Ctrl-C it starts no more pauses. A box whose snapshot wasn't finished keeps running, and one whose snapshot exists is still paused.
+
 ### Editors and SSH clients
 
 `modalbox init` writes a `Host modalbox-*` block, so any OpenSSH client can connect to `modalbox-<box>` as user `dev`:
