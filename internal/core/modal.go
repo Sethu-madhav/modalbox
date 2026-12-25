@@ -230,6 +230,7 @@ func (s *modalSDKSandbox) Status(ctx context.Context) (*modal.SandboxStatus, err
 
 func (s *modalSDKSandbox) Terminate(ctx context.Context, wait bool) (int, error) {
 	s.handles.drop(s.sb.SandboxID)
+	defer s.handles.drop(s.sb.SandboxID) // of a command that ended meanwhile
 	return s.sb.Terminate(ctx, &modal.SandboxTerminateParams{Wait: wait})
 }
 
@@ -296,15 +297,17 @@ func (s *modalSDKSandbox) Exec(ctx context.Context, cmd []string, params *modal.
 	if err != nil {
 		return nil, err
 	}
+	// Once, because after that the handle may belong to the next command.
+	putBack := sync.OnceFunc(func() { s.handles.put(sb) })
 	return &types.ExecPipes{
 		Stdin:  cp.Stdin,
 		Stdout: cp.Stdout,
 		Stderr: cp.Stderr,
 		WaitContextFunc: func(wctx context.Context) (int, error) {
 			code, err := cp.Wait(wctx, nil)
-			// Killed by a signal, perhaps because the sandbox is ending.
-			if err == nil && code < 128 {
-				s.handles.put(sb)
+			// 128 and up: killed by a signal, perhaps because the sandbox is ending.
+			if err == nil && code >= 0 && code < 128 {
+				putBack()
 			}
 			return code, err
 		},

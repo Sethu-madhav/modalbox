@@ -40,6 +40,7 @@ type execServer struct {
 	taskLookups int
 	access      int
 	generation  int64 // of the sx- sandbox; 0: paused
+	onTerminate func()
 }
 
 type execRouter struct {
@@ -123,6 +124,9 @@ func (s *execServer) SxSandboxSessionWaitStart(context.Context, *pb.SxSandboxSes
 }
 
 func (s *execServer) SandboxTerminate(context.Context, *pb.SandboxTerminateRequest) (*pb.SandboxTerminateResponse, error) {
+	if s.onTerminate != nil {
+		s.onTerminate()
+	}
 	return &pb.SandboxTerminateResponse{}, nil
 }
 
@@ -306,6 +310,30 @@ func TestConcurrentExecsDoNotShareAHandle(t *testing.T) {
 	wantLookups(t, srv, 2, "after both")
 }
 
+// Asking twice for the exit code must not offer a handle that the next command has.
+func TestSecondWaitDoesNotOfferTheHandleAgain(t *testing.T) {
+	b, srv := newExecServer(t)
+	first, err := startExec(t, b, testSandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishExec(t, first)
+	second, err := startExec(t, b, testSandbox) // on the first one's handle
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.WaitContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	third, err := startExec(t, b, testSandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLookups(t, srv, 2, "a third command while the second has the handle")
+	finishExec(t, second)
+	finishExec(t, third)
+}
+
 func TestExecAsksAgainWhenTheHandleMayBeStale(t *testing.T) {
 	setSince := func(b *modalSDKBackend, since time.Time) {
 		b.execHandles.mu.Lock()
@@ -338,13 +366,29 @@ func TestExecAsksAgainWhenTheHandleMayBeStale(t *testing.T) {
 		})
 	}
 
-	t.Run("killed by a signal", func(t *testing.T) {
+	t.Run("ended while terminating", func(t *testing.T) {
 		b, srv := newExecServer(t)
-		srv.router.code = 137
+		sb, err := b.GetSandbox(t.Context(), testSandbox)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.onTerminate = func() { runExec(t, b, testSandbox) }
+		if _, err := sb.Terminate(t.Context(), false); err != nil {
+			t.Fatal(err)
+		}
 		runExec(t, b, testSandbox)
-		runExec(t, b, testSandbox)
-		wantLookups(t, srv, 2, "after exit code 137")
+		wantLookups(t, srv, 2, "after a command that ended while terminating")
 	})
+
+	for _, code := range []int32{128, 137, 255, -1} {
+		t.Run(fmt.Sprintf("exit code %d", code), func(t *testing.T) {
+			b, srv := newExecServer(t)
+			srv.router.code = code
+			runExec(t, b, testSandbox)
+			runExec(t, b, testSandbox)
+			wantLookups(t, srv, 2, "after that")
+		})
+	}
 
 	t.Run("wait failed", func(t *testing.T) {
 		b, srv := newExecServer(t)
