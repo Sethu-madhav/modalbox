@@ -186,7 +186,7 @@ type drained struct {
 	cut bool
 }
 
-// waitDrained feeds stdin to the exec (nil closes it at once), copies its
+// waitDrained feeds stdin to the exec (nil closes it, without waiting for that), copies its
 // stdout/stderr into the writers while waiting for it to exit, and after exit
 // keeps draining output for up to grace (0 = until ctx is done); then, or if ctx
 // ends first, the streams are closed so the caller stops waiting.
@@ -196,7 +196,8 @@ func waitDrained(ctx context.Context, pipes *types.ExecPipes, stdin io.Reader, s
 	switch {
 	case stdin == nil:
 		if pipes.Stdin != nil {
-			_ = pipes.Stdin.Close()
+			// The EOF takes a round trip, in which the output can be read already.
+			go func() { _ = pipes.Stdin.Close() }()
 		}
 	case pipes.Stdin == nil:
 		stdinDone = make(chan error, 1)

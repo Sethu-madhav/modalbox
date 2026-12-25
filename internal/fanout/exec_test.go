@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
@@ -81,5 +82,53 @@ func TestExecWithStdinReportsSendFailure(t *testing.T) {
 	code, stderr, err = ExecWithStdin(context.Background(), lc, &types.Box{}, []string{"x"}, nil, 0, strings.NewReader("abc"), io.Discard)
 	if err != nil || code != 2 || stderr != "err text" || lc.stdin.data.String() != "abc" || !lc.stdin.closed {
 		t.Fatalf("code=%d stderr=%q err=%v data=%q", code, stderr, err, lc.stdin.data.String())
+	}
+}
+
+// gatedStdin answers the EOF only after the output has been read.
+type gatedStdin struct {
+	recordingStdin
+	outputRead <-chan struct{}
+	closed     chan struct{}
+}
+
+func (g *gatedStdin) Close() error {
+	<-g.outputRead
+	close(g.closed)
+	return errors.New("the command has exited already")
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Without input, neither the output nor the exit code waits for the round trip of
+// the EOF, and a command that has exited before it arrives has not failed.
+func TestOutputIsReadBeforeTheEOFIsAnswered(t *testing.T) {
+	read := make(chan struct{})
+	stdin := &gatedStdin{outputRead: read, closed: make(chan struct{})}
+	lc := &pipesLC{pipes: &types.ExecPipes{Stdin: stdin, Stdout: io.NopCloser(strings.NewReader("out")), WaitContextFunc: exits(0)}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := ExecCapture(ctx, lc, &types.Box{}, []string{"x"}, nil, 0, writerFunc(func(p []byte) (int, error) {
+			close(read)
+			return len(p), nil
+		}))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("ExecCapture: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the output was not read while the EOF was on its way")
+	}
+	select {
+	case <-stdin.closed:
+	case <-ctx.Done():
+		t.Error("no EOF was sent")
 	}
 }

@@ -1249,8 +1249,10 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 	if pipes == nil {
 		return withWarnings(toolErrorResult(fmt.Sprintf("exec in box %q returned nil pipes", name)), warnings)
 	}
+	// The EOF, the output and the exit code take a round trip each, so ask for all
+	// of them at once.
 	if pipes.Stdin != nil {
-		_ = pipes.Stdin.Close()
+		go func() { _ = pipes.Stdin.Close() }()
 	}
 
 	var stdoutBuf, stderrBuf bytes.Buffer
@@ -1258,9 +1260,11 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 	var wg sync.WaitGroup
 	wg.Go(func() { stdoutErr = readExecOutput(&stdoutBuf, pipes.Stdout) })
 	wg.Go(func() { stderrErr = readExecOutput(&stderrBuf, pipes.Stderr) })
+	var exitCode int
+	var waitErr error
+	wg.Go(func() { exitCode, waitErr = pipes.WaitContext(execCtx) })
 	wg.Wait()
 
-	exitCode, waitErr := pipes.WaitContext(execCtx)
 	if waitErr != nil {
 		var exitErr *types.ExitError
 		if errors.As(waitErr, &exitErr) {
