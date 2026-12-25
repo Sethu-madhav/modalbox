@@ -11,6 +11,8 @@ import (
 	"time"
 
 	modal "github.com/modal-labs/modal-client/go"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -272,10 +274,26 @@ func (c *ModalClient) ListManagedSandboxes(ctx context.Context) (*SandboxListing
 	return out, nil
 }
 
-// TerminateSandbox terminates one sandbox by ID. When the backend can read
-// tags it first checks that the sandbox carries TagMarker, so it never
-// terminates a sandbox modalbox did not create. A sandbox that is already gone
-// is not an error.
+// ErrEndUnknown is in the errors of TerminateSandbox that came after it had
+// begun to ask Modal to terminate the sandbox, which may therefore have ended.
+// After any other error of TerminateSandbox, it did not end the sandbox.
+var ErrEndUnknown = errors.New("the sandbox may have ended")
+
+// endUnknown adds ErrEndUnknown to an error without changing its text.
+type endUnknown struct{ error }
+
+func (e endUnknown) Unwrap() []error { return []error{e.error, ErrEndUnknown} }
+
+// IsCanceled reports whether a call to Modal or to local state failed because its
+// context was cancelled. The SDK then returns a gRPC status, not context.Canceled.
+func IsCanceled(err error) bool {
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// TerminateSandbox terminates one sandbox by ID and waits for its end. When the
+// backend can read tags it first checks that the sandbox carries TagMarker, so it
+// never terminates a sandbox modalbox did not create. A sandbox that is already
+// gone is not an error. It can be called for several sandboxes at once.
 func (c *ModalClient) TerminateSandbox(ctx context.Context, sandboxID string) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
@@ -305,7 +323,7 @@ func (c *ModalClient) TerminateSandbox(ctx context.Context, sandboxID string) er
 		}
 	}
 	if _, err := sb.Terminate(ctx, true); err != nil && !isNotFoundError(err) {
-		return fmt.Errorf("terminate sandbox %s: %w", sandboxID, err)
+		return endUnknown{fmt.Errorf("terminate sandbox %s: %w", sandboxID, err)}
 	}
 	return nil
 }
@@ -332,7 +350,7 @@ func (b *modalSDKBackend) lookupApp(ctx context.Context, appName string) (*modal
 // documented. So this also lists through a second client created with the SDK's
 // documented MODAL_SANDBOX_V2=0 opt-out, and merges the two by sandbox ID.
 // Finished sandboxes are left out. List yields only IDs, so each sandbox's tags
-// are read with GetTags.
+// are read with GetTags, a few sandboxes at a time.
 func (b *modalSDKBackend) ListSandboxes(ctx context.Context, appName string, tags map[string]string) (*SandboxListing, error) {
 	app, found, err := b.lookupApp(ctx, appName)
 	if err != nil {
@@ -359,6 +377,9 @@ func (b *modalSDKBackend) ListSandboxes(ctx context.Context, appName string, tag
 	return out, nil
 }
 
+// listSandboxesInto adds the sandboxes that client lists and that are not in seen
+// to out, in the order of the list. If the listing breaks off, it adds those that
+// came before and returns the error.
 func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environment string, tags map[string]string, seen map[string]struct{}, out *SandboxListing) error {
 	seq, err := client.Sandboxes.List(ctx, &modal.SandboxListParams{
 		AppID:       appID,
@@ -368,9 +389,12 @@ func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environ
 	if err != nil {
 		return err
 	}
+	var listed []*modal.Sandbox
+	var listErr error
 	for sb, err := range seq {
 		if err != nil {
-			return err
+			listErr = err
+			break
 		}
 		if sb == nil {
 			continue
@@ -379,19 +403,30 @@ func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environ
 			continue
 		}
 		seen[sb.SandboxID] = struct{}{}
-		m := ManagedSandbox{SandboxID: sb.SandboxID}
-		got, tagErr := sb.GetTags(ctx, nil)
-		switch {
-		case tagErr == nil:
-			m.Tags = got
-		case isNotFoundError(tagErr):
-			continue // finished between List and GetTags
-		default:
-			m.TagsError = tagErr.Error()
-		}
-		out.Sandboxes = append(out.Sandboxes, m)
+		listed = append(listed, sb)
 	}
-	return nil
+
+	read := make([]*ManagedSandbox, len(listed))
+	InParallel(ctx, len(listed), ParallelCalls, func(i int) error {
+		m := &ManagedSandbox{SandboxID: listed[i].SandboxID}
+		got, err := listed[i].GetTags(ctx, nil)
+		switch {
+		case err == nil:
+			m.Tags = got
+		case isNotFoundError(err):
+			m = nil // finished between List and GetTags
+		default:
+			m.TagsError = err.Error()
+		}
+		read[i] = m
+		return err
+	})
+	for _, m := range read {
+		if m != nil {
+			out.Sandboxes = append(out.Sandboxes, *m)
+		}
+	}
+	return listErr
 }
 
 // newSandboxV1ProfileClient creates a Modal client whose profile has

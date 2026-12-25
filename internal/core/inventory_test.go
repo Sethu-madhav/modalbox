@@ -317,6 +317,45 @@ func TestPlanReap(t *testing.T) {
 
 // The real SDK error type must be what isNotFoundError recognises, so a
 // sandbox that vanished between list and terminate is not reported as a failure.
+// Only an error from before the request says for sure that the sandbox runs on.
+func TestTerminateSandboxSaysWhetherItMayHaveEnded(t *testing.T) {
+	failure := errors.New("connection lost")
+	for name, sb := range map[string]*failingSandbox{
+		"reading tags": {tagsErr: failure},
+		"terminating":  {terminateErr: failure},
+	} {
+		client, err := NewModalClient(&types.Config{}, WithDisableFileLock(), withBackend(&failingBackend{newFakeBackend(), sb}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = client.TerminateSandbox(context.Background(), "sb-x")
+		if !errors.Is(err, failure) || errors.Is(err, ErrEndUnknown) != (sb.terminateErr != nil) {
+			t.Errorf("%s: error = %v, ErrEndUnknown %v", name, err, errors.Is(err, ErrEndUnknown))
+		}
+		if strings.Contains(err.Error(), ErrEndUnknown.Error()) {
+			t.Errorf("%s: the mark changed the text: %v", name, err)
+		}
+	}
+}
+
+type failingSandbox struct {
+	fakeSandbox
+	tagsErr, terminateErr error
+}
+
+func (s *failingSandbox) GetTags(context.Context) (map[string]string, error) {
+	return map[string]string{TagMarker: TagMarkerValue}, s.tagsErr
+}
+
+func (s *failingSandbox) Terminate(context.Context, bool) (int, error) { return 0, s.terminateErr }
+
+type failingBackend struct {
+	*fakeBackend
+	sb *failingSandbox
+}
+
+func (b *failingBackend) GetSandbox(context.Context, string) (sandboxHandle, error) { return b.sb, nil }
+
 func TestTerminateSandboxNotFoundFromGetTags(t *testing.T) {
 	base := newFakeBackend()
 	base.sandboxes["sb-x"] = &fakeSandbox{id: "sb-x"}
