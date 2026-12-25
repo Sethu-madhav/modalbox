@@ -16,9 +16,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Sethu-madhav/modalbox/internal/fanout"
+	"github.com/Sethu-madhav/modalbox/internal/stream"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
 
@@ -109,17 +111,21 @@ func (b *scriptBox) ExecStream(ctx context.Context, _ *types.Box, argv []string,
 	return pipes, nil
 }
 
-// copyIn prepares a sandbox with the directory local as its input, and returns
-// where that went.
+// copyIn prepares a sandbox with the file or directory local as its input, and
+// returns where that went.
 func (b *scriptBox) copyIn(t *testing.T, local string) (string, string, error) {
 	t.Helper()
+	fi, err := os.Stat(local)
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
 	dest := filepath.Join(root, "inputs", "in")
 	var log bytes.Buffer
 	r := &runner{deps: Deps{Lifecycle: b}, console: fanout.NewConsole(nil, &log, false)}
 	r.opts.OutputPath, r.opts.inputDir = filepath.Join(root, "out"), filepath.Join(root, "inputs")
-	r.opts.inputs = []Input{{Local: local, Remote: dest, isDir: true}}
-	err := r.prepare(context.Background(), &Sandbox{Member: &fanout.Member{Name: "b", Box: &types.Box{Name: "b"}}})
+	r.opts.inputs = []Input{{Local: local, Remote: dest, isDir: fi.IsDir()}}
+	err = r.prepare(context.Background(), &Sandbox{Member: &fanout.Member{Name: "b", Box: &types.Box{Name: "b"}}})
 	return dest, log.String(), err
 }
 
@@ -216,11 +222,15 @@ func boxPath(t *testing.T, tools ...string) string {
 }
 
 func TestInputsAreCompressedIfTheBoxCanUnpackThem(t *testing.T) {
-	brokenGzip := boxPath(t)
-	if err := os.WriteFile(filepath.Join(brokenGzip, "gzip"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	newScriptBox(t) // skips without the tools
+	realGzip, _ := exec.LookPath("gzip")
+	fakeGzip := func(script string) string {
+		dir := boxPath(t)
+		if err := os.WriteFile(filepath.Join(dir, "gzip"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
 	src := inputTree(t)
 	var plain bytes.Buffer
 	if _, err := fanout.WriteTar(&plain, src, ""); err != nil {
@@ -232,7 +242,9 @@ func TestInputsAreCompressedIfTheBoxCanUnpackThem(t *testing.T) {
 		compressed bool
 	}{
 		{"without gzip", boxPath(t), false},
-		{"with a gzip that does not work", brokenGzip, false},
+		{"with a gzip that does not work", fakeGzip("exit 1"), false},
+		{"with a gzip that changes nothing", fakeGzip("exec /bin/cat"), false},
+		{"with a gzip that unpacks but fails", fakeGzip(realGzip + ` "$@"; exit 2`), false},
 		{"with gzip", boxPath(t, "gzip"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -267,6 +279,39 @@ func TestInputsAreCompressedIfTheBoxCanUnpackThem(t *testing.T) {
 				t.Errorf("arrived:\n%s\nlocally:\n%s", got, local)
 			}
 		})
+	}
+}
+
+func TestSmallestInputsArrive(t *testing.T) {
+	newScriptBox(t)
+	for _, chunk := range []string{"", "off"} {
+		for _, tools := range [][]string{nil, {"gzip"}} {
+			t.Run(fmt.Sprintf("chunk=%s,tools=%v", chunk, tools), func(t *testing.T) {
+				t.Setenv(stream.ExecStdinChunkEnv, chunk)
+				b := newScriptBox(t)
+				b.path = boxPath(t, tools...)
+
+				dest, _, err := b.copyIn(t, t.TempDir())
+				if err != nil {
+					t.Fatalf("empty directory: %v", err)
+				}
+				if fi, err := os.Stat(dest); err != nil || !fi.IsDir() || tree(t, dest) != "" {
+					t.Errorf("empty directory: %v, %v, with %q", fi, err, tree(t, dest))
+				}
+				for name, content := range map[string]string{"empty": "", "small": "x", "large": string(noise(1 << 20))} {
+					dest, log, err := b.copyIn(t, mustWrite(t, content, t.TempDir(), "file"))
+					if err != nil {
+						t.Fatalf("%s file: %v", name, err)
+					}
+					if got, err := os.ReadFile(dest); err != nil || string(got) != content {
+						t.Errorf("%s file: %d bytes arrived of %d, %v", name, len(got), len(content), err)
+					}
+					if want := fmt.Sprintf("1 file(s), %d bytes", len(content)); !strings.Contains(log, want) {
+						t.Errorf("%s file: progress %q, want %q", name, log, want)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -315,6 +360,10 @@ func TestInputThatCannotBeReadFails(t *testing.T) {
 		{name: "shrinks", change: func(f string) error { return os.Truncate(f, size/2) }, want: "missed writing"},
 		{name: "grows", change: func(f string) error { return os.Truncate(f, size+1) }, want: "write too long"},
 		{name: "unreadable", setup: func(f string) error { return os.Chmod(f, 0) }, want: "permission denied"},
+		{name: "unreadable directory", setup: func(f string) error {
+			t.Cleanup(func() { _ = os.Chmod(f, 0o755) })
+			return errors.Join(os.Remove(f), os.Mkdir(f, 0))
+		}, want: "permission denied"},
 	} {
 		for _, path := range []string{boxPath(t), boxPath(t, "gzip")} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -366,6 +415,127 @@ func TestBrokenConnectionDuringInputFails(t *testing.T) {
 		mustWrite(t, string(noise(4<<20)), src, "a")
 		if _, log, err := b.copyIn(t, src); err == nil || strings.Contains(log, "copied") {
 			t.Errorf("error = %v, progress %q", err, log)
+		}
+	}
+}
+
+// If the box is what fails, its message has to arrive, although this side then
+// cannot send the rest.
+func TestInputThatTheBoxCannotUnpackFails(t *testing.T) {
+	newScriptBox(t)
+	for _, tools := range [][]string{nil, {"gzip"}} {
+		b := newScriptBox(t)
+		b.path = boxPath(t, tools...)
+		tar := filepath.Join(b.path, "tar")
+		if err := os.Remove(tar); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tar, []byte("#!/bin/sh\necho 'tar: No space left on device' >&2\nexit 2\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := b.copyIn(t, mustWrite(t, string(noise(4<<20)), t.TempDir(), "file"))
+		if err == nil || !strings.Contains(err.Error(), "code 2: tar: No space left on device") {
+			t.Errorf("tools %v: error = %v, want what tar said", tools, err)
+		}
+	}
+}
+
+// gzipBox is a lostFake whose boxes have gzip. Like a tar that sees nothing wrong,
+// its uploads exit with 0 whatever they get.
+type gzipBox struct{ *lostFake }
+
+func (b gzipBox) ExecStream(ctx context.Context, box *types.Box, argv []string, o *types.ExecOpts) (*types.ExecPipes, error) {
+	pipes, err := b.lostFake.ExecStream(ctx, box, argv, o)
+	if err == nil && slices.Contains(argv, "modalbox-run-prepare") {
+		pipes.Stderr = io.NopCloser(strings.NewReader(hasGzip + "\n"))
+	}
+	return pipes, err
+}
+
+func TestCommandDoesNotRunWithoutAllOfItsInput(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	src := t.TempDir()
+	mustWrite(t, "first", src, "a")
+	if err := os.Chmod(mustWrite(t, "second", src, "b"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, items := range [][]string{nil, {"x", "y"}} {
+		for _, compress := range []bool{false, true} {
+			f := newLostFake()
+			var lc types.LifecycleClient = f
+			if compress {
+				lc = gzipBox{f}
+			}
+			st := forkStore(t)
+			var log bytes.Buffer
+			res, err := Run(context.Background(), lostDeps(st, lc, &log), Options{Count: 1, Command: []string{"work"}, Items: items, Inputs: []string{src}})
+			if err == nil || res == nil || !strings.Contains(res.Sandboxes[0].PrepareError, "permission denied") {
+				t.Fatalf("items %v, compressed %v: error = %v\n%s", items, compress, err, &log)
+			}
+			if len(f.uploads) != 1 || len(f.envs) != 0 {
+				t.Errorf("items %v, compressed %v: uploads %v, and the command ran %d times", items, compress, f.uploads, len(f.envs))
+			}
+			requireTornDown(t, f, st, res)
+		}
+	}
+}
+
+// stuckBox accepts an exec, if err is not set, but takes nothing from its stdin
+// for the time that the SDK keeps trying to send it.
+type stuckBox struct {
+	types.LifecycleClient
+	err error
+}
+
+type stuckStdin struct{}
+
+func (stuckStdin) Write([]byte) (int, error) {
+	time.Sleep(15 * time.Second) // longer than ExecWithStdin waits for it
+	return 0, errors.New("connection lost")
+}
+func (stuckStdin) Close() error { return nil }
+
+func (b stuckBox) ExecStream(context.Context, *types.Box, []string, *types.ExecOpts) (*types.ExecPipes, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	return &types.ExecPipes{Stdin: stuckStdin{}, WaitContextFunc: func(ctx context.Context) (int, error) {
+		<-ctx.Done()
+		return -1, ctx.Err()
+	}}, nil
+}
+
+// synctest fails this if a goroutine is left behind.
+func TestUploadThatEndsEarlyLeavesNothingBehind(t *testing.T) {
+	src := t.TempDir()
+	mustWrite(t, string(noise(4<<20)), src, "a")
+	refused := errors.New("no such sandbox")
+	for _, chunk := range []string{"", "off"} {
+		t.Setenv(stream.ExecStdinChunkEnv, chunk)
+		for _, compress := range []bool{false, true} {
+			for _, tc := range []struct {
+				box  stuckBox
+				want error
+			}{{stuckBox{err: refused}, refused}, {stuckBox{}, context.Canceled}} {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					time.AfterFunc(time.Second, cancel)
+					r := &runner{deps: Deps{Lifecycle: tc.box}}
+					s := &Sandbox{Member: &fanout.Member{Name: "b", Box: &types.Box{Name: "b"}}}
+					start := time.Now()
+					_, err := r.upload(ctx, s, Input{Local: src, Remote: "/in", isDir: true}, compress)
+					if !errors.Is(err, tc.want) {
+						t.Errorf("chunk %q, compressed %v: error = %v, want %v", chunk, compress, err, tc.want)
+					}
+					if d := time.Since(start); d > 12*time.Second {
+						t.Errorf("chunk %q, compressed %v: returned after %s", chunk, compress, d)
+					}
+					time.Sleep(time.Minute) // the clock stops with this function; let the SDK give up first
+				})
+			}
 		}
 	}
 }

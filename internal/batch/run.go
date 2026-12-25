@@ -41,12 +41,17 @@ mkdir -p -- "$out" "$2"
 find "$out" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`
 
 // gzipProbe follows prepareScript when there are inputs to copy, and says on
-// stderr whether they can be sent compressed. It tries gzip out, because a custom
-// image may have none. If the answer is lost, the inputs are sent uncompressed.
+// stderr whether they can be sent compressed. It has gzip unpack a short stream,
+// because a custom image may have none or something else under that name. The exit
+// status counts too: uploadGzipScript fails for a gzip that unpacks everything but
+// reports a warning. If the answer is lost, the inputs are sent uncompressed.
 const gzipProbe = `
-if [ "$(printf %s modalbox | gzip -c 2>/dev/null | gzip -dc 2>/dev/null)" = modalbox ]; then
+if said="$(printf '` + gzippedProbe + `' | gzip -dc 2>/dev/null)" && [ "$said" = modalbox ]; then
 	echo ` + hasGzip + ` >&2
 fi`
+
+// gzippedProbe is "modalbox" as a gzip stream, written for printf.
+const gzippedProbe = `\037\213\010\000\000\000\000\000\002\377\313\315\117\111\314\111\312\257\000\000\055\234\035\342\010\000\000\000`
 
 const hasGzip = "modalbox-has-gzip"
 
