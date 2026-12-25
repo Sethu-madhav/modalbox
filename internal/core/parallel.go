@@ -10,7 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// ParallelCalls is how many sandboxes modalbox reads at once when
+// ParallelCalls is how many sandboxes modalbox reads or terminates at once when
 // it goes through a list of them. Modal's rate limits are unknown.
 const ParallelCalls = 8
 

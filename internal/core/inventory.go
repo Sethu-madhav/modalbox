@@ -11,6 +11,8 @@ import (
 	"time"
 
 	modal "github.com/modal-labs/modal-client/go"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -272,10 +274,26 @@ func (c *ModalClient) ListManagedSandboxes(ctx context.Context) (*SandboxListing
 	return out, nil
 }
 
-// TerminateSandbox terminates one sandbox by ID. When the backend can read
-// tags it first checks that the sandbox carries TagMarker, so it never
-// terminates a sandbox modalbox did not create. A sandbox that is already gone
-// is not an error.
+// ErrEndUnknown is in the errors of TerminateSandbox that came after it had
+// begun to ask Modal to terminate the sandbox, which may therefore have ended.
+// After any other error of TerminateSandbox, it did not end the sandbox.
+var ErrEndUnknown = errors.New("the sandbox may have ended")
+
+// endUnknown adds ErrEndUnknown to an error without changing its text.
+type endUnknown struct{ error }
+
+func (e endUnknown) Unwrap() []error { return []error{e.error, ErrEndUnknown} }
+
+// IsCanceled reports whether a call to Modal or to local state failed because its
+// context was cancelled. The SDK then returns a gRPC status, not context.Canceled.
+func IsCanceled(err error) bool {
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// TerminateSandbox terminates one sandbox by ID and waits for its end. When the
+// backend can read tags it first checks that the sandbox carries TagMarker, so it
+// never terminates a sandbox modalbox did not create. A sandbox that is already
+// gone is not an error. It can be called for several sandboxes at once.
 func (c *ModalClient) TerminateSandbox(ctx context.Context, sandboxID string) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
@@ -305,7 +323,7 @@ func (c *ModalClient) TerminateSandbox(ctx context.Context, sandboxID string) er
 		}
 	}
 	if _, err := sb.Terminate(ctx, true); err != nil && !isNotFoundError(err) {
-		return fmt.Errorf("terminate sandbox %s: %w", sandboxID, err)
+		return endUnknown{fmt.Errorf("terminate sandbox %s: %w", sandboxID, err)}
 	}
 	return nil
 }
