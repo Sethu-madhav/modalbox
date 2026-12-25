@@ -26,7 +26,9 @@ const (
 	maxExecOutputBytes = 4 << 20  // 4 MiB per stream
 	defaultEventLimit  = 20
 
-	stdioQueueLen         = 64
+	stdioQueueLen = 64
+	// maxConcurrentRequests limits the boxes that commands run in at the same
+	// time and, separately, the requests about runs that are answered at once.
 	maxConcurrentRequests = 16
 	// defaultAnswerWait is how long a stopping server lets answers in progress
 	// finish. One that is written to a client that no longer reads never does.
@@ -169,18 +171,23 @@ type toolCallResult struct {
 // ServeStdio serves JSON-RPC 2.0 MCP requests from in and writes responses to
 // out, one JSON message per line in both directions.
 //
-// Requests are handled one at a time in the order they arrive, except those
-// that look at or cancel runs (and ping), which are answered while another
-// request is in progress. When in ends, a write fails, or ctx is done, active
-// runs are stopped at once, and ServeStdio returns after their sandboxes are
-// removed (see StopRuns). When ctx is done it returns without waiting for a
-// blocked read of in.
+// Commands in different boxes run at the same time, up to maxConcurrentRequests,
+// and calls that only read local state overlap them. Calls for the same box keep
+// their order. Everything else runs alone and in order (see callLane). Requests
+// that look at or cancel runs, and ping, are answered at once, whatever else is
+// going on. So answers can be in another order than their requests.
+//
+// When in ends, a write fails, or ctx is done, active runs are stopped at once,
+// and ServeStdio returns after their sandboxes are removed (see StopRuns) and
+// the calls in progress have ended: one that is waking a box must not be left
+// halfway. When in ends, the requests before that are answered first. When ctx is
+// done it returns without waiting for a blocked read of in.
 //
 // A message over maxMessageBytes is skipped and answered with an error. It does
 // not end the server, because that would end the runs as well.
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
-	// concurrent counts the requests answered besides the main loop. Once closing
-	// is set nothing is added to it, as Add must not race with Wait.
+	// concurrent counts the requests that are not completely answered yet. Once
+	// closing is set nothing is added to it, as Add must not race with Wait.
 	var (
 		concurrentMu sync.Mutex
 		concurrent   sync.WaitGroup
@@ -194,38 +201,36 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		concurrentMu.Unlock()
 		waitAtMost(&concurrent, s.answerWait)
 	}()
-	defer s.StopRuns()
+	// working counts the calls from the queue that are still being carried out,
+	// without the writing of their answers. Only the loop below adds to it.
+	var working sync.WaitGroup
+	defer working.Wait()
+	stopRuns := sync.OnceFunc(s.StopRuns)
+	defer stopRuns()
 	// Not only on return: a request in progress can hold that up.
 	defer context.AfterFunc(ctx, s.runs.beginStop)()
 
-	type message struct {
-		payload []byte
-		err     error
-	}
-	queue := make(chan message, stdioQueueLen)
+	arrived := make(chan stdioCall)
+	finished := make(chan string) // the lane of a call whose answer is written
 	writeFailed := make(chan error, 1)
 	quit := make(chan struct{})
 	defer close(quit)
-	write := func(respBytes []byte) error {
+	write := func(respBytes []byte) {
 		// One Write under a lock per response, so responses never mix.
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
 		if _, err := out.Write(append(respBytes, '\n')); err != nil {
 			s.runs.beginStop()
-			return fmt.Errorf("write mcp response: %w", err)
+			select {
+			case writeFailed <- fmt.Errorf("write mcp response: %w", err):
+			default:
+			}
 		}
-		return nil
-	}
-	answer := func(payload []byte) error {
-		respBytes, shouldReply := s.HandleRequest(ctx, payload)
-		if !shouldReply {
-			return nil
-		}
-		return write(respBytes)
 	}
 
 	slots := make(chan struct{}, maxConcurrentRequests)
-	// answerNow starts answering payload unless too much is going on already.
+	// answerNow starts answering payload unless too much is going on already. The
+	// calls from the queue don't use these slots.
 	answerNow := func(payload []byte) bool {
 		select {
 		case slots <- struct{}{}:
@@ -239,11 +244,8 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		}
 		concurrent.Go(func() {
 			defer func() { <-slots }()
-			if err := answer(payload); err != nil {
-				select {
-				case writeFailed <- err:
-				default:
-				}
+			if respBytes, shouldReply := s.HandleRequest(ctx, payload); shouldReply {
+				write(respBytes)
 			}
 		})
 		return true
@@ -253,14 +255,21 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		for {
 			payload, err := readMessage(br, maxMessageBytes)
 			fatal := err != nil && !errors.Is(err, errMessageTooLarge)
+			call := stdioCall{payload: payload, err: err}
 			if fatal {
-				// The client is gone, so nobody can follow or cancel its runs.
+				// The client is gone, so nobody can follow or cancel its runs. The
+				// calls in progress can take long, and the client may kill this
+				// process before they end, so report what is left of the runs now.
 				s.runs.beginStop()
-			} else if err == nil && (len(payload) == 0 || s.answersConcurrently(payload) && answerNow(payload)) {
-				continue
+				go stopRuns()
+			} else if err == nil {
+				if s.answersConcurrently(payload) && answerNow(payload) {
+					continue
+				}
+				call.lane = callLane(payload)
 			}
 			select {
-			case queue <- message{payload, err}:
+			case arrived <- call:
 			case <-quit:
 				return
 			}
@@ -270,31 +279,63 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		}
 	}()
 
+	// start carries out a call from the queue. Its lane stays in use until the
+	// answer is written, so a client that reads slowly can't make answers pile up.
+	start := func(call stdioCall) {
+		working.Add(1)
+		concurrent.Go(func() {
+			respBytes, shouldReply := []byte(nil), true
+			if call.err != nil {
+				// Its id is unknown, because the message was not kept.
+				respBytes = marshalError(nil, errCodeInvalidRequest, call.err.Error())
+			} else {
+				respBytes, shouldReply = s.HandleRequest(ctx, call.payload)
+			}
+			working.Done()
+			if shouldReply {
+				write(respBytes)
+			}
+			select {
+			case finished <- call.lane:
+			case <-quit:
+			}
+		})
+	}
+
+	var queue callQueue
 	for {
+		// Checked before anything is started, which could be a new sandbox.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
 		case err := <-writeFailed:
 			return err
-		case msg := <-queue:
-			var err error
-			switch {
-			case errors.Is(msg.err, errMessageTooLarge):
-				// Its id is unknown, because the message was not kept.
-				err = write(marshalError(nil, errCodeInvalidRequest, msg.err.Error()))
-			case errors.Is(msg.err, io.EOF):
-				return nil
-			case msg.err != nil:
-				return msg.err
-			default:
-				err = answer(msg.payload)
+		default:
+		}
+		if call, ok := queue.next(); ok {
+			if call.err != nil && !errors.Is(call.err, errMessageTooLarge) {
+				// Everything that came before the end is answered.
+				if errors.Is(call.err, io.EOF) {
+					return nil
+				}
+				return call.err
 			}
-			if err != nil {
-				return err
-			}
+			start(call)
+			continue
+		}
+		more := arrived
+		if len(queue.waiting) >= stdioQueueLen {
+			more = nil
+		}
+		select {
+		case <-ctx.Done():
+		case err := <-writeFailed:
+			return err
+		case lane := <-finished:
+			queue.finished(lane)
+		case call := <-more:
+			queue.add(call)
 		}
 	}
 }
@@ -625,7 +666,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "modalbox_exec",
-			Description: "Execute a command inside a modalbox devbox (auto-wakes if paused) and return stdout, stderr, and exit_code. Runs like an SSH login: as user dev, with /home/dev/.modalbox_env loaded and the login PATH, in /home/dev/workspace unless workdir is given.",
+			Description: "Execute a command inside a modalbox devbox (auto-wakes if paused) and return stdout, stderr, and exit_code. Runs like an SSH login: as user dev, with /home/dev/.modalbox_env loaded and the login PATH, in /home/dev/workspace unless workdir is given. Calls for different boxes can run at the same time; those for one box run one after another.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

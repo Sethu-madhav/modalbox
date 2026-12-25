@@ -22,6 +22,7 @@ func newMCPCmd() *cobra.Command {
 		Use:   "mcp",
 		Short: "Run the Modalbox stdio JSON-RPC 2.0 MCP server",
 		Long: "Exposes Modalbox box management, remote execution and batch run tools over stdio JSON-RPC 2.0 (Model Context Protocol). Stdout carries strictly JSON-RPC frames.\n\n" +
+			"If the client sends several calls at once, commands in up to 16 different boxes run at the same time. Calls for the same box, and those that create or change boxes, keep their order.\n\n" +
 			"Runs started with the modalbox_run tool belong to this server. When the client disconnects, or on Ctrl-C, SIGTERM or SIGHUP (unless started with nohup), the server cancels them and removes " +
 			"their sandboxes before it exits. A sandbox with finished output that was not completely copied is paused instead, which can take many minutes. " +
 			"If the server is killed outright, Modal ends each sandbox after the run's max_runtime_secs (it pauses persistent sx- sandboxes, profiles dev and lite); `modalbox ls` shows what is left, " +
