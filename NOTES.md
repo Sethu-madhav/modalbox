@@ -247,6 +247,8 @@ The first Ctrl-C cancels the context. The output of a command that was still run
 
 **Listing** (SDK). `Sandboxes.List` asks a single backend: V2 by default since SDK 0.11.0, or V1 when the client was created with `MODAL_SANDBOX_V2=0`. GPU sandboxes are always V1, so a V2 listing may leave them out. `ListSandboxes` therefore lists through two clients and merges by ID. We inferred this from the source and have not confirmed that one listing would miss them. The list gives only IDs, so there is one `GetTags` call per sandbox, and `modalbox_created` holds the creation time.
 
+**Many sandboxes at once.** `core.InParallel` reads the tags of `ParallelCalls` (8) sandboxes at a time. Modal's rate limits are unknown. The SDK repeats a call that failed with `ResourceExhausted` only if the server attached a retry policy, and then for as long as the server says so (SDK). Without one, `InParallel` pauses for a second, repeats the refused calls and does the rest one at a time, so that a limit doesn't make calls fail that a loop would have got through.
+
 **Cost** (SDK). `App.Sandboxes.Stats` covers at most 7 days. The start must be on a UTC hour, so modalbox rounds it down. Amounts are decimal strings; add them with `math/big`, not as floats. How soon usage appears is unknown.
 
 ## 8. GPUs

@@ -332,7 +332,7 @@ func (b *modalSDKBackend) lookupApp(ctx context.Context, appName string) (*modal
 // documented. So this also lists through a second client created with the SDK's
 // documented MODAL_SANDBOX_V2=0 opt-out, and merges the two by sandbox ID.
 // Finished sandboxes are left out. List yields only IDs, so each sandbox's tags
-// are read with GetTags.
+// are read with GetTags, a few sandboxes at a time.
 func (b *modalSDKBackend) ListSandboxes(ctx context.Context, appName string, tags map[string]string) (*SandboxListing, error) {
 	app, found, err := b.lookupApp(ctx, appName)
 	if err != nil {
@@ -359,6 +359,9 @@ func (b *modalSDKBackend) ListSandboxes(ctx context.Context, appName string, tag
 	return out, nil
 }
 
+// listSandboxesInto adds the sandboxes that client lists and that are not in seen
+// to out, in the order of the list. If the listing breaks off, it adds those that
+// came before and returns the error.
 func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environment string, tags map[string]string, seen map[string]struct{}, out *SandboxListing) error {
 	seq, err := client.Sandboxes.List(ctx, &modal.SandboxListParams{
 		AppID:       appID,
@@ -368,9 +371,12 @@ func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environ
 	if err != nil {
 		return err
 	}
+	var listed []*modal.Sandbox
+	var listErr error
 	for sb, err := range seq {
 		if err != nil {
-			return err
+			listErr = err
+			break
 		}
 		if sb == nil {
 			continue
@@ -379,19 +385,30 @@ func listSandboxesInto(ctx context.Context, client *modal.Client, appID, environ
 			continue
 		}
 		seen[sb.SandboxID] = struct{}{}
-		m := ManagedSandbox{SandboxID: sb.SandboxID}
-		got, tagErr := sb.GetTags(ctx, nil)
-		switch {
-		case tagErr == nil:
-			m.Tags = got
-		case isNotFoundError(tagErr):
-			continue // finished between List and GetTags
-		default:
-			m.TagsError = tagErr.Error()
-		}
-		out.Sandboxes = append(out.Sandboxes, m)
+		listed = append(listed, sb)
 	}
-	return nil
+
+	read := make([]*ManagedSandbox, len(listed))
+	InParallel(ctx, len(listed), ParallelCalls, func(i int) error {
+		m := &ManagedSandbox{SandboxID: listed[i].SandboxID}
+		got, err := listed[i].GetTags(ctx, nil)
+		switch {
+		case err == nil:
+			m.Tags = got
+		case isNotFoundError(err):
+			m = nil // finished between List and GetTags
+		default:
+			m.TagsError = err.Error()
+		}
+		read[i] = m
+		return err
+	})
+	for _, m := range read {
+		if m != nil {
+			out.Sandboxes = append(out.Sandboxes, *m)
+		}
+	}
+	return listErr
 }
 
 // newSandboxV1ProfileClient creates a Modal client whose profile has
