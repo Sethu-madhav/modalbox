@@ -481,8 +481,7 @@ func (c *ModalClient) lockBoxQuietly(ctx context.Context, key string) (func(), e
 	if key == "" {
 		key = "_default"
 	}
-	v, _ := c.boxLocks.LoadOrStore(key, make(chan struct{}, 1))
-	mu := v.(chan struct{})
+	mu := c.boxMutex(key)
 	select {
 	case mu <- struct{}{}:
 	default:
@@ -495,14 +494,25 @@ func (c *ModalClient) lockBoxQuietly(ctx context.Context, key string) (func(), e
 
 	var fileUnlock func()
 	if lockDir := c.resolveLockDir(); lockDir != "" {
-		fn, err := waitFileLock(ctx, lockDir, key, false)
+		fn, err := waitBoxFileLock(ctx, lockDir, key)
 		if errors.Is(err, errLockHeld) {
 			<-mu
 			return nil, fmt.Errorf("box %q is busy in another modalbox process: %w", key, ctx.Err())
 		}
 		fileUnlock = fn // nil if files cannot be locked here
 	}
+	return unlockBox(mu, fileUnlock), nil
+}
 
+// boxMutex is the lock of a box in this process: a channel that holds one value
+// while it is locked.
+func (c *ModalClient) boxMutex(key string) chan struct{} {
+	v, _ := c.boxLocks.LoadOrStore(key, make(chan struct{}, 1))
+	return v.(chan struct{})
+}
+
+// unlockBox returns the idempotent release of a box lock. fileUnlock may be nil.
+func unlockBox(mu chan struct{}, fileUnlock func()) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -511,7 +521,7 @@ func (c *ModalClient) lockBoxQuietly(ctx context.Context, key string) (func(), e
 			}
 			<-mu
 		})
-	}, nil
+	}
 }
 
 func (c *ModalClient) resolveLockDir() string {
@@ -1039,8 +1049,9 @@ func repoDirName(repoURL string) string {
 }
 
 // EnsureRunning guarantees the box's sandbox is active and ready.
-// Concurrent calls for the same box are serialized by an in-process mutex so
-// duplicate resumes or GPU snapshot recreates never occur.
+// Concurrent calls check a running box together. Everything that changes a box is
+// done under its exclusive lock, so duplicate resumes or GPU snapshot recreates
+// never occur.
 //
 // It fails with types.ErrExitSnapshotUnknown instead of waking a box from a
 // snapshot that may not be its last state; see WakeFromOlderSnapshot.
