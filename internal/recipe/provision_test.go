@@ -46,7 +46,7 @@ func run(ctx context.Context, p *types.ExecPipes, timeout time.Duration) (string
 	return out.String(), err
 }
 
-// closeSignal is a stdin that closes itself as a channel, from any goroutine.
+// closeSignal is a stdin whose Close closes the channel.
 type closeSignal chan struct{}
 
 func (closeSignal) Write(p []byte) (int, error) { return len(p), nil }

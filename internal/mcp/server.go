@@ -14,6 +14,7 @@ import (
 
 	"github.com/Sethu-madhav/modalbox/internal/boxops"
 	"github.com/Sethu-madhav/modalbox/internal/core"
+	"github.com/Sethu-madhav/modalbox/internal/fanout"
 	"github.com/Sethu-madhav/modalbox/internal/ssh"
 	"github.com/Sethu-madhav/modalbox/internal/types"
 )
@@ -1252,7 +1253,9 @@ func (s *Server) toolExec(ctx context.Context, rawArgs json.RawMessage) toolCall
 	// The EOF, the output and the exit code take a round trip each, so ask for all
 	// of them at once.
 	if pipes.Stdin != nil {
-		go func() { _ = pipes.Stdin.Close() }()
+		eofCtx, stopEOF := context.WithCancel(execCtx)
+		defer stopEOF()
+		go fanout.CloseStdin(eofCtx, pipes.Stdin)
 	}
 
 	var stdoutBuf, stderrBuf bytes.Buffer
