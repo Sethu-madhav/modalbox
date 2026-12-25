@@ -1,6 +1,8 @@
 package batch
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -38,10 +40,27 @@ out="$1"
 mkdir -p -- "$out" "$2"
 find "$out" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`
 
+// gzipProbe follows prepareScript when there are inputs to copy, and says on
+// stderr whether they can be sent compressed. It tries gzip out, because a custom
+// image may have none. If the answer is lost, the inputs are sent uncompressed.
+const gzipProbe = `
+if [ "$(printf %s modalbox | gzip -c 2>/dev/null | gzip -dc 2>/dev/null)" = modalbox ]; then
+	echo ` + hasGzip + ` >&2
+fi`
+
+const hasGzip = "modalbox-has-gzip"
+
 // uploadScript unpacks a tar stream from stdin into $1 (created if needed).
 const uploadScript = `set -eu
 mkdir -p -- "$1"
 exec tar -x -f - -C "$1"`
+
+// uploadGzipScript is uploadScript for a compressed stream. It does not use
+// tar -z, which not every tar has. With pipefail it fails for a stream that was
+// cut anywhere, also where tar alone sees nothing wrong.
+const uploadGzipScript = `set -eu -o pipefail
+mkdir -p -- "$1"
+gzip -dc | tar -x -f - -C "$1"`
 
 // collectScript writes the contents of $1 to stdout as a tar stream. It exits
 // with exitNoOutputDir if there is no such directory, which GNU tar never does:
@@ -641,12 +660,18 @@ func (r *runner) work(ctx context.Context, s *Sandbox) {
 
 // prepare empties the output directory and copies the inputs in.
 func (r *runner) prepare(ctx context.Context, s *Sandbox) error {
-	if err := r.cleanOutput(ctx, s); err != nil {
+	script := prepareScript
+	if len(r.opts.inputs) > 0 {
+		script += gzipProbe // here, because an exec of its own is another round trip
+	}
+	said, err := r.runPrepareScript(ctx, s, script)
+	if err != nil {
 		return err
 	}
+	compress := strings.Contains(said, hasGzip)
 	for _, in := range r.opts.inputs {
 		start := time.Now()
-		res, err := r.upload(ctx, s, in)
+		res, err := r.upload(ctx, s, in, compress)
 		if err != nil {
 			return fmt.Errorf("--input %s: %w", in.Local, err)
 		}
@@ -660,39 +685,83 @@ func (r *runner) prepare(ctx context.Context, s *Sandbox) error {
 }
 
 func (r *runner) cleanOutput(ctx context.Context, s *Sandbox) error {
-	pctx, cancel := context.WithTimeout(ctx, prepareTimeout)
-	defer cancel()
-	argv := core.DevArgv("/", []string{"/bin/bash", "-c", prepareScript, "modalbox-run-prepare", r.opts.OutputPath, r.opts.inputDir})
-	code, stderr, err := fanout.ExecCapture(pctx, r.deps.Lifecycle, s.Box, argv, nil, prepareTimeout, io.Discard)
-	if err != nil {
-		return fmt.Errorf("prepare output directory %s: %w", r.opts.OutputPath, err)
-	}
-	if code != 0 {
-		return fmt.Errorf("prepare output directory %s: %w", r.opts.OutputPath, fanout.ExitErrorWithStderr(code, stderr))
-	}
-	return nil
+	_, err := r.runPrepareScript(ctx, s, prepareScript)
+	return err
 }
 
-// upload streams one input into the sandbox as a tar archive on stdin.
-func (r *runner) upload(ctx context.Context, s *Sandbox, in Input) (fanout.TarResult, error) {
+// runPrepareScript runs prepareScript, or a script that starts with it, and
+// returns its stderr.
+func (r *runner) runPrepareScript(ctx context.Context, s *Sandbox, script string) (string, error) {
+	pctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	defer cancel()
+	argv := core.DevArgv("/", []string{"/bin/bash", "-c", script, "modalbox-run-prepare", r.opts.OutputPath, r.opts.inputDir})
+	code, stderr, err := fanout.ExecCapture(pctx, r.deps.Lifecycle, s.Box, argv, nil, prepareTimeout, io.Discard)
+	if err != nil {
+		return "", fmt.Errorf("prepare output directory %s: %w", r.opts.OutputPath, err)
+	}
+	if code != 0 {
+		return "", fmt.Errorf("prepare output directory %s: %w", r.opts.OutputPath, fanout.ExitErrorWithStderr(code, stderr))
+	}
+	return stderr, nil
+}
+
+// writeInput is fanout.WriteTar, through gzip if compress is set. It uses the
+// fastest level for every file: what does not get smaller, such as a JPEG, costs
+// next to nothing (see NOTES.md, section 6). After an error the gzip stream has no
+// end, so that the other side cannot take it for complete.
+func writeInput(w io.Writer, local, fileName string, compress bool) (fanout.TarResult, error) {
+	if !compress {
+		return fanout.WriteTar(w, local, fileName)
+	}
+	// gzip writes a few hundred bytes at a time, and each write to w may be a
+	// round trip (see stream.WrapExecStdin).
+	bw := bufio.NewWriterSize(w, 64<<10)
+	zw, err := gzip.NewWriterLevel(bw, gzip.BestSpeed)
+	if err != nil {
+		return fanout.TarResult{}, err
+	}
+	res, err := fanout.WriteTar(zw, local, fileName)
+	if err != nil {
+		return res, err
+	}
+	if err := zw.Close(); err != nil {
+		return res, err
+	}
+	return res, bw.Flush()
+}
+
+// upload streams one input into the sandbox as a tar archive on stdin,
+// compressed if compress is set, which needs gzip there.
+func (r *runner) upload(ctx context.Context, s *Sandbox, in Input, compress bool) (fanout.TarResult, error) {
 	destDir, fileName := in.Remote, ""
 	if !in.isDir {
 		destDir, fileName = path.Dir(in.Remote), path.Base(in.Remote)
 	}
 	pr, pw := io.Pipe()
-	resC := make(chan fanout.TarResult, 1)
+	var res fanout.TarResult
+	var readErr error
+	written := make(chan struct{})
 	go func() {
-		res, err := fanout.WriteTar(pw, in.Local, fileName)
-		resC <- res
-		_ = pw.CloseWithError(err)
+		defer close(written)
+		res, readErr = writeInput(pw, in.Local, fileName, compress)
+		_ = pw.CloseWithError(readErr)
 	}()
 
 	uctx, cancel := context.WithTimeout(ctx, transferTimeout)
 	defer cancel()
-	argv := core.DevArgv("/", []string{"/bin/bash", "-c", uploadScript, "modalbox-run-input", destDir})
+	script := uploadScript
+	if compress {
+		script = uploadGzipScript
+	}
+	argv := core.DevArgv("/", []string{"/bin/bash", "-c", script, "modalbox-run-input", destDir})
 	code, stderr, err := fanout.ExecWithStdin(uctx, r.deps.Lifecycle, s.Box, argv, nil, transferTimeout, pr, io.Discard)
 	_ = pr.CloseWithError(io.ErrClosedPipe) // unblock the archiver if the exec ended early
-	res := <-resC
+	<-written
+	if readErr != nil && !errors.Is(readErr, io.ErrClosedPipe) {
+		// Reading the input failed here. The box saw only a stream that stops,
+		// and its complaint about that would hide the reason.
+		return res, readErr
+	}
 	if err != nil {
 		return res, err
 	}

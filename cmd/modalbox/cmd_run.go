@@ -249,7 +249,7 @@ func newRunCmd() *cobra.Command {
 	f.StringArrayVar(&opts.Items, "item", nil, "A work item (repeatable; added after --items)")
 	f.IntVar(&opts.Retries, "retries", 0, fmt.Sprintf("Re-queue a failed item up to K times, preferably onto another sandbox (0-%d; needs items). Losing the sandbox to Modal does not count", batch.MaxRetries))
 	f.StringArrayVar(&opts.Inputs, "input", nil, "Copy LOCAL[:REMOTE] (file or directory) into every sandbox before work starts (default REMOTE: "+batch.DefaultInputDir+"/<name>, or <name> in the recipe's batch.input_dir). "+
-		"Sent as a tar stream over the exec channel, which is slow for big data: put large inputs on a Modal Volume (--volume) instead")
+		"Sent as a tar stream over the exec channel, compressed if the image has gzip. That is slow for big data: put large inputs on a Modal Volume (--volume) instead")
 	f.StringVar(&opts.CollectDir, "collect", "", "Fetch --output from each sandbox (or after each item) into DIR/<run id>/<sandbox or item>/")
 	f.StringVar(&opts.OutputPath, "output", fanout.DefaultOutputDir, "Output directory inside each sandbox (MODALBOX_OUTPUT), not on a Volume. modalbox owns it: it is emptied before work starts and before each item. With --recipe the default is its batch.output_dir")
 	f.StringVar(&opts.Workdir, "workdir", core.WorkspaceDir, "Directory the command runs in. With --recipe the default is its batch.workdir")
