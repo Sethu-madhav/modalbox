@@ -68,6 +68,7 @@ type Queue struct {
 	pending  []*Item
 	inFlight map[*Item]bool // true once the item's command has started
 	live     map[string]bool
+	waiting  []string // workers waiting in Next, the longest waiting first
 	retries  int
 	stopped  bool
 }
@@ -130,7 +131,8 @@ func (q *Queue) Stop() {
 
 // Next blocks until worker can take an item, and returns it, or returns false
 // when there is nothing left for this worker: the queue is stopped or ctx is
-// done, or nothing is pending and no item in flight could still come back.
+// done, or nothing is pending and enough other workers wait for the items in
+// flight that could still come back (see dismissSpare).
 func (q *Queue) Next(ctx context.Context, worker string) (*Item, bool) {
 	stop := context.AfterFunc(ctx, func() {
 		q.mu.Lock()
@@ -141,6 +143,8 @@ func (q *Queue) Next(ctx context.Context, worker string) (*Item, bool) {
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.waiting = append(q.waiting, worker)
+	defer func() { q.dismiss(worker) }()
 	for {
 		if q.stopped || ctx.Err() != nil {
 			return nil, false
@@ -151,7 +155,10 @@ func (q *Queue) Next(ctx context.Context, worker string) (*Item, bool) {
 			q.inFlight[it] = false
 			return it, true
 		}
-		if len(q.pending) == 0 && !q.mayComeBack() {
+		if len(q.pending) == 0 {
+			q.dismissSpare()
+		}
+		if !slices.Contains(q.waiting, worker) {
 			return nil, false
 		}
 		q.cond.Wait()
@@ -192,19 +199,57 @@ func (q *Queue) otherCouldTake(it *Item, worker string) bool {
 	return false
 }
 
-// mayComeBack reports whether an item in flight could become pending again: by
-// failing with retries left, or by Release before its command has started. A worker
-// waiting for the latter costs little, because commands start within seconds, or a
-// sandbox that cannot start one is given up. A started item can be released too, if
-// Modal takes its sandbox away. Nobody waits for that, because it would keep every
-// idle sandbox billed until the last command ends; the lost sandbox is replaced.
-func (q *Queue) mayComeBack() bool {
+// dismissSpare ends the wait of workers that are not needed any more, because a
+// waiting worker's sandbox is billed. An item in flight can come back by failing with
+// retries left. For each time that this can still happen, one worker is kept that has
+// not tried the item, as far as there are any, so that every retry finds the worker
+// it would have found if all had stayed. Those that have waited longest go first:
+// theirs are the sandboxes that Modal stops first for being idle.
+//
+// Nobody is dismissed before every command has started, because until then a broken
+// sandbox can release its item. That costs little: commands start within seconds, or
+// a sandbox that cannot start one is given up. A started item can be released too, if
+// Modal takes its sandbox away. Nobody waits for that, because it would keep idle
+// sandboxes billed until the last command ends; the lost sandbox is replaced.
+func (q *Queue) dismissSpare() {
+	var back []*Item
+	need := 0
 	for it, started := range q.inFlight {
-		if !started || it.failures < q.retries {
-			return true
+		if !started {
+			return
+		}
+		if n := q.retries - it.failures; n > 0 {
+			back = append(back, it)
+			need += n
 		}
 	}
-	return false
+	for _, w := range slices.Clone(q.waiting) {
+		if q.isSpare(w, back, need) {
+			q.dismiss(w)
+			q.cond.Broadcast()
+		}
+	}
+}
+
+// isSpare reports whether, without worker, each item in back still has need workers
+// waiting that are as good for it: that have not tried it, unless worker has too.
+func (q *Queue) isSpare(worker string, back []*Item, need int) bool {
+	for _, it := range back {
+		n := 0
+		for _, w := range q.waiting {
+			if w != worker && (!it.tried[w] || it.tried[worker]) {
+				n++
+			}
+		}
+		if n < need {
+			return false
+		}
+	}
+	return true
+}
+
+func (q *Queue) dismiss(worker string) {
+	q.waiting = slices.DeleteFunc(q.waiting, func(w string) bool { return w == worker })
 }
 
 // Started tells the queue that the command of an item taken with Next is

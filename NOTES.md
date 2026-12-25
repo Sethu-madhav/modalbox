@@ -204,7 +204,17 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 - **Output.** A command that had finished is not run again. If its output was not copied, `Unsaved` is set as usual, and the pause adopts the exit snapshot. The same goes for what a command had written when it hit a limit. If Modal certainly has no exit snapshot (`types.ErrSandboxStopped`), `Fleet` removes the record and reports the output as lost. What a command had written before a preemption is dropped if the command runs again.
 - `Member.Lost` marks a sandbox that ended by itself. It counts as ended for the cost estimate, and `--after keep` pauses it, because it can't be kept running.
 - `StreamCommand` calls `Hold` when a killed command exits. Call `Live.Release` before tearing such a sandbox down, or the MCP server refuses to remove it.
-- Idle workers don't wait for an item whose command has started, although a preemption can release it: they would be billed until the last command ends.
+- Idle workers don't wait for an item whose command has started just because a preemption can release it: they would be billed until the last command ends.
+
+### Idle workers and `--retries`
+
+An idle worker's sandbox is billed until Modal stops it for being idle, which for the `gpu` profile takes 5 to 10 minutes (`--idle`; observed and docs, see section 8). `Queue.dismissSpare` therefore lets it go before the last item ends, unless a retry can need it.
+
+- **One worker stays for each retry that can still happen**, added up over all items in progress, and it must not have tried the item. So every failure finds a fresh sandbox if it would have found one with all of them waiting, and no retry waits longer. With `--retries 1`, that is one idle sandbox per item in progress.
+- **The one that has been idle for the shortest time stays**, because the others reach their idle timeout before it.
+- Nobody leaves before every command has started. Until then, a broken sandbox can hand its item back.
+- **A sandbox can end while it waits.** Nobody replaces it then, because its work may never come. If the item does come back, the worker takes it, finds out, releases it, and is replaced if the reason allows that. Meanwhile the worker where the item failed may run it again itself.
+- **One lost sandbox never strands an item, but two can:** if the sandbox that runs the item and the one that waits for it both end for a reason that forbids a replacement, the item ends as "not run", although others were healthy when they left. It is reported, and `--resume` runs it.
 
 ### Interrupts
 

@@ -3,7 +3,10 @@ package fanout
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -296,5 +299,230 @@ func TestContinueQueue(t *testing.T) {
 	}
 	if counts := q.Close(); counts[ItemDone] != 3 || len(done.Attempts) != 0 {
 		t.Errorf("counts = %v, done = %+v", counts, done)
+	}
+}
+
+// waitIdle calls Next for worker, which is to find nothing, and returns once it waits.
+func waitIdle(t *testing.T, q *Queue, worker string) <-chan *Item {
+	t.Helper()
+	got := make(chan *Item, 1)
+	go func() {
+		it, _ := q.Next(context.Background(), worker)
+		got <- it
+	}()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		q.mu.Lock()
+		waits := slices.Contains(q.waiting, worker)
+		q.mu.Unlock()
+		if waits || len(got) > 0 {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s does not wait", worker)
+		}
+	}
+}
+
+func receive(t *testing.T, got <-chan *Item, what string) *Item {
+	t.Helper()
+	select {
+	case it := <-got:
+		return it
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s: Next does not return", what)
+		return nil
+	}
+}
+
+func requireWaiting(t *testing.T, q *Queue, want ...string) {
+	t.Helper()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !slices.Equal(q.waiting, want) {
+		t.Fatalf("waiting = %v, want %v", q.waiting, want)
+	}
+}
+
+func TestQueueKeepsOnlyTheWaitersThatRetriesNeed(t *testing.T) {
+	ctx := context.Background()
+	for retries := 1; retries <= 3; retries++ {
+		q := NewQueue([]string{"x"}, retries)
+		names := []string{"a", "b", "c", "d", "e", "f"}
+		for _, w := range names {
+			q.Join(w)
+		}
+		x, _ := q.Next(ctx, "a")
+		got := map[string]<-chan *Item{}
+		for _, w := range names[1:] {
+			got[w] = waitIdle(t, q, w)
+		}
+		// Until x has started, a may turn out to be broken.
+		requireWaiting(t, q, "b", "c", "d", "e", "f")
+		q.Started(x)
+		spare := len(names) - 1 - retries
+		for _, w := range names[1 : 1+spare] {
+			if it := receive(t, got[w], w); it != nil {
+				t.Fatalf("%s got %v", w, it)
+			}
+			q.Leave(w)
+		}
+		requireWaiting(t, q, names[1+spare:]...)
+
+		// Every retry finds a worker that has not tried x, and the one before leaves.
+		holder := "a"
+		for try := 1; try <= retries; try++ {
+			if q.Finish(x, Attempt{Sandbox: holder}, false) {
+				t.Fatalf("retries=%d: failure %d is final", retries, try)
+			}
+			next := ""
+			for deadline := time.Now().Add(10 * time.Second); next == ""; time.Sleep(time.Millisecond) {
+				for _, w := range names[1+spare:] {
+					if len(got[w]) > 0 {
+						if <-got[w] != x {
+							t.Fatalf("%s left although x can come back", w)
+						}
+						next = w
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("retries=%d: nobody takes x after failure %d", retries, try)
+				}
+			}
+			idle := waitIdle(t, q, holder)
+			q.Started(x)
+			if it := receive(t, idle, holder); it != nil {
+				t.Fatalf("%s, which has tried x, got it again", holder)
+			}
+			q.Leave(holder)
+			holder = next
+		}
+		if !q.Finish(x, Attempt{Sandbox: holder}, false) || len(x.tried) != 1+retries {
+			t.Fatalf("retries=%d: x = %+v, tried by %v", retries, x, x.tried)
+		}
+	}
+}
+
+// Two items can come back, so two workers stay. The sandbox that has been idle for
+// longest is the first to go.
+func TestQueueKeepsAWaiterPerItem(t *testing.T) {
+	ctx := context.Background()
+	q := NewQueue([]string{"x", "y"}, 1)
+	for _, w := range []string{"a", "b", "c", "d", "e"} {
+		q.Join(w)
+	}
+	x, _ := q.Next(ctx, "a")
+	y, _ := q.Next(ctx, "b")
+	q.Started(x)
+	q.Started(y)
+	c, d := waitIdle(t, q, "c"), waitIdle(t, q, "d")
+	e := waitIdle(t, q, "e")
+	if it := receive(t, c, "c"); it != nil {
+		t.Fatalf("c got %v", it)
+	}
+	q.Leave("c")
+	requireWaiting(t, q, "d", "e")
+	q.Finish(x, Attempt{Sandbox: "a"}, false)
+	q.Finish(y, Attempt{Sandbox: "b"}, false)
+	if one, two := receive(t, d, "d"), receive(t, e, "e"); one == nil || two == nil || one == two {
+		t.Fatalf("d and e got %v and %v, want both items", one, two)
+	}
+}
+
+// If the waiting sandbox turns out to be lost, the item goes on where it failed.
+func TestQueueLostWaiterDoesNotStrandAnItem(t *testing.T) {
+	ctx := context.Background()
+	q := NewQueue([]string{"x"}, 1)
+	for _, w := range []string{"a", "b", "c"} {
+		q.Join(w)
+	}
+	x, _ := q.Next(ctx, "a")
+	q.Started(x)
+	b := waitIdle(t, q, "b")
+	c := waitIdle(t, q, "c")
+	receive(t, b, "b")
+	q.Leave("b")
+	q.Finish(x, Attempt{Sandbox: "a"}, false)
+	if receive(t, c, "c") != x {
+		t.Fatal("c should get x")
+	}
+	a := waitIdle(t, q, "a")
+	q.Release(x, Attempt{Sandbox: "c"})
+	q.Leave("c")
+	if receive(t, a, "a") != x {
+		t.Fatal("a should try x again, because no other worker is left")
+	}
+}
+
+// Without lost sandboxes, an item is tried by as many different workers as there
+// are, however early idle ones leave. One loss never strands an item, and neither do
+// more of them before a command starts if nothing is retried. Nobody waits for ever.
+func TestQueueRandomSchedules(t *testing.T) {
+	type config struct{ items, workers, retries, losses int }
+	var configs []config
+	for range 200 {
+		w := 1 + rand.IntN(16)
+		configs = append(configs, config{1 + rand.IntN(24), w, rand.IntN(5), min(rand.IntN(3), 1) * rand.IntN(1+rand.IntN(w+1))})
+	}
+	configs = append(configs, config{10000, 16, 1, 0}, config{10000, 16, 3, 1}, config{10000, 16, 0, 15})
+	for _, c := range configs {
+		values := make([]string, c.items)
+		q := NewQueue(values, c.retries)
+		var losses atomic.Int64
+		losses.Store(int64(c.losses))
+		failing := rand.IntN(4) // of 3
+		var wg sync.WaitGroup
+		for w := range c.workers {
+			q.Join(fmt.Sprint(w))
+		}
+		for w := range c.workers {
+			name := fmt.Sprint(w)
+			wg.Go(func() {
+				defer q.Leave(name)
+				for {
+					it, ok := q.Next(context.Background(), name)
+					if !ok {
+						return
+					}
+					pause := func() {
+						if rand.IntN(4) == 0 {
+							time.Sleep(time.Duration(rand.IntN(200)) * time.Microsecond)
+						}
+					}
+					pause()
+					lost := rand.IntN(4) == 0 && losses.Add(-1) >= 0
+					if lost && rand.IntN(2) == 0 { // before the command starts
+						q.Release(it, Attempt{Sandbox: name})
+						return
+					}
+					q.Started(it)
+					pause()
+					if lost {
+						q.Finish(it, Attempt{Sandbox: name}, false)
+						return
+					}
+					q.Finish(it, Attempt{Sandbox: name}, rand.IntN(3) >= failing)
+				}
+			})
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+			t.Fatalf("%+v: a worker waits for ever", c)
+		}
+		counts := q.Close()
+		safe := c.losses < c.workers && (c.losses <= 1 || c.retries == 0)
+		if safe && counts[ItemDone]+counts[ItemFailed] != c.items {
+			t.Fatalf("%+v: counts = %v", c, counts)
+		}
+		for _, it := range q.Items() {
+			if it.Status == ItemFailed && it.failures != c.retries+1 {
+				t.Fatalf("%+v: gave up %+v", c, it)
+			}
+			if want := min(len(it.Attempts), c.workers); c.losses == 0 && len(it.tried) != want {
+				t.Fatalf("%+v: %d attempts by %d workers, want %d", c, len(it.Attempts), len(it.tried), want)
+			}
+		}
 	}
 }
