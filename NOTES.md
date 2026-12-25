@@ -179,6 +179,16 @@ SSH runs `/usr/sbin/sshd -i -e` through `Sandbox.Exec` with `modal.Pipe` for std
 
 **The streaming alternative.** The SDK has a client-streaming `TaskExecStdinWriteStream`, but reaches it only through `Sandbox.Filesystem` writes, which need an `io.ReadSeeker`. That rules it out for SSH. It could suit `run --input`, which does not use it today.
 
+**One connection for several commands.** An SDK handle looks up the sandbox's task and its access to the command router, and connects to the router, all at its first exec (SDK). With a new handle per command that was about five of the eight round trips of a short one. `execHandles` in `internal/core/exec_reuse.go` therefore lends the handle of the last command to the next one in the same sandbox. Only `Exec` uses it; everything that asks for a state makes a new handle.
+
+- **Not for `sx-` sandboxes.** Such a handle remembers that its session has ended and goes on returning `SandboxPaused`, even after another process has resumed the sandbox (SDK). The task of an `sb-` sandbox stays the same for as long as a handle lives (SDK: it is never looked up again), and a wake gives a new ID.
+- **One command at a time has a handle.** Its commands would share a token refresh, which fails for all of them if the one that started it is cancelled (SDK).
+- **Only for 30 seconds after a command**, which is also when the SDK closes an idle connection. So a sandbox that has reached its idle timeout, or a computer that was asleep, gets a new handle.
+- A handle is given up after any error, after an exit code of 128 or more, and when this process terminates the sandbox. If another process ends it within the 30 seconds, the next exec gets the router's error instead of the control plane's, and up to 10 retries of the SDK (about 10 seconds) come first if the router can't be reached. What the router answers for a task that is gone is unknown.
+- A connection that has gone silent without being closed within those 30 seconds holds up the next command until the SDK's keepalive notices, after about 40 seconds. The command then runs once (seen with a local fake).
+- **Never repeat a failed exec with a new handle.** The command may have started. The SDK's own retries are safe, because they send the same exec ID (SDK).
+- Don't `Detach` a handle to get rid of it: the output of its last command could then not be read to the end (SDK). Its connection closes by itself.
+
 **Running as `dev`.** `core.DevArgv` wraps a command so that it runs as an SSH login would: user, `PATH`, `~/.modalbox_env` and working directory. Arguments are passed as argv and never joined into a string. Exit code 127 with a `modalbox:` message means that the directory could not be entered.
 
 **Command time limits** must be whole seconds; the SDK refuses to start an exec otherwise. `fanout.CheckTimeout` checks this before any sandbox is created.

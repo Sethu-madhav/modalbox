@@ -86,6 +86,7 @@ type modalSDKBackend struct {
 	client       *modal.Client
 	environment  string
 	clientParams modal.ClientParams
+	execHandles  execHandles
 }
 
 func (b *modalSDKBackend) CheckApp(ctx context.Context, appName string) error {
@@ -164,7 +165,7 @@ func (b *modalSDKBackend) CreateSandbox(ctx context.Context, req sandboxCreateRe
 		}
 		return nil, err
 	}
-	return &modalSDKSandbox{sb: sb}, nil
+	return &modalSDKSandbox{sb: sb, handles: &b.execHandles}, nil
 }
 
 // discardCreated terminates the sandbox that a failed create left behind, for
@@ -187,7 +188,7 @@ func (b *modalSDKBackend) GetSandbox(ctx context.Context, sandboxID string) (san
 	if err != nil {
 		return nil, err
 	}
-	return &modalSDKSandbox{sb: sb}, nil
+	return &modalSDKSandbox{sb: sb, handles: &b.execHandles}, nil
 }
 
 func (b *modalSDKBackend) Close() {
@@ -197,7 +198,8 @@ func (b *modalSDKBackend) Close() {
 }
 
 type modalSDKSandbox struct {
-	sb *modal.Sandbox
+	sb      *modal.Sandbox
+	handles *execHandles // for Exec only: anything else asks Modal with a new handle
 }
 
 func (s *modalSDKSandbox) ID() string {
@@ -227,6 +229,7 @@ func (s *modalSDKSandbox) Status(ctx context.Context) (*modal.SandboxStatus, err
 }
 
 func (s *modalSDKSandbox) Terminate(ctx context.Context, wait bool) (int, error) {
+	s.handles.drop(s.sb.SandboxID)
 	return s.sb.Terminate(ctx, &modal.SandboxTerminateParams{Wait: wait})
 }
 
@@ -282,8 +285,14 @@ func (s *modalSDKSandbox) ExperimentalGetExitSnapshot(ctx context.Context, timeo
 	return img.ImageID, nil
 }
 
+// Exec starts cmd once. If that fails, the command may have started all the same,
+// so it is not tried again with another handle.
 func (s *modalSDKSandbox) Exec(ctx context.Context, cmd []string, params *modal.SandboxExecParams) (*types.ExecPipes, error) {
-	cp, err := s.sb.Exec(ctx, cmd, params)
+	sb := s.handles.take(s.sb.SandboxID)
+	if sb == nil {
+		sb = s.sb
+	}
+	cp, err := sb.Exec(ctx, cmd, params)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +301,12 @@ func (s *modalSDKSandbox) Exec(ctx context.Context, cmd []string, params *modal.
 		Stdout: cp.Stdout,
 		Stderr: cp.Stderr,
 		WaitContextFunc: func(wctx context.Context) (int, error) {
-			return cp.Wait(wctx, nil)
+			code, err := cp.Wait(wctx, nil)
+			// Killed by a signal, perhaps because the sandbox is ending.
+			if err == nil && code < 128 {
+				s.handles.put(sb)
+			}
+			return code, err
 		},
 	}, nil
 }

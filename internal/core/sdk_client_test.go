@@ -75,7 +75,7 @@ func (s *fakeModalServer) SxSandboxTerminate(_ context.Context, req *pb.SxSandbo
 	return pb.SxSandboxTerminateResponse_builder{}.Build(), nil
 }
 
-func newSDKTestBackend(t *testing.T, srv *fakeModalServer) *modalSDKBackend {
+func newSDKTestBackend(t *testing.T, srv pb.ModalClientServer) *modalSDKBackend {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
