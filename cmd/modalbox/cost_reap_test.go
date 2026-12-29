@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -195,10 +196,12 @@ func TestRunCostByTagAndMissingApp(t *testing.T) {
 }
 
 type fakeInventory struct {
-	sandboxes  []core.ManagedSandbox
-	warnings   []string
+	sandboxes []core.ManagedSandbox
+	warnings  []string
+	failIDs   map[string]bool
+
+	mu         sync.Mutex
 	terminated []string
-	failIDs    map[string]bool
 }
 
 func (f *fakeInventory) ListManagedSandboxes(context.Context) (*core.SandboxListing, error) {
@@ -209,6 +212,8 @@ func (f *fakeInventory) TerminateSandbox(_ context.Context, id string) error {
 	if f.failIDs[id] {
 		return errors.New("modal said no")
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.terminated = append(f.terminated, id)
 	return nil
 }

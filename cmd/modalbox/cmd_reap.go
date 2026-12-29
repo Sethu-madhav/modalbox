@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -69,6 +70,10 @@ older ones are kept while a modalbox process on this machine is still at work on
 the box. With --all-hosts, creates in progress on other machines cannot be seen;
 an image build or a wait for a GPU can take longer than 5 minutes, so choose a
 larger --older-than there.
+
+--yes terminates up to 8 sandboxes at a time and waits for each to end. After
+Ctrl-C it starts no more, and names each one that it did not terminate and each
+one that may or may not have ended.
 
 modalbox does not tag persistent (sx-) sandboxes, so they are never listed here.`,
 		Example: `  modalbox reap
@@ -153,33 +158,7 @@ func runReap(ctx context.Context, inv core.SandboxInventory, st types.Store, app
 
 	var errs []error
 	if opts.Yes {
-		for _, c := range plan.Orphans {
-			if !c.Terminable {
-				continue
-			}
-			// Look again right before terminating, in case a box started
-			// referring to this sandbox since the listing. A create or wake
-			// records its box before it ends, so local state comes second.
-			if opts.InProgress != nil && opts.InProgress(c.BoxName) {
-				result.Skipped = append(result.Skipped, reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName, Skipped: core.ReapInProgressReason})
-				continue
-			}
-			if owner, err := sandboxOwner(ctx, st, c.SandboxID); err != nil {
-				errs = append(errs, err)
-				result.Failed = append(result.Failed, reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName, Error: err.Error()})
-				continue
-			} else if owner != "" {
-				result.Skipped = append(result.Skipped, reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName, Skipped: fmt.Sprintf("box %q now refers to it", owner)})
-				continue
-			}
-			if err := inv.TerminateSandbox(ctx, c.SandboxID); err != nil {
-				errs = append(errs, err)
-				result.Failed = append(result.Failed, reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName, Error: err.Error()})
-				fmt.Fprintf(errOut, "Error terminating %s: %v\n", c.SandboxID, err)
-				continue
-			}
-			result.Terminated = append(result.Terminated, reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName})
-		}
+		errs = terminateOrphans(ctx, inv, st, opts, &result, errOut)
 	}
 
 	if asJSON {
@@ -192,6 +171,98 @@ func runReap(ctx context.Context, inv core.SandboxInventory, st types.Store, app
 		printReap(out, result)
 	}
 	return errors.Join(errs...)
+}
+
+// terminateOrphans terminates the terminable orphans of the plan, a few at once,
+// because each one costs several calls to Modal and the others are billed
+// meanwhile. It adds what became of each to result, in the order of the plan, and
+// returns an error for each one that may still be running.
+func terminateOrphans(ctx context.Context, inv core.SandboxInventory, st types.Store, opts reapOptions, result *reapOutput, errOut io.Writer) []error {
+	var targets []core.ReapCandidate
+	for _, c := range result.Plan.Orphans {
+		if c.Terminable {
+			targets = append(targets, c)
+		}
+	}
+	type outcome struct {
+		skipped string
+		err     error
+		tried   bool // err is from TerminateSandbox
+	}
+	outcomes := make([]outcome, len(targets))
+
+	var checking sync.Mutex
+	// check looks again right before terminating, in case a box started referring
+	// to this sandbox since the listing. A create or wake records its box before it
+	// ends, so local state comes second. One at a time: BoxInProgress takes the
+	// locks of the box for a moment, so for two sandboxes with the same box name
+	// each check would take the other one for a wake.
+	check := func(c core.ReapCandidate) outcome {
+		checking.Lock()
+		defer checking.Unlock()
+		if err := ctx.Err(); err != nil {
+			return outcome{err: err}
+		}
+		if opts.InProgress != nil && opts.InProgress(c.BoxName) {
+			return outcome{skipped: core.ReapInProgressReason}
+		}
+		owner, err := sandboxOwner(ctx, st, c.SandboxID)
+		if err != nil {
+			return outcome{err: err}
+		}
+		if owner != "" {
+			return outcome{skipped: fmt.Sprintf("box %q now refers to it", owner)}
+		}
+		return outcome{}
+	}
+	core.InParallel(ctx, len(targets), core.ParallelCalls, func(i int) error {
+		o := check(targets[i])
+		if o.err == nil && o.skipped == "" {
+			o = outcome{tried: true, err: inv.TerminateSandbox(ctx, targets[i].SandboxID)}
+		}
+		// A second call follows a refusal by Modal. If it did not get as far as
+		// the first one, that one still says what is known.
+		if first := outcomes[i].err; errors.Is(first, core.ErrEndUnknown) && !errors.Is(o.err, core.ErrEndUnknown) && (o.err != nil || o.skipped != "") {
+			return o.err
+		}
+		outcomes[i] = o
+		return o.err
+	})
+
+	var errs []error
+	for i, c := range targets {
+		o := outcomes[i]
+		r := reapResult{SandboxID: c.SandboxID, BoxName: c.BoxName}
+		if o.skipped != "" {
+			r.Skipped = o.skipped
+			result.Skipped = append(result.Skipped, r)
+			continue
+		}
+		if o.err == nil {
+			result.Terminated = append(result.Terminated, r)
+			continue
+		}
+		err := o.err
+		if ctx.Err() != nil && core.IsCanceled(err) {
+			known := "was not terminated"
+			if errors.Is(err, core.ErrEndUnknown) {
+				known = "may or may not have ended"
+			}
+			err = fmt.Errorf("interrupted, sandbox %s %s: %w", c.SandboxID, known, err)
+			r.Error = err.Error()
+		} else {
+			r.Error = err.Error()
+			if !o.tried {
+				err = fmt.Errorf("sandbox %s was not terminated: %w", c.SandboxID, err)
+			}
+		}
+		result.Failed = append(result.Failed, r)
+		errs = append(errs, err)
+		if o.tried {
+			fmt.Fprintf(errOut, "Error terminating %s: %v\n", c.SandboxID, err)
+		}
+	}
+	return errs
 }
 
 func sandboxOwner(ctx context.Context, st types.Store, sandboxID string) (string, error) {
