@@ -96,6 +96,8 @@ func (r *SnapshotImageRecord) LatestUse() time.Time {
 type SnapshotImageIndex interface {
 	// ListSnapshotImages returns every record, oldest first.
 	ListSnapshotImages(ctx context.Context) ([]*SnapshotImageRecord, error)
+	// GetSnapshotImage returns the record of one image, or nil without one.
+	GetSnapshotImage(ctx context.Context, imageID string) (*SnapshotImageRecord, error)
 	// TouchSnapshotImage notes that a sandbox is about to start from the image.
 	// An image without a record is ignored.
 	TouchSnapshotImage(ctx context.Context, imageID string) error

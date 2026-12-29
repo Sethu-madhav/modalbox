@@ -354,11 +354,11 @@ func removeSnapshot(ctx context.Context, id string, st types.Store, images types
 		return nil
 	}
 
-	users, err := snapshotImageUsers(ctx, snap.ImageID, snap.ID, st, defaultImage)
+	allUsers, _, err := snapshotImageUsers(ctx, snap.ID, st, defaultImage)
 	if err != nil {
 		return err
 	}
-	if len(users) > 0 {
+	if users := allUsers[snap.ImageID]; len(users) > 0 {
 		return fmt.Errorf("not deleting snapshot %q: its image %s is still used by %s; remove those first, or pass --keep-image to remove only the local record",
 			snap.ID, snap.ImageID, strings.Join(users, ", "))
 	}
@@ -375,38 +375,36 @@ func removeSnapshot(ctx context.Context, id string, st types.Store, images types
 	return nil
 }
 
-// snapshotImageUsers lists what in local state, other than the saved snapshot
-// exceptID, uses an image.
+// snapshotImageUsers returns what in local state, other than the saved snapshot
+// exceptID, uses each image, by image ID, and the boxes it read for that. It is
+// the one place that decides what counts as a use.
 // A box started from the image counts even if it has a newer snapshot: what
 // Modal does to sandboxes whose image is deleted is not documented, and a
 // native persistent box names the image in every session it starts.
-func snapshotImageUsers(ctx context.Context, imageID, exceptID string, st types.Store, defaultImage string) ([]string, error) {
+func snapshotImageUsers(ctx context.Context, exceptID string, st types.Store, defaultImage string) (map[string][]string, []*types.Box, error) {
 	snaps, err := st.ListSnapshots(ctx, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	boxes, err := st.ListBoxes(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var users []string
+	users := make(map[string][]string)
+	add := func(imageID, user string) { users[imageID] = append(users[imageID], user) }
 	for _, s := range snaps {
-		if s.ID != exceptID && s.ImageID == imageID {
-			users = append(users, fmt.Sprintf("saved snapshot %q", s.ID))
+		if s.ID != exceptID {
+			add(s.ImageID, fmt.Sprintf("saved snapshot %q", s.ID))
 		}
 	}
 	for _, b := range boxes {
-		switch imageID {
-		case b.SnapshotImageID:
-			users = append(users, fmt.Sprintf("box %q (its current snapshot, until the box is snapshotted or paused again)", b.Name))
-		case b.SourceImageID:
-			users = append(users, fmt.Sprintf("box %q (started from it)", b.Name))
+		add(b.SnapshotImageID, fmt.Sprintf("box %q (its current snapshot, until the box is snapshotted or paused again)", b.Name))
+		if b.SourceImageID != b.SnapshotImageID {
+			add(b.SourceImageID, fmt.Sprintf("box %q (started from it)", b.Name))
 		}
 	}
-	if strings.TrimSpace(defaultImage) == imageID {
-		users = append(users, "default_image in config.toml")
-	}
-	return users, nil
+	add(strings.TrimSpace(defaultImage), "default_image in config.toml")
+	return users, boxes, nil
 }
 
 // printSnapshotWarnings reports snapshots that expired or soon will. It goes to
